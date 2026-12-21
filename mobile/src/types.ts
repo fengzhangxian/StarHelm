@@ -89,6 +89,8 @@ export interface MobileHandoffTaskResult {
   ownerHostName?: string;
 }
 
+export type SyncExecMode = 'auto' | 'ordered' | 'round_robin' | 'random' | 'least_busy';
+
 export interface MobileSyncSpaceInfo {
   spaceId: string;
   groupEpoch: number;
@@ -99,6 +101,9 @@ export interface MobileSyncSpaceInfo {
   memberAliases?: Record<string, string>;
   preferredExecHostId?: string;
   preferredExecHostOnline?: boolean;
+  execMode?: SyncExecMode | string;
+  execHostOrder?: string[];
+  activeExecHostId?: string;
 }
 
 export interface PendingOutboxItem {

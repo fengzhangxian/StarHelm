@@ -178,6 +178,7 @@ import type {
   QRPairingPayload,
   RepoEntry,
   SplitJobSummary,
+  SyncExecMode,
   TaskCommentItem,
   TaskEditPatch,
   TaskRemoteMeta,
@@ -5532,6 +5533,38 @@ export default function App() {
                   activeHost={activeHost}
                   syncSpace={bootstrap?.syncSpace || null}
                   memberAliases={bootstrap?.syncSpace?.memberAliases || bootstrap?.memberAliases || null}
+                  onSetSyncExecPolicy={async (mode: SyncExecMode, hostOrder: string[]) => {
+                    if (!clientRef.current) throw new Error('尚未连接到桌面端');
+                    const res = await clientRef.current.setSyncExecPolicy(mode, hostOrder);
+                    setBootstrap(cur => {
+                      if (!cur) return cur;
+                      const nextSyncSpace = res?.syncSpace
+                        ? res.syncSpace
+                        : cur.syncSpace
+                          ? {
+                              ...cur.syncSpace,
+                              execMode: res?.execMode !== undefined ? res.execMode : mode,
+                              execHostOrder: Array.isArray(res?.execHostOrder)
+                                ? res.execHostOrder
+                                : hostOrder,
+                              activeExecHostId:
+                                res?.activeExecHostId !== undefined
+                                  ? res.activeExecHostId
+                                  : cur.syncSpace.activeExecHostId,
+                              preferredExecHostId:
+                                res?.preferredExecHostId !== undefined
+                                  ? res.preferredExecHostId
+                                  : cur.syncSpace.preferredExecHostId,
+                              preferredExecHostOnline:
+                                res?.preferredExecHostOnline !== undefined
+                                  ? res.preferredExecHostOnline
+                                  : cur.syncSpace.preferredExecHostOnline,
+                            }
+                          : cur.syncSpace;
+                      return { ...cur, syncSpace: nextSyncSpace };
+                    });
+                    return res;
+                  }}
                   onSetPreferredExecHost={async hostId => {
                     if (!clientRef.current) throw new Error('尚未连接到桌面端');
                     const res = await clientRef.current.setSyncPreferredExecHost(hostId);

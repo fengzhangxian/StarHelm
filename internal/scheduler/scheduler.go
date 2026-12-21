@@ -6824,13 +6824,20 @@ func (s *Scheduler) isTargetedToOtherHost(targetHostID string) bool {
 	return true
 }
 
+type autoExecPolicyDeferrer interface {
+	ShouldDeferAutoExecution(ctx context.Context, workKey string) (string, bool)
+}
+
 type preferredHostDeferrer interface {
 	ShouldDeferToPreferredHost(ctx context.Context) (string, bool)
 }
 
-func shouldDeferToPreferredHost(ctx context.Context, coord domain.SyncCoordinator) (string, bool) {
+func shouldDeferAutoExecution(ctx context.Context, coord domain.SyncCoordinator, workKey string) (string, bool) {
 	if coord == nil || !coord.IsEnabled() {
 		return "", false
+	}
+	if d, ok := coord.(autoExecPolicyDeferrer); ok {
+		return d.ShouldDeferAutoExecution(ctx, workKey)
 	}
 	if d, ok := coord.(preferredHostDeferrer); ok {
 		return d.ShouldDeferToPreferredHost(ctx)
@@ -6838,12 +6845,20 @@ func shouldDeferToPreferredHost(ctx context.Context, coord domain.SyncCoordinato
 	return "", false
 }
 
-func (s *Scheduler) shouldDeferAutoExecToPreferredHost(ctx context.Context) bool {
+func shouldDeferToPreferredHost(ctx context.Context, coord domain.SyncCoordinator) (string, bool) {
+	return shouldDeferAutoExecution(ctx, coord, "")
+}
+
+func (s *Scheduler) shouldDeferAutoExecForWork(ctx context.Context, workKey string) bool {
 	if s == nil {
 		return false
 	}
-	_, deferToPreferred := shouldDeferToPreferredHost(ctx, s.activeSyncCoord())
-	return deferToPreferred
+	_, deferExec := shouldDeferAutoExecution(ctx, s.activeSyncCoord(), workKey)
+	return deferExec
+}
+
+func (s *Scheduler) shouldDeferAutoExecToPreferredHost(ctx context.Context) bool {
+	return s.shouldDeferAutoExecForWork(ctx, "")
 }
 
 func (s *Scheduler) resolveHostDisplayName(ctx context.Context, hostID, fallbackName string) string {
@@ -9421,7 +9436,6 @@ func (s *Scheduler) promoteQueueLocked(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	deferUnpinned := s.shouldDeferAutoExecToPreferredHost(ctx)
 	used := 0
 	var queued []domain.Task
 	for _, t := range tasks {
@@ -9433,7 +9447,7 @@ func (s *Scheduler) promoteQueueLocked(ctx context.Context) {
 			if s.isTargetedToOtherHost(t.TargetHostID) {
 				continue
 			}
-			if strings.TrimSpace(t.TargetHostID) == "" && deferUnpinned {
+			if strings.TrimSpace(t.TargetHostID) == "" && s.shouldDeferAutoExecForWork(ctx, "task:"+taskCanonicalSyncKey(t)) {
 				continue
 			}
 			queued = append(queued, t)
@@ -9456,7 +9470,7 @@ func (s *Scheduler) promoteQueueLocked(ctx context.Context) {
 		if s.isTargetedToOtherHost(full.TargetHostID) {
 			continue
 		}
-		if strings.TrimSpace(full.TargetHostID) == "" && deferUnpinned {
+		if strings.TrimSpace(full.TargetHostID) == "" && s.shouldDeferAutoExecForWork(ctx, "task:"+taskCanonicalSyncKey(*full)) {
 			continue
 		}
 		started, err := s.startTaskRun(ctx, *full, cfg)

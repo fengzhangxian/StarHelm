@@ -494,7 +494,7 @@ func (s *Scheduler) tickTaskSchedules(ctx context.Context, now time.Time) {
 					noteFuture(nowUTC.Add(60 * time.Second))
 					continue
 				}
-				if targetHost == "" && s.shouldDeferAutoExecToPreferredHost(ctx) {
+				if targetHost == "" && s.shouldDeferAutoExecForWork(ctx, "sched:"+taskCanonicalSyncKey(t)+":"+t.ScheduledDispatchAt.UTC().Format("2006-01-02T15:04")) {
 					remainingPending = true
 					noteFuture(nowUTC.Add(15 * time.Second))
 					continue

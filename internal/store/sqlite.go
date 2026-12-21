@@ -886,6 +886,8 @@ func cloneAppSettings(src domain.AppSettings) domain.AppSettings {
 	}
 	dst.SyncMemberAliases = cloneStringMap(src.SyncMemberAliases)
 	dst.SyncPreferredExecHostID = strings.TrimSpace(src.SyncPreferredExecHostID)
+	dst.SyncExecMode = normalizePersistedSyncExecMode(src.SyncExecMode)
+	dst.SyncExecHostOrder = normalizeSyncExecHostOrder(src.SyncExecHostOrder)
 	if src.DesktopWidget != nil {
 		dw := *src.DesktopWidget
 		dst.DesktopWidget = &dw
@@ -1129,6 +1131,8 @@ func decodeAppSettings(hasRow bool, raw string) (domain.AppSettings, error) {
 		def.Repos = []domain.RepoEntry{}
 	}
 	def.SyncPreferredExecHostID = strings.TrimSpace(def.SyncPreferredExecHostID)
+	def.SyncExecMode = normalizePersistedSyncExecMode(def.SyncExecMode)
+	def.SyncExecHostOrder = normalizeSyncExecHostOrder(def.SyncExecHostOrder)
 	return def, nil
 }
 
@@ -1172,6 +1176,8 @@ func (s *Store) saveSettingsLocked(ctx context.Context, cfg *domain.AppSettings)
 	}
 	cfg.SyncMemberAliases = canonicalizeSyncMemberAliases(cfg.SyncMemberAliases)
 	cfg.SyncPreferredExecHostID = strings.TrimSpace(cfg.SyncPreferredExecHostID)
+	cfg.SyncExecMode = normalizePersistedSyncExecMode(cfg.SyncExecMode)
+	cfg.SyncExecHostOrder = normalizeSyncExecHostOrder(cfg.SyncExecHostOrder)
 	b, err := json.Marshal(cfg)
 	if err != nil {
 		return fmt.Errorf("store: encode settings: %w", err)
@@ -1283,11 +1289,91 @@ func (s *Store) SetSyncMemberAlias(ctx context.Context, hostID, customName strin
 	return cloneStringMap(updated.SyncMemberAliases), nil
 }
 
+func normalizePersistedSyncExecMode(mode string) string {
+	trimmed := strings.TrimSpace(mode)
+	if trimmed == "" {
+		return ""
+	}
+	return domain.NormalizeSyncExecMode(trimmed)
+}
+
+func normalizeSyncExecHostOrder(order []string) []string {
+	if len(order) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(order))
+	seen := make(map[string]bool, len(order))
+	for _, raw := range order {
+		hid := strings.TrimSpace(raw)
+		if hid == "" {
+			continue
+		}
+		key := strings.ToLower(hid)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, hid)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func stringSlicesEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// SetSyncExecPolicy atomically persists the space-wide multi-mode execution policy
+// (SyncExecMode, SyncExecHostOrder, and backwards-compat mirror SyncPreferredExecHostID)
+// and records LWW CRDT ops (sync_exec_mode, sync_exec_host_order, sync_preferred_exec_host_id).
+func (s *Store) SetSyncExecPolicy(ctx context.Context, mode string, hostOrder []string) (string, []string, error) {
+	canonMode := domain.NormalizeSyncExecMode(mode)
+	canonOrder := normalizeSyncExecHostOrder(hostOrder)
+	updated, err := s.UpdateSettings(ctx, func(cfg *domain.AppSettings) error {
+		cfg.SyncExecMode = canonMode
+		cfg.SyncExecHostOrder = canonOrder
+		if canonMode == domain.SyncExecModeOrdered && len(canonOrder) > 0 {
+			cfg.SyncPreferredExecHostID = canonOrder[0]
+		} else {
+			cfg.SyncPreferredExecHostID = ""
+		}
+		return nil
+	})
+	if err != nil {
+		return "", nil, err
+	}
+	return domain.NormalizeSyncExecMode(updated.SyncExecMode), cloneStringSlice(updated.SyncExecHostOrder), nil
+}
+
 // SetSyncPreferredExecHost atomically sets or clears the space-wide preferred execution host
-// in AppSettings.SyncPreferredExecHostID and records an LWW CRDT op (sync_preferred_exec_host_id).
+// in AppSettings (aligned with SyncExecMode and SyncExecHostOrder) and records LWW CRDT ops.
 func (s *Store) SetSyncPreferredExecHost(ctx context.Context, hostID string) (string, error) {
 	hid := strings.TrimSpace(hostID)
 	updated, err := s.UpdateSettings(ctx, func(cfg *domain.AppSettings) error {
+		if hid == "" {
+			cfg.SyncExecMode = domain.SyncExecModeAuto
+			cfg.SyncPreferredExecHostID = ""
+			return nil
+		}
+		nextOrder := make([]string, 0, len(cfg.SyncExecHostOrder)+1)
+		nextOrder = append(nextOrder, hid)
+		for _, existing := range cfg.SyncExecHostOrder {
+			if !strings.EqualFold(strings.TrimSpace(existing), hid) {
+				nextOrder = append(nextOrder, existing)
+			}
+		}
+		cfg.SyncExecMode = domain.SyncExecModeOrdered
+		cfg.SyncExecHostOrder = normalizeSyncExecHostOrder(nextOrder)
 		cfg.SyncPreferredExecHostID = hid
 		return nil
 	})

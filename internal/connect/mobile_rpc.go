@@ -188,6 +188,8 @@ var mobileAllowedActions = map[string]bool{
 	"mobile.renameSyncMember":         true,
 	"mobile.setSyncPreferredExecHost": true,
 	"setSyncPreferredExecHost":        true,
+	"mobile.setSyncExecPolicy":        true,
+	"setSyncExecPolicy":               true,
 }
 
 // desktopPeerExtraActions defines additional RPC actions permitted ONLY for authorized same-space
@@ -343,6 +345,9 @@ type MobileSyncSpaceInfo struct {
 	RelayURL                string                   `json:"relayUrl,omitempty"`
 	PreferredExecHostID     string                   `json:"preferredExecHostId,omitempty"`
 	PreferredExecHostOnline bool                     `json:"preferredExecHostOnline,omitempty"`
+	ExecMode                string                   `json:"execMode,omitempty"`
+	ExecHostOrder           []string                 `json:"execHostOrder,omitempty"`
+	ActiveExecHostID        string                   `json:"activeExecHostId,omitempty"`
 	Peers                   []MobileSyncPeerInfo     `json:"peers"`
 	Members                 []domain.SyncGroupMember `json:"members,omitempty"`
 	MemberAliases           map[string]string        `json:"memberAliases,omitempty"`
@@ -516,6 +521,8 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 		return m.handleMobileRenameSyncMember(ctx, raw)
 	case "mobile.setSyncPreferredExecHost", "setSyncPreferredExecHost":
 		return m.handleMobileSetSyncPreferredExecHost(ctx, raw)
+	case "mobile.setSyncExecPolicy", "setSyncExecPolicy":
+		return m.handleMobileSetSyncExecPolicy(ctx, raw)
 	case "mobile.handoffTask":
 		return m.handleMobileHandoffTask(ctx, raw)
 	case "peer.pushHotOps":
@@ -1671,6 +1678,11 @@ func (m *Manager) buildMobileSyncSpaceWithSelfStations(ctx context.Context, self
 		membersCopy = append([]domain.SyncGroupMember(nil), st.Members...)
 	}
 
+	var execHostOrderCopy []string
+	if len(st.ExecHostOrder) > 0 {
+		execHostOrderCopy = append([]string(nil), st.ExecHostOrder...)
+	}
+
 	return &MobileSyncSpaceInfo{
 		SpaceID:                 strings.TrimSpace(st.SpaceID),
 		GroupEpoch:              st.GroupEpoch,
@@ -1678,6 +1690,9 @@ func (m *Manager) buildMobileSyncSpaceWithSelfStations(ctx context.Context, self
 		RelayURL:                relayURL,
 		PreferredExecHostID:     strings.TrimSpace(st.PreferredExecHostID),
 		PreferredExecHostOnline: st.PreferredExecHostOnline,
+		ExecMode:                strings.TrimSpace(st.ExecMode),
+		ExecHostOrder:           execHostOrderCopy,
+		ActiveExecHostID:        strings.TrimSpace(st.ActiveExecHostID),
 		Peers:                   peers,
 		Members:                 membersCopy,
 		MemberAliases:           aliasesCopy,
@@ -1819,6 +1834,150 @@ func (m *Manager) handleMobileSetSyncPreferredExecHost(ctx context.Context, raw 
 		OK:    false,
 		Code:  "sync_disabled",
 		Error: "当前主机未启用多机同步或暂不支持设置首选执行主机",
+	}
+}
+
+type execPolicySetter interface {
+	SetExecPolicy(ctx context.Context, mode string, hostOrder []string) (*domain.SyncStatus, error)
+}
+
+func (m *Manager) handleMobileSetSyncExecPolicy(ctx context.Context, raw json.RawMessage) connectproto.MobileRPCResponse {
+	var p struct {
+		Mode      string   `json:"mode"`
+		HostOrder []string `json:"hostOrder"`
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return connectproto.MobileRPCResponse{
+				OK:    false,
+				Code:  "bad_request",
+				Error: "无效的参数格式：" + err.Error(),
+			}
+		}
+	}
+	if coord := m.getSyncCoordinator(); coord != nil {
+		if setter, ok := coord.(execPolicySetter); ok {
+			st, err := setter.SetExecPolicy(ctx, p.Mode, p.HostOrder)
+			if err != nil {
+				return connectproto.MobileRPCResponse{
+					OK:    false,
+					Code:  "rpc_error",
+					Error: err.Error(),
+				}
+			}
+			if m.store != nil {
+				go func() {
+					pushCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+					defer cancel()
+					if pending, pErr := m.store.ListPendingSyncOps(pushCtx, 100); pErr == nil && len(pending) > 0 {
+						m.PushHotOpsToPeers(pushCtx, pending)
+					}
+				}()
+			}
+			if m.emitFn != nil {
+				m.emitFn("state:changed", nil)
+			}
+			syncSpace := m.buildMobileSyncSpace(ctx)
+			prefID := ""
+			prefOnline := false
+			execMode := ""
+			var execHostOrder []string
+			activeExecHostID := ""
+			if st != nil {
+				prefID = strings.TrimSpace(st.PreferredExecHostID)
+				prefOnline = st.PreferredExecHostOnline
+				execMode = strings.TrimSpace(st.ExecMode)
+				if len(st.ExecHostOrder) > 0 {
+					execHostOrder = append([]string(nil), st.ExecHostOrder...)
+				}
+				activeExecHostID = strings.TrimSpace(st.ActiveExecHostID)
+			} else if syncSpace != nil {
+				prefID = strings.TrimSpace(syncSpace.PreferredExecHostID)
+				prefOnline = syncSpace.PreferredExecHostOnline
+				execMode = strings.TrimSpace(syncSpace.ExecMode)
+				if len(syncSpace.ExecHostOrder) > 0 {
+					execHostOrder = append([]string(nil), syncSpace.ExecHostOrder...)
+				}
+				activeExecHostID = strings.TrimSpace(syncSpace.ActiveExecHostID)
+			}
+			return connectproto.MobileRPCResponse{
+				OK: true,
+				Data: map[string]any{
+					"ok":                      true,
+					"status":                  st,
+					"execMode":                execMode,
+					"execHostOrder":           execHostOrder,
+					"activeExecHostId":        activeExecHostID,
+					"preferredExecHostId":     prefID,
+					"preferredExecHostOnline": prefOnline,
+					"syncSpace":               syncSpace,
+				},
+			}
+		}
+	}
+	if m.rpcFn != nil {
+		resp := m.forwardDesktopRPC(ctx, "setSyncExecPolicy", raw, true)
+		if !resp.OK {
+			return resp
+		}
+		mp, ok := resp.Data.(map[string]any)
+		if !ok || mp == nil {
+			mp = map[string]any{"ok": true}
+		} else {
+			cp := make(map[string]any, len(mp)+8)
+			for k, v := range mp {
+				if k == "snapshot" {
+					continue
+				}
+				cp[k] = v
+			}
+			mp = cp
+		}
+		delete(mp, "snapshot")
+		syncSpace := m.buildMobileSyncSpace(ctx)
+		prefID := ""
+		prefOnline := false
+		execMode := ""
+		var execHostOrder []string
+		activeExecHostID := ""
+		if st, ok := mp["status"].(*domain.SyncStatus); ok && st != nil {
+			prefID = strings.TrimSpace(st.PreferredExecHostID)
+			prefOnline = st.PreferredExecHostOnline
+			execMode = strings.TrimSpace(st.ExecMode)
+			if len(st.ExecHostOrder) > 0 {
+				execHostOrder = append([]string(nil), st.ExecHostOrder...)
+			}
+			activeExecHostID = strings.TrimSpace(st.ActiveExecHostID)
+		}
+		if syncSpace != nil {
+			if prefID == "" {
+				prefID = strings.TrimSpace(syncSpace.PreferredExecHostID)
+				prefOnline = syncSpace.PreferredExecHostOnline
+			}
+			if execMode == "" {
+				execMode = strings.TrimSpace(syncSpace.ExecMode)
+			}
+			if len(execHostOrder) == 0 && len(syncSpace.ExecHostOrder) > 0 {
+				execHostOrder = append([]string(nil), syncSpace.ExecHostOrder...)
+			}
+			if activeExecHostID == "" {
+				activeExecHostID = strings.TrimSpace(syncSpace.ActiveExecHostID)
+			}
+		}
+		mp["ok"] = true
+		mp["execMode"] = execMode
+		mp["execHostOrder"] = execHostOrder
+		mp["activeExecHostId"] = activeExecHostID
+		mp["preferredExecHostId"] = prefID
+		mp["preferredExecHostOnline"] = prefOnline
+		mp["syncSpace"] = syncSpace
+		resp.Data = mp
+		return resp
+	}
+	return connectproto.MobileRPCResponse{
+		OK:    false,
+		Code:  "sync_disabled",
+		Error: "当前主机未启用多机同步或暂不支持设置同步执行策略",
 	}
 }
 

@@ -75,6 +75,30 @@ export interface AutomationEditorModalProps {
   initialAISeed?: string;
 }
 
+export function formatAutoExecHostChipLabel(
+  syncSpace: MobileSyncSpaceInfo | null | undefined,
+  activeName: string,
+  preferredExecHostName: string,
+): string {
+  const mode = String(syncSpace?.execMode || '').trim().toLowerCase();
+  switch (mode) {
+    case 'ordered':
+      return activeName ? `自动（顺序优先：${activeName}）` : '自动（顺序优先）';
+    case 'round_robin':
+      return '自动（轮换均衡）';
+    case 'random':
+      return '自动（随机分配）';
+    case 'least_busy':
+      return '自动（最闲优先）';
+    case 'auto':
+      return '自动（任意在线电脑）';
+    default:
+      return preferredExecHostName
+        ? `自动（优先：${preferredExecHostName}）`
+        : '自动（任意在线电脑）';
+  }
+}
+
 export function AutomationEditorModal(props: AutomationEditorModalProps) {
   if (!props.visible) return null;
   return <AutomationEditorModalInner {...props} />;
@@ -227,6 +251,28 @@ function AutomationEditorModalInner({
       effectiveAliases,
     );
   }, [effectivePreferredExecHostId, effectivePeers, effectiveAliases]);
+
+  const activeExecHostName = useMemo(() => {
+    const activeId = (
+      syncSpace?.activeExecHostId ||
+      (Array.isArray(syncSpace?.execHostOrder) ? syncSpace.execHostOrder[0] : '') ||
+      effectivePreferredExecHostId ||
+      ''
+    ).trim();
+    if (!activeId) return '';
+    return resolvePeerHostName(activeId, effectivePeers, undefined, effectiveAliases);
+  }, [
+    syncSpace?.activeExecHostId,
+    syncSpace?.execHostOrder,
+    effectivePreferredExecHostId,
+    effectivePeers,
+    effectiveAliases,
+  ]);
+
+  const autoExecHostLabel = useMemo(
+    () => formatAutoExecHostChipLabel(syncSpace, activeExecHostName, preferredExecHostName),
+    [syncSpace, activeExecHostName, preferredExecHostName],
+  );
 
   const curStation = stations.find(s => s.id === draft.stationId);
   const subAgents = curStation?.subAgents || [];
@@ -1325,9 +1371,7 @@ function AutomationEditorModalInner({
                               fontWeight: !draft.runOnHostId ? '700' : '500',
                             }}
                           >
-                            {preferredExecHostName
-                              ? `自动（优先：${preferredExecHostName}）`
-                              : '任意在线电脑'}
+                            {autoExecHostLabel}
                           </Text>
                         </Pressable>
                         {effectivePeers.map(peer => {

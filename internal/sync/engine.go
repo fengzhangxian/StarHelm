@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -294,6 +295,7 @@ type Engine struct {
 	lastGCAt             time.Time
 	lastProfileAt        time.Time
 	lastProfileSig       string
+	lastSelfActiveRuns   int
 	lastMigrationCheckAt time.Time
 	lastGroupCheckAt     time.Time
 	groupCheckNeeded     bool
@@ -1946,11 +1948,36 @@ func (e *Engine) RevokeMember(ctx context.Context, targetHostID string) (*domain
 	e.mu.Unlock()
 	_ = e.store.SaveSyncSpaceMeta(ctx, metaCopy)
 
-	// Clear preferred execution host if the revoked member was the configured preferred host.
+	// Clean up execution policy if the revoked member appeared in SyncExecHostOrder or SyncPreferredExecHostID.
 	if e.store != nil {
-		if cfg, cErr := e.store.LoadSettings(ctx); cErr == nil && strings.EqualFold(strings.TrimSpace(cfg.SyncPreferredExecHostID), targetHostID) {
-			if _, sErr := e.store.SetSyncPreferredExecHost(ctx, ""); sErr == nil {
-				e.NotifyLocalWrite()
+		if cfg, cErr := e.store.LoadSettings(ctx); cErr == nil {
+			changed := false
+			nextOrder := make([]string, 0, len(cfg.SyncExecHostOrder))
+			for _, hid := range cfg.SyncExecHostOrder {
+				trimmed := strings.TrimSpace(hid)
+				if trimmed == "" || strings.EqualFold(trimmed, targetHostID) {
+					if strings.EqualFold(trimmed, targetHostID) {
+						changed = true
+					}
+					continue
+				}
+				nextOrder = append(nextOrder, trimmed)
+			}
+			if strings.EqualFold(strings.TrimSpace(cfg.SyncPreferredExecHostID), targetHostID) {
+				changed = true
+			}
+			if changed {
+				curMode := domain.NormalizeSyncExecMode(cfg.SyncExecMode)
+				if strings.TrimSpace(cfg.SyncExecMode) == "" && strings.TrimSpace(cfg.SyncPreferredExecHostID) != "" {
+					curMode = domain.SyncExecModeOrdered
+				}
+				nextMode := curMode
+				if nextMode == domain.SyncExecModeOrdered && len(nextOrder) == 0 {
+					nextMode = domain.SyncExecModeAuto
+				}
+				if _, _, sErr := e.store.SetSyncExecPolicy(ctx, nextMode, nextOrder); sErr == nil {
+					e.NotifyLocalWrite()
+				}
 			}
 		}
 	}
@@ -4693,14 +4720,18 @@ func (e *Engine) runOrphanBlobGCWithCutoff(ctx context.Context, cutoffAge time.D
 			}
 		}
 	}()
-	defer func() {
-		gcCancel()
-		close(renewStop)
-		renewWG.Wait()
-		relCtx, relCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer relCancel()
-		_ = e.ReleaseLease(relCtx, tok)
-	}()
+	var releaseOnce sync.Once
+	releaseLeaseNow := func() {
+		releaseOnce.Do(func() {
+			gcCancel()
+			close(renewStop)
+			renewWG.Wait()
+			relCtx, relCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer relCancel()
+			_ = e.ReleaseLease(relCtx, tok)
+		})
+	}
+	defer releaseLeaseNow()
 
 	e.mu.RLock()
 	mb := e.mb
@@ -4714,6 +4745,25 @@ func (e *Engine) runOrphanBlobGCWithCutoff(ctx context.Context, cutoffAge time.D
 	blobs, err := mb.List(gcCtx, "blobs/")
 	if err != nil {
 		return false, err
+	}
+	if len(blobs) == 0 {
+		releaseLeaseNow()
+		nowGC := e.nowFn().UTC()
+		var metaToSave *domain.SyncSpaceMeta
+		e.mu.Lock()
+		e.lastGCAt = nowGC
+		if e.meta != nil {
+			ts := nowGC
+			e.meta.LastGCAt = &ts
+			e.meta.UpdatedAt = nowGC
+			cp := *e.meta
+			metaToSave = &cp
+		}
+		e.mu.Unlock()
+		if metaToSave != nil {
+			_ = e.store.SaveSyncSpaceMeta(ctx, *metaToSave)
+		}
+		return true, nil
 	}
 	// Collect referenced blob hashes from store (task_runs, attachments, blob_ref ops) — fail closed on error.
 	referenced := map[string]bool{}
@@ -4898,6 +4948,7 @@ func (e *Engine) runOrphanBlobGCWithCutoff(ctx context.Context, cutoffAge time.D
 	if leaseLost.Load() || gcCtx.Err() != nil {
 		return false, nil
 	}
+	releaseLeaseNow()
 	nowGC := e.nowFn().UTC()
 	var metaToSave *domain.SyncSpaceMeta
 	e.mu.Lock()
@@ -4911,7 +4962,7 @@ func (e *Engine) runOrphanBlobGCWithCutoff(ctx context.Context, cutoffAge time.D
 	}
 	e.mu.Unlock()
 	if metaToSave != nil {
-		_ = e.store.SaveSyncSpaceMeta(gcCtx, *metaToSave)
+		_ = e.store.SaveSyncSpaceMeta(ctx, *metaToSave)
 	}
 	return true, nil
 }
@@ -5440,14 +5491,7 @@ func (e *Engine) publishProfileThrottled(ctx context.Context, force bool) error 
 
 	// Always publish the real OS hostname in profile.enc so clearing aliases never leaves stale aliased names behind.
 
-	activeRuns := 0
-	if runs, err := e.store.ListActiveTaskRuns(ctx, 90*time.Second); err == nil {
-		for _, r := range runs {
-			if r.OwnerHostID == hostID {
-				activeRuns++
-			}
-		}
-	}
+	activeRuns := e.selfActiveRuns(ctx)
 	var mappedRepos []string
 	var repoEntries []domain.SyncPeerRepo
 	var repoSigs []string
@@ -5559,6 +5603,7 @@ func (e *Engine) publishProfileThrottled(ctx context.Context, force bool) error 
 	e.mu.Lock()
 	e.lastProfileAt = now
 	e.lastProfileSig = sig
+	e.lastSelfActiveRuns = activeRuns
 	e.mu.Unlock()
 	return nil
 }
@@ -5666,7 +5711,7 @@ func (e *Engine) AcquireLease(ctx context.Context, logicalName, runID string, tt
 	e.mu.RUnlock()
 
 	if isWorkerLease || isAutoLease {
-		if prefID, deferExec := e.ShouldDeferToPreferredHost(ctx); deferExec {
+		if prefID, deferExec := e.ShouldDeferAutoExecution(ctx, logicalName); deferExec {
 			if isWorkerLease && hasHeld {
 				e.mu.Lock()
 				var toRelease *LeaseHandle
@@ -5751,7 +5796,7 @@ func (e *Engine) AcquireLease(ctx context.Context, logicalName, runID string, tt
 		if errors.As(err, &held) {
 			e.mu.Lock()
 			delete(e.heldLeases, logicalName)
-			if isWorkerLease && held.Holder.ExpiresAtMs > nowMs {
+			if isWorkerLease && logicalName != "worker:blob_gc" && held.Holder.ExpiresAtMs > nowMs {
 				recheck := remoteLeaseRecheckAt(logicalName, now, held.Holder.ExpiresAtMs, ttl)
 				if e.remoteLeaseHolders == nil {
 					e.remoteLeaseHolders = make(map[string]cachedRemoteLease)
@@ -5824,7 +5869,7 @@ func (e *Engine) RenewLease(ctx context.Context, tok *domain.SyncLeaseToken, ttl
 		return nil
 	}
 	if strings.HasPrefix(tok.LogicalName, "worker:") {
-		if prefID, deferExec := e.ShouldDeferToPreferredHost(ctx); deferExec {
+		if prefID, deferExec := e.ShouldDeferAutoExecution(ctx, tok.LogicalName); deferExec {
 			baseCtx := ctx
 			if baseCtx == nil {
 				baseCtx = context.Background()
@@ -7219,6 +7264,12 @@ func (e *Engine) notifyRemoteChanges(ctx context.Context, summary store.RemoteSy
 	if summary.Applied <= 0 {
 		return
 	}
+	if summary.SettingsChanged {
+		e.mu.Lock()
+		clear(e.remoteLeaseHolders)
+		e.mu.Unlock()
+		e.releaseDeferredWorkerLeasesAsync(ctx)
+	}
 	if e.emitFn != nil {
 		if summary.TasksChanged || summary.SettingsChanged || summary.SplitJobsChanged {
 			e.emitFn("state:changed", nil)
@@ -7326,6 +7377,16 @@ func (e *Engine) Status(ctx context.Context) *domain.SyncStatus {
 	}
 
 	if e.store != nil {
+		execMode, execOrder := e.EffectiveExecPolicy(ctx)
+		st.ExecMode = execMode
+		if len(execOrder) > 0 {
+			st.ExecHostOrder = execOrder
+		}
+		if execMode == domain.SyncExecModeOrdered || execMode == domain.SyncExecModeLeastBusy {
+			if activeTarget, _ := e.SelectExecHostForWork(ctx, ""); activeTarget != "" {
+				st.ActiveExecHostID = activeTarget
+			}
+		}
 		st.PreferredExecHostID, st.PreferredExecHostOnline = e.PreferredExecHost(ctx)
 		aliases := e.effectiveMemberAliases(ctx)
 		if len(aliases) > 0 {
@@ -7531,28 +7592,289 @@ func (e *Engine) isPeerOnlineLocked(hostID string) bool {
 	return false
 }
 
-// PreferredExecHost returns the canonical host ID of the configured preferred execution desktop
-// host in the current Sync Space and whether it is currently online.
-func (e *Engine) PreferredExecHost(ctx context.Context) (hostID string, online bool) {
-	if e == nil || e.store == nil {
+func (e *Engine) peerActiveRunsLocked(hostID string) int {
+	if p, ok := e.peers[hostID]; ok {
+		if p.ActiveRuns < 0 {
+			return 0
+		}
+		return p.ActiveRuns
+	}
+	for k, p := range e.peers {
+		if strings.EqualFold(strings.TrimSpace(k), hostID) {
+			if p.ActiveRuns < 0 {
+				return 0
+			}
+			return p.ActiveRuns
+		}
+	}
+	return 0
+}
+
+func (e *Engine) selfActiveRuns(ctx context.Context) int {
+	if e == nil {
+		return 0
+	}
+	e.mu.RLock()
+	selfHostID := strings.TrimSpace(e.hostID)
+	fallback := e.lastSelfActiveRuns
+	e.mu.RUnlock()
+	if fallback < 0 {
+		fallback = 0
+	}
+	if e.store == nil || selfHostID == "" {
+		return fallback
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runs, err := e.store.ListActiveTaskRuns(ctx, 0)
+	if err != nil {
+		return fallback
+	}
+	now := e.nowFn().UTC()
+	active := 0
+	for _, r := range runs {
+		if !strings.EqualFold(strings.TrimSpace(r.OwnerHostID), selfHostID) {
+			continue
+		}
+		if !r.HeartbeatAt.IsZero() && now.Sub(r.HeartbeatAt) > 90*time.Second {
+			continue
+		}
+		active++
+	}
+	return active
+}
+
+func (e *Engine) canonicalDesktopMemberLocked(rawHostID string) (string, bool) {
+	target := strings.TrimSpace(rawHostID)
+	if target == "" {
 		return "", false
+	}
+	if e.group != nil {
+		for _, m := range e.group.Members {
+			if strings.EqualFold(strings.TrimSpace(m.HostID), target) {
+				if m.Role == domain.SyncRoleMobileClient {
+					return "", false
+				}
+				return strings.TrimSpace(m.HostID), true
+			}
+		}
+	}
+	if e.hostID != "" && strings.EqualFold(strings.TrimSpace(e.hostID), target) {
+		return strings.TrimSpace(e.hostID), true
+	}
+	return "", false
+}
+
+func (e *Engine) onlineDesktopHostsSortedLocked() []string {
+	seen := make(map[string]bool)
+	online := make([]string, 0, 4)
+	addIfOnline := func(hid string) {
+		trimmed := strings.TrimSpace(hid)
+		if trimmed == "" {
+			return
+		}
+		key := strings.ToLower(trimmed)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		if e.isPeerOnlineLocked(trimmed) {
+			online = append(online, trimmed)
+		}
+	}
+	if e.group != nil {
+		for _, m := range e.group.Members {
+			if m.Role == domain.SyncRoleMobileClient {
+				continue
+			}
+			addIfOnline(m.HostID)
+		}
+	}
+	if e.hostID != "" {
+		addIfOnline(e.hostID)
+	}
+	sort.Slice(online, func(i, j int) bool {
+		return strings.ToLower(online[i]) < strings.ToLower(online[j])
+	})
+	return online
+}
+
+func parseASCIIUint64(s string) (uint64, bool) {
+	if s == "" {
+		return 0, false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+	}
+	v, err := strconv.ParseUint(s, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}
+
+func parseSlotTimestampSeq(s string) (uint64, bool) {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return 0, false
+	}
+	if t, err := time.Parse("2006-01-02T15:04", trimmed); err == nil {
+		return uint64(t.Unix() / 60), true
+	}
+	if t, err := time.Parse("2006-01-02 15:04", trimmed); err == nil {
+		return uint64(t.Unix() / 60), true
+	}
+	if t, err := time.Parse(time.RFC3339, trimmed); err == nil {
+		if t.Second() == 0 {
+			return uint64(t.Unix() / 60), true
+		}
+		return uint64(t.Unix()), true
+	}
+	if t, err := time.Parse("2006-01-02T15:04:05", trimmed); err == nil {
+		if t.Second() == 0 {
+			return uint64(t.Unix() / 60), true
+		}
+		return uint64(t.Unix()), true
+	}
+	if t, err := time.Parse("2006-01-02", trimmed); err == nil {
+		return uint64(t.Unix() / 86400), true
+	}
+	return 0, false
+}
+
+// extractRoundRobinSequence extracts a monotonic integer sequence from structured workKeys
+// (e.g. "cr:repo#307", "cr:repo:307:ps1", "auto:rule:2026-12-21T12:05", "auto:rule:12345",
+// "worker:reminders:283456") so consecutive MRs/ticks rotate cleanly across online hosts.
+func extractRoundRobinSequence(workKey string) (uint64, bool) {
+	key := strings.TrimSpace(workKey)
+	if key == "" {
+		return 0, false
+	}
+	// 1. Embedded "#<digits>" (e.g., "cr:org/repo#307" or "cr:repo#307:ps2").
+	if hashIdx := strings.LastIndexByte(key, '#'); hashIdx >= 0 && hashIdx+1 < len(key) {
+		end := hashIdx + 1
+		for end < len(key) && key[end] >= '0' && key[end] <= '9' {
+			end++
+		}
+		if end > hashIdx+1 && (end == len(key) || key[end] == ':' || key[end] == '/' || key[end] == '-' || key[end] == '_') {
+			if v, ok := parseASCIIUint64(key[hashIdx+1 : end]); ok {
+				return v, true
+			}
+		}
+	}
+	// 2. CodeReview "cr:<repo>:<num>..." with a standalone numeric segment (e.g., "cr:repo:307:ps1").
+	if strings.HasPrefix(key, "cr:") {
+		parts := strings.Split(key[len("cr:"):], ":")
+		for _, seg := range parts {
+			if v, ok := parseASCIIUint64(strings.TrimSpace(seg)); ok {
+				return v, true
+			}
+		}
+	}
+	// 3. Structured "<kind>:<name>:<slot>" (e.g., "auto:rule:2026-12-21T12:05", "auto:rule:12345", "worker:reminders:283456").
+	if first := strings.IndexByte(key, ':'); first >= 0 {
+		rest1 := key[first+1:]
+		if second := strings.IndexByte(rest1, ':'); second >= 0 {
+			slot := strings.TrimSpace(rest1[second+1:])
+			if v, ok := parseASCIIUint64(slot); ok {
+				return v, true
+			}
+			if v, ok := parseSlotTimestampSeq(slot); ok {
+				return v, true
+			}
+		}
+		// Fallback to trailing colon-delimited numeric segment (e.g., "auto:ns:rule:12345").
+		if last := strings.LastIndexByte(key, ':'); last >= 0 && last+1 < len(key) {
+			if v, ok := parseASCIIUint64(strings.TrimSpace(key[last+1:])); ok {
+				return v, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// EffectiveExecPolicy returns the canonical active execution policy mode and valid desktop host order
+// for the current Sync Space (including backwards compatibility with legacy SyncPreferredExecHostID).
+func (e *Engine) EffectiveExecPolicy(ctx context.Context) (mode string, order []string) {
+	if e == nil || e.store == nil {
+		return domain.SyncExecModeAuto, nil
 	}
 	e.mu.RLock()
 	enabled := e.enabled
 	e.mu.RUnlock()
 	if !enabled {
-		return "", false
+		return domain.SyncExecModeAuto, nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	cfg, err := e.store.LoadSettings(ctx)
 	if err != nil {
+		return domain.SyncExecModeAuto, nil
+	}
+
+	rawMode := strings.TrimSpace(cfg.SyncExecMode)
+	rawPref := strings.TrimSpace(cfg.SyncPreferredExecHostID)
+	rawOrder := cfg.SyncExecHostOrder
+	if rawMode == "" && rawPref != "" {
+		mode = domain.SyncExecModeOrdered
+		rawOrder = []string{rawPref}
+	} else {
+		mode = domain.NormalizeSyncExecMode(rawMode)
+		if mode == domain.SyncExecModeOrdered && len(rawOrder) == 0 && rawPref != "" {
+			rawOrder = []string{rawPref}
+		}
+	}
+
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if !e.enabled {
+		return domain.SyncExecModeAuto, nil
+	}
+
+	if len(rawOrder) == 0 {
+		return mode, nil
+	}
+	filtered := make([]string, 0, len(rawOrder))
+	seen := make(map[string]bool, len(rawOrder))
+	for _, raw := range rawOrder {
+		canon, ok := e.canonicalDesktopMemberLocked(raw)
+		if !ok {
+			continue
+		}
+		key := strings.ToLower(canon)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		filtered = append(filtered, canon)
+	}
+	if len(filtered) == 0 {
+		return mode, nil
+	}
+	return mode, filtered
+}
+
+// SelectExecHostForWork deterministically picks the target online desktop host for workKey
+// according to the space's EffectiveExecPolicy and reports whether this host should defer execution.
+func (e *Engine) SelectExecHostForWork(ctx context.Context, workKey string) (targetHostID string, deferExec bool) {
+	if e == nil || e.store == nil {
 		return "", false
 	}
-	raw := strings.TrimSpace(cfg.SyncPreferredExecHostID)
-	if raw == "" {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	mode, order := e.EffectiveExecPolicy(ctx)
+	if mode == domain.SyncExecModeAuto {
 		return "", false
+	}
+
+	var selfRuns int
+	if mode == domain.SyncExecModeLeastBusy {
+		selfRuns = e.selfActiveRuns(ctx)
 	}
 
 	e.mu.RLock()
@@ -7560,58 +7882,192 @@ func (e *Engine) PreferredExecHost(ctx context.Context) (hostID string, online b
 	if !e.enabled {
 		return "", false
 	}
+	selfHostID := strings.TrimSpace(e.hostID)
+	spaceID := ""
+	if e.meta != nil {
+		spaceID = strings.TrimSpace(e.meta.SpaceID)
+	}
+	online := e.onlineDesktopHostsSortedLocked()
+	if len(online) == 0 {
+		return "", false
+	}
 
-	var canonHostID string
-	if e.group != nil {
-		for _, m := range e.group.Members {
-			if strings.EqualFold(strings.TrimSpace(m.HostID), raw) {
-				if m.Role == domain.SyncRoleMobileClient {
-					return "", false
-				}
-				canonHostID = strings.TrimSpace(m.HostID)
+	trimmedWorkKey := strings.TrimSpace(workKey)
+	var chosen string
+
+	switch mode {
+	case domain.SyncExecModeOrdered:
+		for _, hid := range order {
+			if e.isPeerOnlineLocked(hid) {
+				chosen = hid
 				break
 			}
 		}
-	}
-	if canonHostID == "" && e.hostID != "" && strings.EqualFold(strings.TrimSpace(e.hostID), raw) {
-		canonHostID = strings.TrimSpace(e.hostID)
-	}
-	if canonHostID == "" {
+		if chosen == "" {
+			chosen = online[0]
+		}
+
+	case domain.SyncExecModeRoundRobin:
+		ring := make([]string, 0, len(online))
+		seen := make(map[string]bool, len(online))
+		for _, hid := range order {
+			if !e.isPeerOnlineLocked(hid) {
+				continue
+			}
+			key := strings.ToLower(hid)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			ring = append(ring, hid)
+		}
+		for _, hid := range online {
+			key := strings.ToLower(hid)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			ring = append(ring, hid)
+		}
+		if len(ring) == 0 {
+			return "", false
+		}
+		if trimmedWorkKey == "" {
+			chosen = ring[0]
+		} else if seq, ok := extractRoundRobinSequence(trimmedWorkKey); ok {
+			chosen = ring[int(seq%uint64(len(ring)))]
+		} else {
+			sum := sha256.Sum256([]byte(trimmedWorkKey))
+			idx := int(binary.BigEndian.Uint64(sum[:8]) % uint64(len(ring)))
+			chosen = ring[idx]
+		}
+
+	case domain.SyncExecModeRandom:
+		sum := sha256.Sum256([]byte(spaceID + "|" + trimmedWorkKey))
+		idx := int(binary.BigEndian.Uint64(sum[:8]) % uint64(len(online)))
+		chosen = online[idx]
+
+	case domain.SyncExecModeLeastBusy:
+		orderRank := make(map[string]int, len(order))
+		for i, hid := range order {
+			orderRank[strings.ToLower(hid)] = i
+		}
+		unlistedRank := len(order)
+		type candidate struct {
+			hostID string
+			runs   int
+			rank   int
+			tieSum [32]byte
+			lower  string
+		}
+		cands := make([]candidate, 0, len(online))
+		for _, hid := range online {
+			lower := strings.ToLower(hid)
+			runs := 0
+			if strings.EqualFold(hid, selfHostID) {
+				runs = selfRuns
+			} else {
+				runs = e.peerActiveRunsLocked(hid)
+			}
+			rank, ok := orderRank[lower]
+			if !ok {
+				rank = unlistedRank
+			}
+			cands = append(cands, candidate{
+				hostID: hid,
+				runs:   runs,
+				rank:   rank,
+				tieSum: sha256.Sum256([]byte(spaceID + "|" + trimmedWorkKey + "|" + lower)),
+				lower:  lower,
+			})
+		}
+		sort.Slice(cands, func(i, j int) bool {
+			if cands[i].runs != cands[j].runs {
+				return cands[i].runs < cands[j].runs
+			}
+			if cands[i].rank != cands[j].rank {
+				return cands[i].rank < cands[j].rank
+			}
+			if cmp := bytes.Compare(cands[i].tieSum[:], cands[j].tieSum[:]); cmp != 0 {
+				return cmp < 0
+			}
+			return cands[i].lower < cands[j].lower
+		})
+		chosen = cands[0].hostID
+
+	default:
 		return "", false
 	}
-	return canonHostID, e.isPeerOnlineLocked(canonHostID)
+
+	if chosen == "" {
+		return "", false
+	}
+	return chosen, selfHostID != "" && !strings.EqualFold(chosen, selfHostID)
 }
 
-// ShouldDeferToPreferredHost reports whether this host should defer background/automatic
-// execution to an online preferred execution host.
-func (e *Engine) ShouldDeferToPreferredHost(ctx context.Context) (preferredHostID string, shouldDefer bool) {
+// ShouldDeferAutoExecution reports whether this host should defer background/automatic
+// execution of workKey to another online desktop host under the active execution policy.
+func (e *Engine) ShouldDeferAutoExecution(ctx context.Context, workKey string) (targetHostID string, shouldDefer bool) {
 	if e == nil {
 		return "", false
 	}
-	pref, online := e.PreferredExecHost(ctx)
-	if pref != "" && !strings.EqualFold(pref, e.SelfHostID()) && online {
-		return pref, true
+	target, deferExec := e.SelectExecHostForWork(ctx, workKey)
+	if deferExec && target != "" {
+		return target, true
 	}
 	return "", false
 }
 
-// SetPreferredExecHost sets or clears the space-wide preferred execution host (must be a desktop
-// member in the current Sync Space or empty to restore automatic selection), persists it via LWW
-// CRDT sync, releases held worker:* leases when handing off to another online desktop host,
+// PreferredExecHost returns the canonical host ID of the primary preferred execution desktop
+// host when operating in ordered mode, and whether it is currently online.
+func (e *Engine) PreferredExecHost(ctx context.Context) (hostID string, online bool) {
+	if e == nil || e.store == nil {
+		return "", false
+	}
+	mode, order := e.EffectiveExecPolicy(ctx)
+	if mode != domain.SyncExecModeOrdered || len(order) == 0 {
+		return "", false
+	}
+	primary := order[0]
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if !e.enabled {
+		return "", false
+	}
+	return primary, e.isPeerOnlineLocked(primary)
+}
+
+// ShouldDeferToPreferredHost reports whether this host should defer background/automatic
+// execution under the active execution policy (legacy entry point delegating to ShouldDeferAutoExecution).
+func (e *Engine) ShouldDeferToPreferredHost(ctx context.Context) (preferredHostID string, shouldDefer bool) {
+	return e.ShouldDeferAutoExecution(ctx, "")
+}
+
+// SetExecPolicy validates and persists the space-wide multi-mode execution policy via LWW CRDT sync,
+// releases currently held local worker:* leases that are now deferred to another online desktop host,
 // wakes async sync, and returns the updated SyncStatus.
-func (e *Engine) SetPreferredExecHost(ctx context.Context, targetHostID string) (*domain.SyncStatus, error) {
+func (e *Engine) SetExecPolicy(ctx context.Context, mode string, hostOrder []string) (*domain.SyncStatus, error) {
 	if e == nil || e.store == nil {
 		return nil, errors.New("sync engine not initialized")
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	target := strings.TrimSpace(targetHostID)
+	canonMode, valid := domain.ParseSyncExecMode(mode)
+	if !valid {
+		return nil, fmt.Errorf("不支持的执行策略模式 %q（仅支持 auto / ordered / round_robin / random / least_busy）", mode)
+	}
 
-	var canonHostID string
-	var newlyPreferredOnline bool
-	if target != "" {
-		e.mu.RLock()
+	canonOrder := make([]string, 0, len(hostOrder))
+	seen := make(map[string]bool, len(hostOrder))
+	e.mu.RLock()
+	for _, raw := range hostOrder {
+		target := strings.TrimSpace(raw)
+		if target == "" {
+			continue
+		}
+		var matchedCanon string
+		found := false
 		if e.group != nil {
 			for _, m := range e.group.Members {
 				if strings.EqualFold(strings.TrimSpace(m.HostID), target) {
@@ -7619,53 +8075,36 @@ func (e *Engine) SetPreferredExecHost(ctx context.Context, targetHostID string) 
 						e.mu.RUnlock()
 						return nil, errors.New("移动端不能设为优先执行主机，请选择桌面端主机")
 					}
-					canonHostID = strings.TrimSpace(m.HostID)
+					matchedCanon = strings.TrimSpace(m.HostID)
+					found = true
 					break
 				}
 			}
 		}
-		if canonHostID == "" && e.hostID != "" && strings.EqualFold(strings.TrimSpace(e.hostID), target) {
-			canonHostID = strings.TrimSpace(e.hostID)
+		if !found && e.hostID != "" && strings.EqualFold(strings.TrimSpace(e.hostID), target) {
+			matchedCanon = strings.TrimSpace(e.hostID)
+			found = true
 		}
-		if canonHostID != "" && !strings.EqualFold(canonHostID, e.hostID) {
-			newlyPreferredOnline = e.isPeerOnlineLocked(canonHostID)
-		}
-		e.mu.RUnlock()
-
-		if canonHostID == "" {
+		if !found {
+			e.mu.RUnlock()
 			return nil, fmt.Errorf("sync member %q not found in space", target)
 		}
+		key := strings.ToLower(matchedCanon)
+		if !seen[key] {
+			seen[key] = true
+			canonOrder = append(canonOrder, matchedCanon)
+		}
 	}
+	e.mu.RUnlock()
 
-	if _, err := e.store.SetSyncPreferredExecHost(ctx, canonHostID); err != nil {
+	if _, _, err := e.store.SetSyncExecPolicy(ctx, canonMode, canonOrder); err != nil {
 		return nil, err
 	}
 
-	if canonHostID != "" && !strings.EqualFold(canonHostID, e.SelfHostID()) && newlyPreferredOnline && !e.closed.Load() {
-		var toRelease []*LeaseHandle
-		e.mu.Lock()
-		lm := e.leases
-		for logicalName, h := range e.heldLeases {
-			if !strings.HasPrefix(logicalName, "worker:") || h == nil {
-				continue
-			}
-			toRelease = append(toRelease, h)
-			delete(e.heldLeases, logicalName)
-		}
-		e.mu.Unlock()
-		if lm != nil && len(toRelease) > 0 {
-			go func(handles []*LeaseHandle) {
-				if e.closed.Load() {
-					return
-				}
-				relCtx, cancel := context.WithTimeout(e.lifecycleCtx(), 5*time.Second)
-				defer cancel()
-				for _, h := range handles {
-					_ = lm.Release(relCtx, h)
-				}
-			}(toRelease)
-		}
-	}
+	e.mu.Lock()
+	clear(e.remoteLeaseHolders)
+	e.mu.Unlock()
+	e.releaseDeferredWorkerLeasesAsync(ctx)
 
 	e.NotifyLocalWrite()
 	if e.IsEnabled() {
@@ -7676,4 +8115,81 @@ func (e *Engine) SetPreferredExecHost(ctx context.Context, targetHostID string) 
 	}
 	e.emitStatus(ctx)
 	return e.Status(ctx), nil
+}
+
+// releaseDeferredWorkerLeasesAsync releases any currently held local worker:* leases that are
+// now deferred to another online desktop host under the active execution policy, using a bounded
+// 5s async context without touching in-flight task:* or cr:* leases.
+func (e *Engine) releaseDeferredWorkerLeasesAsync(ctx context.Context) {
+	if e == nil || e.closed.Load() {
+		return
+	}
+	e.mu.RLock()
+	var workerNames []string
+	for logicalName, h := range e.heldLeases {
+		if strings.HasPrefix(logicalName, "worker:") && h != nil {
+			workerNames = append(workerNames, logicalName)
+		}
+	}
+	e.mu.RUnlock()
+	if len(workerNames) == 0 {
+		return
+	}
+
+	var deferredWorkers []string
+	for _, logicalName := range workerNames {
+		if _, deferExec := e.ShouldDeferAutoExecution(ctx, logicalName); deferExec {
+			deferredWorkers = append(deferredWorkers, logicalName)
+		}
+	}
+	if len(deferredWorkers) == 0 {
+		return
+	}
+
+	var toRelease []*LeaseHandle
+	e.mu.Lock()
+	lm := e.leases
+	for _, logicalName := range deferredWorkers {
+		if h := e.heldLeases[logicalName]; h != nil {
+			toRelease = append(toRelease, h)
+			delete(e.heldLeases, logicalName)
+		}
+	}
+	e.mu.Unlock()
+	if lm != nil && len(toRelease) > 0 {
+		go func(handles []*LeaseHandle) {
+			if e.closed.Load() {
+				return
+			}
+			relCtx, cancel := context.WithTimeout(e.lifecycleCtx(), 5*time.Second)
+			defer cancel()
+			for _, h := range handles {
+				_ = lm.Release(relCtx, h)
+			}
+		}(toRelease)
+	}
+}
+
+// SetPreferredExecHost sets or clears the space-wide preferred execution host by delegating to SetExecPolicy
+// (non-empty target -> ordered mode with target at front preserving remaining order; empty -> auto mode).
+func (e *Engine) SetPreferredExecHost(ctx context.Context, targetHostID string) (*domain.SyncStatus, error) {
+	if e == nil || e.store == nil {
+		return nil, errors.New("sync engine not initialized")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	target := strings.TrimSpace(targetHostID)
+	_, curOrder := e.EffectiveExecPolicy(ctx)
+	if target == "" {
+		return e.SetExecPolicy(ctx, domain.SyncExecModeAuto, curOrder)
+	}
+	nextOrder := make([]string, 0, len(curOrder)+1)
+	nextOrder = append(nextOrder, target)
+	for _, existing := range curOrder {
+		if !strings.EqualFold(existing, target) {
+			nextOrder = append(nextOrder, existing)
+		}
+	}
+	return e.SetExecPolicy(ctx, domain.SyncExecModeOrdered, nextOrder)
 }

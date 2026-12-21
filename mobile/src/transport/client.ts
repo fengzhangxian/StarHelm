@@ -35,6 +35,7 @@ import type {
   QRPairingPayload,
   RouteCandidate,
   RouteKind,
+  SyncExecMode,
 } from '../types.ts';
 
 export interface ActiveSession {
@@ -1115,6 +1116,29 @@ export class ConnectClient {
       preferredExecHostOnline?: boolean;
       syncSpace?: MobileSyncSpaceInfo;
     }>('setSyncPreferredExecHost', { hostId });
+  }
+
+  public async setSyncExecPolicy(
+    mode: SyncExecMode,
+    hostOrder: string[],
+  ): Promise<{
+    ok?: boolean;
+    execMode?: string;
+    execHostOrder?: string[];
+    activeExecHostId?: string;
+    preferredExecHostId?: string;
+    preferredExecHostOnline?: boolean;
+    syncSpace?: MobileSyncSpaceInfo;
+  }> {
+    return this.call<{
+      ok?: boolean;
+      execMode?: string;
+      execHostOrder?: string[];
+      activeExecHostId?: string;
+      preferredExecHostId?: string;
+      preferredExecHostOnline?: boolean;
+      syncSpace?: MobileSyncSpaceInfo;
+    }>('setSyncExecPolicy', { mode, hostOrder });
   }
 
   private openWebSocket(sess: ActiveSession): void {

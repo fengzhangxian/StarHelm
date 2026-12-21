@@ -43,6 +43,7 @@ import type {
   NotificationPrefs,
   OfflineMailboxConfig,
   PairedHostRecord,
+  SyncExecMode,
   ThemePreference,
   TypographyPrefs,
   UpdateCheckResult,
@@ -83,6 +84,116 @@ export function isValidDndTime(raw: string): boolean {
   return /^([01]\d|2[0-3]):[0-5]\d$/.test(trimmed);
 }
 
+const VALID_SYNC_EXEC_MODES: ReadonlySet<SyncExecMode> = new Set([
+  'auto',
+  'ordered',
+  'round_robin',
+  'random',
+  'least_busy',
+]);
+
+export function normalizeSyncExecMode(
+  raw?: string | null,
+  preferredExecHostId?: string | null,
+): SyncExecMode {
+  const normalized = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (VALID_SYNC_EXEC_MODES.has(normalized as SyncExecMode)) {
+    return normalized as SyncExecMode;
+  }
+  return typeof preferredExecHostId === 'string' && preferredExecHostId.trim()
+    ? 'ordered'
+    : 'auto';
+}
+
+export interface SyncDesktopMemberEntry {
+  hostId: string;
+  hostName: string;
+  online: boolean;
+}
+
+export function buildOrderedDesktopMembers(
+  syncSpace: MobileSyncSpaceInfo | null | undefined,
+  configuredOrder?: readonly string[] | null,
+): SyncDesktopMemberEntry[] {
+  if (!syncSpace) return [];
+  const byId = new Map<string, SyncDesktopMemberEntry>();
+  const baseOrder: string[] = [];
+  for (const peer of syncSpace.peers || []) {
+    const id = String(peer?.hostId || '').trim();
+    if (!id || byId.has(id) || peer.role === 'mobile_client') continue;
+    byId.set(id, {
+      hostId: id,
+      hostName: peer.hostName || id,
+      online: Boolean(peer.online),
+    });
+    baseOrder.push(id);
+  }
+  for (const member of syncSpace.members || []) {
+    const id = String(member?.hostId || '').trim();
+    if (!id || byId.has(id) || member.role === 'mobile_client') continue;
+    byId.set(id, {
+      hostId: id,
+      hostName: member.hostName || id,
+      online: Boolean(member.online),
+    });
+    baseOrder.push(id);
+  }
+  const preferredOrder =
+    Array.isArray(configuredOrder) && configuredOrder.length > 0
+      ? configuredOrder
+      : Array.isArray(syncSpace.execHostOrder) && syncSpace.execHostOrder.length > 0
+        ? syncSpace.execHostOrder
+        : syncSpace.preferredExecHostId
+          ? [syncSpace.preferredExecHostId]
+          : [];
+  const seen = new Set<string>();
+  const out: SyncDesktopMemberEntry[] = [];
+  for (const rawId of preferredOrder) {
+    const id = String(rawId || '').trim();
+    if (!id || seen.has(id)) continue;
+    const entry = byId.get(id);
+    if (!entry) continue;
+    seen.add(id);
+    out.push(entry);
+  }
+  for (const id of baseOrder) {
+    if (seen.has(id)) continue;
+    const entry = byId.get(id);
+    if (!entry) continue;
+    seen.add(id);
+    out.push(entry);
+  }
+  return out;
+}
+
+export function reorderDesktopHostIds(
+  hostIds: readonly string[],
+  hostId: string,
+  direction: 'up' | 'down',
+): string[] {
+  const next = [...hostIds];
+  const idx = next.indexOf(hostId);
+  if (idx < 0) return next;
+  const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
+  if (swapIdx < 0 || swapIdx >= next.length) return next;
+  const tmp = next[swapIdx];
+  next[swapIdx] = next[idx];
+  next[idx] = tmp;
+  return next;
+}
+
+const SYNC_EXEC_MODE_OPTIONS: ReadonlyArray<{
+  mode: SyncExecMode;
+  label: string;
+  icon: keyof typeof Ionicons.glyphMap;
+}> = [
+  { mode: 'auto', label: '自动竞争', icon: 'sparkles-outline' },
+  { mode: 'ordered', label: '顺序优先', icon: 'list-outline' },
+  { mode: 'round_robin', label: '轮换均衡', icon: 'repeat-outline' },
+  { mode: 'random', label: '随机分配', icon: 'shuffle-outline' },
+  { mode: 'least_busy', label: '最闲优先', icon: 'speedometer-outline' },
+];
+
 interface SettingsScreenProps {
   theme: ThemePalette;
   themePref: ThemePreference;
@@ -101,6 +212,18 @@ interface SettingsScreenProps {
   activeHost: PairedHostRecord | null;
   syncSpace?: MobileSyncSpaceInfo | null;
   memberAliases?: Record<string, string> | null;
+  onSetSyncExecPolicy?: (
+    mode: SyncExecMode,
+    hostOrder: string[],
+  ) => Promise<{
+    ok?: boolean;
+    execMode?: string;
+    execHostOrder?: string[];
+    activeExecHostId?: string;
+    preferredExecHostId?: string;
+    preferredExecHostOnline?: boolean;
+    syncSpace?: MobileSyncSpaceInfo;
+  } | void> | void;
   onSetPreferredExecHost?: (hostId: string) => Promise<{
     ok?: boolean;
     preferredExecHostId?: string;
@@ -171,9 +294,9 @@ const SEARCHABLE_SETTINGS: SearchableSettingItem[] = [
     id: 'conn-pref-exec-host',
     subpage: 'connection',
     icon: 'star-outline',
-    title: '优先执行主机',
+    title: '自动执行分配模式',
     groupLabel: '连接与电脑管理',
-    keywords: '优先 执行 主机 自动分配 多端 同步 接管 preferred host',
+    keywords: '自动执行 优先执行主机 自动分配 自动竞争 顺序优先 顺序 轮换均衡 轮换 随机分配 随机 最闲优先 最闲 主机 多端 同步 接管 preferred host exec mode',
   },
   {
     id: 'conn-offline-mailbox',
@@ -454,6 +577,7 @@ export function SettingsScreen({
   activeHost,
   syncSpace,
   memberAliases,
+  onSetSyncExecPolicy,
   onSetPreferredExecHost,
   conn,
   notifPrefs,
@@ -504,6 +628,21 @@ export function SettingsScreen({
   const [preferredExecHostOnline, setPreferredExecHostOnline] = useState<boolean | undefined>(
     syncSpace?.preferredExecHostOnline,
   );
+  const execPolicyLockRef = useRef(false);
+  const [savingExecPolicy, setSavingExecPolicy] = useState(false);
+  const [execMode, setExecMode] = useState<SyncExecMode>(() =>
+    normalizeSyncExecMode(syncSpace?.execMode, syncSpace?.preferredExecHostId),
+  );
+  const [execHostOrder, setExecHostOrder] = useState<string[]>(() =>
+    Array.isArray(syncSpace?.execHostOrder)
+      ? [...syncSpace.execHostOrder]
+      : syncSpace?.preferredExecHostId
+        ? [syncSpace.preferredExecHostId]
+        : [],
+  );
+  const [activeExecHostId, setActiveExecHostId] = useState<string>(
+    (syncSpace?.activeExecHostId || '').trim(),
+  );
   const subAnim = useRef(new Animated.Value(0)).current;
 
   useEffect(() => {
@@ -511,6 +650,24 @@ export function SettingsScreen({
     setPreferredExecHostId((syncSpace?.preferredExecHostId || '').trim());
     setPreferredExecHostOnline(syncSpace?.preferredExecHostOnline);
   }, [syncSpace?.preferredExecHostId, syncSpace?.preferredExecHostOnline]);
+
+  useEffect(() => {
+    if (execPolicyLockRef.current) return;
+    setExecMode(normalizeSyncExecMode(syncSpace?.execMode, syncSpace?.preferredExecHostId));
+    setExecHostOrder(
+      Array.isArray(syncSpace?.execHostOrder)
+        ? [...syncSpace.execHostOrder]
+        : syncSpace?.preferredExecHostId
+          ? [syncSpace.preferredExecHostId]
+          : [],
+    );
+    setActiveExecHostId((syncSpace?.activeExecHostId || '').trim());
+  }, [
+    syncSpace?.execMode,
+    syncSpace?.execHostOrder,
+    syncSpace?.activeExecHostId,
+    syncSpace?.preferredExecHostId,
+  ]);
 
   const syncDesktopMembers = useMemo(() => {
     if (!syncSpace) return [];
@@ -538,6 +695,90 @@ export function SettingsScreen({
     }
     return out;
   }, [syncSpace]);
+
+  const orderedSyncDesktopMembers = useMemo(
+    () => buildOrderedDesktopMembers(syncSpace, execHostOrder),
+    [syncSpace, execHostOrder],
+  );
+
+  const handleUpdateSyncExecPolicy = async (
+    nextMode: SyncExecMode,
+    rawNextOrder?: string[],
+  ) => {
+    if (!onSetSyncExecPolicy || conn.state !== 'connected') return;
+    if (execPolicyLockRef.current) return;
+    const currentOrderedIds = orderedSyncDesktopMembers.map(m => m.hostId);
+    const nextOrder = (rawNextOrder ?? currentOrderedIds)
+      .map(id => String(id || '').trim())
+      .filter(Boolean);
+    const sameMode = nextMode === execMode;
+    const sameOrder =
+      nextOrder.length === currentOrderedIds.length &&
+      nextOrder.every((id, idx) => id === currentOrderedIds[idx]);
+    if (sameMode && sameOrder) return;
+
+    const prevMode = execMode;
+    const prevOrder = execHostOrder;
+    const prevActive = activeExecHostId;
+
+    const onlineById = new Map(syncDesktopMembers.map(m => [m.hostId, m.online]));
+    const optimisticActive =
+      nextMode === 'ordered'
+        ? nextOrder.find(id => onlineById.get(id)) || ''
+        : nextMode === 'round_robin'
+          ? prevActive && onlineById.get(prevActive)
+            ? prevActive
+            : nextOrder.find(id => onlineById.get(id)) || ''
+          : '';
+
+    execPolicyLockRef.current = true;
+    setSavingExecPolicy(true);
+    setExecMode(nextMode);
+    setExecHostOrder(nextOrder);
+    setActiveExecHostId(optimisticActive);
+    Haptics.selectionAsync().catch(() => {});
+
+    try {
+      const res = await onSetSyncExecPolicy(nextMode, nextOrder);
+      if (mountedRef.current && res && typeof res === 'object') {
+        const syncedSpace = res.syncSpace;
+        const syncedMode = normalizeSyncExecMode(
+          syncedSpace?.execMode ?? res.execMode ?? nextMode,
+          syncedSpace?.preferredExecHostId ?? res.preferredExecHostId,
+        );
+        const syncedOrder = Array.isArray(syncedSpace?.execHostOrder)
+          ? [...syncedSpace.execHostOrder]
+          : Array.isArray(res.execHostOrder)
+            ? [...res.execHostOrder]
+            : nextOrder;
+        const rawActive = syncedSpace?.activeExecHostId ?? res.activeExecHostId;
+        const syncedActive =
+          rawActive !== undefined ? String(rawActive || '').trim() : optimisticActive;
+        setExecMode(syncedMode);
+        setExecHostOrder(syncedOrder);
+        setActiveExecHostId(syncedActive);
+      }
+    } catch (e) {
+      if (mountedRef.current) {
+        setExecMode(prevMode);
+        setExecHostOrder(prevOrder);
+        setActiveExecHostId(prevActive);
+        Alert.alert('更新执行模式失败', e instanceof Error ? e.message : String(e));
+      }
+    } finally {
+      execPolicyLockRef.current = false;
+      if (mountedRef.current) {
+        setSavingExecPolicy(false);
+      }
+    }
+  };
+
+  const handleMoveExecHost = (hostId: string, direction: 'up' | 'down') => {
+    const currentIds = orderedSyncDesktopMembers.map(m => m.hostId);
+    const nextOrder = reorderDesktopHostIds(currentIds, hostId, direction);
+    if (nextOrder.every((id, idx) => id === currentIds[idx])) return;
+    void handleUpdateSyncExecPolicy(execMode, nextOrder);
+  };
 
   const handleSelectPreferredExecHost = async (rawHostId: string) => {
     if (!onSetPreferredExecHost || conn.state !== 'connected') return;
@@ -1120,154 +1361,410 @@ export function SettingsScreen({
               </GlassSurface>
 
               {syncSpace && syncDesktopMembers.length > 0 && (
-                <>
-                  <Text style={[styles.groupLabel, { color: theme.text3 }]}>
-                    优先执行主机
-                  </Text>
-                  <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
-                    <View style={styles.cardInner}>
-                      <View style={styles.prefHostChipWrap}>
-                        <Pressable
-                          disabled={
-                            savingPrefHost || conn.state !== 'connected' || !onSetPreferredExecHost
-                          }
-                          onPress={() => void handleSelectPreferredExecHost('')}
-                          style={[
-                            styles.prefHostChip,
-                            {
-                              backgroundColor: !preferredExecHostId ? theme.accentSoft : theme.sub,
-                              borderColor: !preferredExecHostId ? theme.accent : theme.border,
-                              opacity:
-                                savingPrefHost || conn.state !== 'connected' || !onSetPreferredExecHost
-                                  ? 0.6
-                                  : 1,
-                            },
-                          ]}
-                        >
-                          <Ionicons
-                            name="sparkles-outline"
-                            size={12}
-                            color={!preferredExecHostId ? theme.accent : theme.text3}
-                          />
-                          <Text
-                            style={{
-                              color: !preferredExecHostId ? theme.accent : theme.text1,
-                              fontSize: 12.5,
-                              fontWeight: !preferredExecHostId ? '700' : '500',
-                            }}
-                          >
-                            自动分配
-                          </Text>
-                        </Pressable>
-
-                        {syncDesktopMembers.map(member => {
-                          const selected = preferredExecHostId === member.hostId;
-                          const offlineFailover =
-                            selected && (!member.online || preferredExecHostOnline === false);
-                          const displayName =
-                            resolvePeerHostName(
-                              member.hostId,
-                              syncSpace.peers,
-                              member.hostName,
-                              memberAliases || syncSpace.memberAliases,
-                            ) ||
-                            member.hostName ||
-                            member.hostId;
-                          return (
-                            <Pressable
-                              key={member.hostId}
-                              disabled={
-                                savingPrefHost ||
-                                conn.state !== 'connected' ||
-                                !onSetPreferredExecHost
-                              }
-                              onPress={() => void handleSelectPreferredExecHost(member.hostId)}
-                              style={[
-                                styles.prefHostChip,
-                                {
-                                  backgroundColor: selected ? theme.accentSoft : theme.sub,
-                                  borderColor: selected
-                                    ? offlineFailover
-                                      ? theme.warn
-                                      : theme.accent
-                                    : theme.border,
-                                  opacity:
-                                    savingPrefHost ||
-                                    conn.state !== 'connected' ||
-                                    !onSetPreferredExecHost
-                                      ? 0.6
-                                      : member.online || selected
-                                        ? 1
-                                        : 0.72,
-                                },
-                              ]}
-                            >
-                              <View
+                onSetSyncExecPolicy ? (
+                  <>
+                    <Text style={[styles.groupLabel, { color: theme.text3 }]}>
+                      自动执行分配模式
+                    </Text>
+                    <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
+                      <View style={styles.cardInner}>
+                        <View style={styles.prefHostChipWrap}>
+                          {SYNC_EXEC_MODE_OPTIONS.map(opt => {
+                            const selected = execMode === opt.mode;
+                            const disabled =
+                              savingExecPolicy ||
+                              conn.state !== 'connected' ||
+                              !onSetSyncExecPolicy;
+                            return (
+                              <Pressable
+                                key={opt.mode}
+                                disabled={disabled}
+                                onPress={() => void handleUpdateSyncExecPolicy(opt.mode)}
                                 style={[
-                                  styles.statusDot,
-                                  { backgroundColor: member.online ? theme.ok : theme.text3 },
+                                  styles.prefHostChip,
+                                  {
+                                    backgroundColor: selected ? theme.accentSoft : theme.sub,
+                                    borderColor: selected ? theme.accent : theme.border,
+                                    opacity: disabled ? 0.6 : 1,
+                                  },
                                 ]}
-                              />
-                              <Text
-                                style={{
-                                  color: selected ? theme.accent : theme.text1,
-                                  fontSize: 12.5,
-                                  fontWeight: selected ? '700' : '500',
-                                  maxWidth: 136,
-                                }}
-                                numberOfLines={1}
                               >
-                                {displayName}
-                              </Text>
-                              {selected && (
+                                <Ionicons
+                                  name={opt.icon}
+                                  size={12}
+                                  color={selected ? theme.accent : theme.text3}
+                                />
+                                <Text
+                                  style={{
+                                    color: selected ? theme.accent : theme.text1,
+                                    fontSize: 12.5,
+                                    fontWeight: selected ? '700' : '500',
+                                  }}
+                                >
+                                  {opt.label}
+                                </Text>
+                              </Pressable>
+                            );
+                          })}
+                        </View>
+
+                        {(execMode === 'ordered' || execMode === 'round_robin') && (
+                          <View style={styles.execOrderList}>
+                            {orderedSyncDesktopMembers.map((member, idx) => {
+                              const effectiveActiveId =
+                                activeExecHostId ||
+                                (execMode === 'ordered'
+                                  ? orderedSyncDesktopMembers.find(m => m.online)?.hostId || ''
+                                  : '');
+                              const isActive =
+                                Boolean(effectiveActiveId) &&
+                                effectiveActiveId === member.hostId;
+                              const isTakeover =
+                                execMode === 'ordered' && isActive && idx > 0;
+                              const isFirstOffline =
+                                execMode === 'ordered' && idx === 0 && !member.online;
+                              const displayName =
+                                resolvePeerHostName(
+                                  member.hostId,
+                                  syncSpace.peers,
+                                  member.hostName,
+                                  memberAliases || syncSpace.memberAliases,
+                                ) ||
+                                member.hostName ||
+                                member.hostId;
+                              const canMoveUp =
+                                idx > 0 &&
+                                !savingExecPolicy &&
+                                conn.state === 'connected';
+                              const canMoveDown =
+                                idx < orderedSyncDesktopMembers.length - 1 &&
+                                !savingExecPolicy &&
+                                conn.state === 'connected';
+                              return (
                                 <View
+                                  key={member.hostId}
                                   style={[
-                                    styles.prefHostTag,
+                                    styles.execOrderRow,
                                     {
-                                      backgroundColor: theme.accentSoft,
-                                      borderColor: theme.accentBorder,
+                                      backgroundColor: isActive ? theme.accentSoft : theme.sub,
+                                      borderColor: isActive
+                                        ? isTakeover
+                                          ? theme.warn
+                                          : theme.accent
+                                        : isFirstOffline
+                                          ? theme.warnBorder
+                                          : theme.border,
+                                      opacity: member.online || isActive ? 1 : 0.72,
                                     },
                                   ]}
                                 >
+                                  <View
+                                    style={[
+                                      styles.execRankBadge,
+                                      {
+                                        backgroundColor:
+                                          idx === 0 || isActive
+                                            ? theme.accentSoft
+                                            : theme.card,
+                                        borderColor:
+                                          idx === 0 || isActive
+                                            ? theme.accentBorder
+                                            : theme.border,
+                                      },
+                                    ]}
+                                  >
+                                    <Text
+                                      style={{
+                                        color:
+                                          idx === 0 || isActive
+                                            ? theme.accent
+                                            : theme.text2,
+                                        fontSize: 11,
+                                        fontWeight: '700',
+                                      }}
+                                    >
+                                      #{idx + 1}
+                                    </Text>
+                                  </View>
+                                  <View
+                                    style={[
+                                      styles.statusDot,
+                                      {
+                                        backgroundColor: member.online
+                                          ? theme.ok
+                                          : theme.text3,
+                                      },
+                                    ]}
+                                  />
                                   <Text
                                     style={{
-                                      color: theme.accent,
-                                      fontSize: 10.5,
-                                      fontWeight: '700',
+                                      flex: 1,
+                                      color: isActive ? theme.accent : theme.text1,
+                                      fontSize: 13,
+                                      fontWeight: isActive || idx === 0 ? '700' : '500',
                                     }}
+                                    numberOfLines={1}
                                   >
-                                    ★ 优先
+                                    {displayName}
                                   </Text>
+                                  {isActive && (
+                                    <View
+                                      style={[
+                                        styles.prefHostTag,
+                                        {
+                                          backgroundColor: isTakeover
+                                            ? theme.warnSoft
+                                            : theme.okSoft,
+                                          borderColor: isTakeover
+                                            ? theme.warnBorder
+                                            : theme.okBorder,
+                                        },
+                                      ]}
+                                    >
+                                      <Text
+                                        style={{
+                                          color: isTakeover ? theme.warn : theme.ok,
+                                          fontSize: 10.5,
+                                          fontWeight: '700',
+                                        }}
+                                      >
+                                        {isTakeover ? '当前接管' : '当前执行'}
+                                      </Text>
+                                    </View>
+                                  )}
+                                  {!isActive && isFirstOffline && (
+                                    <View
+                                      style={[
+                                        styles.prefHostTag,
+                                        {
+                                          backgroundColor: theme.warnSoft,
+                                          borderColor: theme.warnBorder,
+                                        },
+                                      ]}
+                                    >
+                                      <Text
+                                        style={{
+                                          color: theme.warn,
+                                          fontSize: 10.5,
+                                          fontWeight: '700',
+                                        }}
+                                      >
+                                        离线·自动接管
+                                      </Text>
+                                    </View>
+                                  )}
+                                  {orderedSyncDesktopMembers.length > 1 && (
+                                    <View style={styles.execOrderBtnGroup}>
+                                      <Pressable
+                                        accessibilityLabel="上移"
+                                        disabled={!canMoveUp}
+                                        onPress={() =>
+                                          handleMoveExecHost(member.hostId, 'up')
+                                        }
+                                        style={[
+                                          styles.execOrderBtn,
+                                          {
+                                            backgroundColor: theme.card,
+                                            borderColor: theme.border,
+                                            opacity: canMoveUp ? 1 : 0.35,
+                                          },
+                                        ]}
+                                      >
+                                        <Text
+                                          style={{
+                                            color: theme.text1,
+                                            fontSize: 12.5,
+                                            fontWeight: '700',
+                                          }}
+                                        >
+                                          ↑
+                                        </Text>
+                                      </Pressable>
+                                      <Pressable
+                                        accessibilityLabel="下移"
+                                        disabled={!canMoveDown}
+                                        onPress={() =>
+                                          handleMoveExecHost(member.hostId, 'down')
+                                        }
+                                        style={[
+                                          styles.execOrderBtn,
+                                          {
+                                            backgroundColor: theme.card,
+                                            borderColor: theme.border,
+                                            opacity: canMoveDown ? 1 : 0.35,
+                                          },
+                                        ]}
+                                      >
+                                        <Text
+                                          style={{
+                                            color: theme.text1,
+                                            fontSize: 12.5,
+                                            fontWeight: '700',
+                                          }}
+                                        >
+                                          ↓
+                                        </Text>
+                                      </Pressable>
+                                    </View>
+                                  )}
                                 </View>
-                              )}
-                              {offlineFailover && (
-                                <View
-                                  style={[
-                                    styles.prefHostTag,
-                                    {
-                                      backgroundColor: theme.warnSoft,
-                                      borderColor: theme.warnBorder,
-                                    },
-                                  ]}
-                                >
-                                  <Text
-                                    style={{
-                                      color: theme.warn,
-                                      fontSize: 10.5,
-                                      fontWeight: '700',
-                                    }}
-                                  >
-                                    离线·自动接管
-                                  </Text>
-                                </View>
-                              )}
-                            </Pressable>
-                          );
-                        })}
+                              );
+                            })}
+                          </View>
+                        )}
                       </View>
-                    </View>
-                  </GlassSurface>
-                </>
+                    </GlassSurface>
+                  </>
+                ) : onSetPreferredExecHost ? (
+                  <>
+                    <Text style={[styles.groupLabel, { color: theme.text3 }]}>
+                      优先执行主机
+                    </Text>
+                    <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
+                      <View style={styles.cardInner}>
+                        <View style={styles.prefHostChipWrap}>
+                          <Pressable
+                            disabled={
+                              savingPrefHost || conn.state !== 'connected' || !onSetPreferredExecHost
+                            }
+                            onPress={() => void handleSelectPreferredExecHost('')}
+                            style={[
+                              styles.prefHostChip,
+                              {
+                                backgroundColor: !preferredExecHostId ? theme.accentSoft : theme.sub,
+                                borderColor: !preferredExecHostId ? theme.accent : theme.border,
+                                opacity:
+                                  savingPrefHost || conn.state !== 'connected' || !onSetPreferredExecHost
+                                    ? 0.6
+                                    : 1,
+                              },
+                            ]}
+                          >
+                            <Ionicons
+                              name="sparkles-outline"
+                              size={12}
+                              color={!preferredExecHostId ? theme.accent : theme.text3}
+                            />
+                            <Text
+                              style={{
+                                color: !preferredExecHostId ? theme.accent : theme.text1,
+                                fontSize: 12.5,
+                                fontWeight: !preferredExecHostId ? '700' : '500',
+                              }}
+                            >
+                              自动分配
+                            </Text>
+                          </Pressable>
+
+                          {syncDesktopMembers.map(member => {
+                            const selected = preferredExecHostId === member.hostId;
+                            const offlineFailover =
+                              selected && (!member.online || preferredExecHostOnline === false);
+                            const displayName =
+                              resolvePeerHostName(
+                                member.hostId,
+                                syncSpace.peers,
+                                member.hostName,
+                                memberAliases || syncSpace.memberAliases,
+                              ) ||
+                              member.hostName ||
+                              member.hostId;
+                            return (
+                              <Pressable
+                                key={member.hostId}
+                                disabled={
+                                  savingPrefHost ||
+                                  conn.state !== 'connected' ||
+                                  !onSetPreferredExecHost
+                                }
+                                onPress={() => void handleSelectPreferredExecHost(member.hostId)}
+                                style={[
+                                  styles.prefHostChip,
+                                  {
+                                    backgroundColor: selected ? theme.accentSoft : theme.sub,
+                                    borderColor: selected
+                                      ? offlineFailover
+                                        ? theme.warn
+                                        : theme.accent
+                                      : theme.border,
+                                    opacity:
+                                      savingPrefHost ||
+                                      conn.state !== 'connected' ||
+                                      !onSetPreferredExecHost
+                                        ? 0.6
+                                        : member.online || selected
+                                          ? 1
+                                          : 0.72,
+                                  },
+                                ]}
+                              >
+                                <View
+                                  style={[
+                                    styles.statusDot,
+                                    { backgroundColor: member.online ? theme.ok : theme.text3 },
+                                  ]}
+                                />
+                                <Text
+                                  style={{
+                                    color: selected ? theme.accent : theme.text1,
+                                    fontSize: 12.5,
+                                    fontWeight: selected ? '700' : '500',
+                                    maxWidth: 136,
+                                  }}
+                                  numberOfLines={1}
+                                >
+                                  {displayName}
+                                </Text>
+                                {selected && (
+                                  <View
+                                    style={[
+                                      styles.prefHostTag,
+                                      {
+                                        backgroundColor: theme.accentSoft,
+                                        borderColor: theme.accentBorder,
+                                      },
+                                    ]}
+                                  >
+                                    <Text
+                                      style={{
+                                        color: theme.accent,
+                                        fontSize: 10.5,
+                                        fontWeight: '700',
+                                      }}
+                                    >
+                                      ★ 优先
+                                    </Text>
+                                  </View>
+                                )}
+                                {offlineFailover && (
+                                  <View
+                                    style={[
+                                      styles.prefHostTag,
+                                      {
+                                        backgroundColor: theme.warnSoft,
+                                        borderColor: theme.warnBorder,
+                                      },
+                                    ]}
+                                  >
+                                    <Text
+                                      style={{
+                                        color: theme.warn,
+                                        fontSize: 10.5,
+                                        fontWeight: '700',
+                                      }}
+                                    >
+                                      离线·自动接管
+                                    </Text>
+                                  </View>
+                                )}
+                              </Pressable>
+                            );
+                          })}
+                        </View>
+                      </View>
+                    </GlassSurface>
+                  </>
+                ) : null
               )}
 
               <Text style={[styles.groupLabel, { color: theme.text3 }]}>
@@ -2817,5 +3314,40 @@ const styles = StyleSheet.create({
     paddingVertical: 1.5,
     borderRadius: RADIUS.pill,
     borderWidth: StyleSheet.hairlineWidth,
+  },
+  execOrderList: {
+    marginTop: 10,
+    gap: 7,
+  },
+  execOrderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: RADIUS.md,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  execRankBadge: {
+    minWidth: 26,
+    paddingHorizontal: 5,
+    paddingVertical: 2,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  execOrderBtnGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  execOrderBtn: {
+    width: 26,
+    height: 26,
+    borderRadius: RADIUS.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
 });

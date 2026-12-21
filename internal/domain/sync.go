@@ -341,6 +341,9 @@ type SyncStatus struct {
 	MemberAliases           map[string]string   `json:"memberAliases,omitempty"`
 	PreferredExecHostID     string              `json:"preferredExecHostId,omitempty"`
 	PreferredExecHostOnline bool                `json:"preferredExecHostOnline,omitempty"`
+	ExecMode                string              `json:"execMode,omitempty"`
+	ExecHostOrder           []string            `json:"execHostOrder,omitempty"`
+	ActiveExecHostID        string              `json:"activeExecHostId,omitempty"`
 	Peers                   []SyncPeerProfile   `json:"peers,omitempty"`
 	RepoMappings        []LocalRepoMapping  `json:"repoMappings,omitempty"`
 	CloneNotice         *MachineCloneNotice `json:"cloneNotice,omitempty"`

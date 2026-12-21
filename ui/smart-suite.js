@@ -14325,8 +14325,10 @@
   function renderRelHostPickerHTML(selectId, compact = false) {
     const hosts = window.StarHelmSync?.getDispatchTargetHosts?.(C()?.ui?.snap) || [];
     if (hosts.length < 2) return '';
-    const pref = window.StarHelmSync?.getPreferredExecHostInfo?.(C()?.ui?.snap?.syncStatus);
-    const prefIdLower = String(pref?.hostId || '').trim().toLowerCase();
+    const policy = window.StarHelmSync?.getExecPolicyInfo?.(C()?.ui?.snap?.syncStatus);
+    const policyMode = policy?.mode || 'auto';
+    const activeLower = String(policy?.activeHostId || '').trim().toLowerCase();
+    const orderLower = Array.isArray(policy?.order) ? policy.order.map(id => String(id || '').trim().toLowerCase()) : [];
     const saved = String(S.relTargetHostId || '').trim();
     const validSaved = saved && hosts.some(h => !h.isSelf && h.hostId === saved && h.reachable) ? saved : '';
     if (saved && !validSaved) S.relTargetHostId = '';
@@ -14337,8 +14339,21 @@
           ${hosts.map(h => {
             const val = h.isSelf ? '' : h.hostId;
             const isSel = h.isSelf ? !validSaved : (validSaved === h.hostId);
-            const isPref = Boolean(prefIdLower && String(h.hostId || '').trim().toLowerCase() === prefIdLower);
-            const lbl = (h.isSelf ? `本机 (${h.hostName})` : `${h.hostName} (${h.loadText})`) + (isPref ? ' ★ 优先' : '');
+            const hidLower = String(h.hostId || '').trim().toLowerCase();
+            const rank = orderLower.indexOf(hidLower) + 1;
+            const isAct = Boolean(activeLower && hidLower === activeLower);
+            let tag = '';
+            if (policyMode === 'ordered') {
+              if (rank === 1 && isAct) tag = ' · #1 ★ 优先';
+              else if (rank === 1) tag = ' · #1';
+              else if (isAct) tag = ` · ${rank > 0 ? `#${rank} ` : ''}接管`;
+              else if (rank > 0) tag = ` · #${rank}`;
+            } else if (policyMode === 'round_robin' && rank > 0) {
+              tag = ` · #${rank}`;
+            } else if (policyMode === 'least_busy' && isAct) {
+              tag = ' · 最闲';
+            }
+            const lbl = (h.isSelf ? `本机 (${h.hostName})` : `${h.hostName} (${h.loadText})`) + tag;
             return `<option value="${esc(val)}"${isSel ? ' selected' : ''}${!h.reachable ? ' disabled' : ''}>${esc(lbl)}</option>`;
           }).join('')}
         </select>

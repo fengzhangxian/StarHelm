@@ -147,6 +147,25 @@ func (m *Manager) OnSettingsChanged() {
 	m.pumpQueue()
 }
 
+// OnSyncChanged scans locally synced CRStatusQueued items and enqueues any assigned to this host
+// under the active multi-host execution policy (e.g. round_robin / random / least_busy).
+func (m *Manager) OnSyncChanged(ctx context.Context) {
+	if m == nil || m.store == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = m.baseCtx
+	}
+	cfg, err := m.store.LoadSettings(ctx)
+	if err != nil || !cfg.EffectiveFeatures().CodeReview {
+		return
+	}
+	if picked := m.pickupQueuedReviews(ctx); picked > 0 {
+		m.pumpQueue()
+		m.emitChanged(nil)
+	}
+}
+
 // SetSyncCoordinator wires the distributed multi-host sync coordinator into the Code Review manager.
 // When coord is nil or disabled, all multi-host guards are transparent no-ops.
 func (m *Manager) SetSyncCoordinator(coord domain.SyncCoordinator) {
@@ -155,18 +174,29 @@ func (m *Manager) SetSyncCoordinator(coord domain.SyncCoordinator) {
 	m.mu.Unlock()
 }
 
+type autoExecPolicyDeferrer interface {
+	ShouldDeferAutoExecution(ctx context.Context, workKey string) (string, bool)
+}
+
 type preferredHostDeferrer interface {
 	ShouldDeferToPreferredHost(ctx context.Context) (string, bool)
 }
 
-func shouldDeferToPreferredHost(ctx context.Context, coord domain.SyncCoordinator) (string, bool) {
+func shouldDeferAutoExecution(ctx context.Context, coord domain.SyncCoordinator, workKey string) (string, bool) {
 	if coord == nil || !coord.IsEnabled() {
 		return "", false
+	}
+	if d, ok := coord.(autoExecPolicyDeferrer); ok {
+		return d.ShouldDeferAutoExecution(ctx, workKey)
 	}
 	if d, ok := coord.(preferredHostDeferrer); ok {
 		return d.ShouldDeferToPreferredHost(ctx)
 	}
 	return "", false
+}
+
+func shouldDeferToPreferredHost(ctx context.Context, coord domain.SyncCoordinator) (string, bool) {
+	return shouldDeferAutoExecution(ctx, coord, "")
 }
 
 func (m *Manager) activeSyncCoord() domain.SyncCoordinator {
@@ -299,6 +329,14 @@ func (m *Manager) RunLoop(ctx context.Context) {
 				m.mu.Unlock()
 				if dueNow {
 					_, _ = m.SyncNow(ctx, false)
+				} else if picked := m.pickupQueuedReviews(ctx); picked > 0 {
+					m.pumpQueue()
+					m.emitChanged(nil)
+				}
+			} else if cfg2.EffectiveFeatures().CodeReview {
+				if picked := m.pickupQueuedReviews(ctx); picked > 0 {
+					m.pumpQueue()
+					m.emitChanged(nil)
 				}
 			}
 		case <-timer.C:
@@ -306,6 +344,11 @@ func (m *Manager) RunLoop(ctx context.Context) {
 			crNow := cfgNow.EffectiveCodeReviewConfig()
 			if cfgNow.EffectiveFeatures().CodeReview && crNow.AutoPollEnabled && crNow.PollIntervalSec > 0 {
 				_, _ = m.SyncNow(ctx, false)
+			} else if cfgNow.EffectiveFeatures().CodeReview {
+				if picked := m.pickupQueuedReviews(ctx); picked > 0 {
+					m.pumpQueue()
+					m.emitChanged(nil)
+				}
 			}
 		}
 	}
@@ -357,7 +400,8 @@ func (m *Manager) recoverOnStartup(ctx context.Context) {
 					continue
 				}
 				if enabled {
-					if _, deferToPreferred := shouldDeferToPreferredHost(ctx, syncCoord); !deferToPreferred {
+					workKey := "cr:" + it.RepoName + "#" + it.LocalID
+					if _, deferExec := shouldDeferAutoExecution(ctx, syncCoord, workKey); !deferExec {
 						m.enqueue(it.ID)
 					}
 					continue
@@ -674,16 +718,24 @@ func (m *Manager) SyncNow(ctx context.Context, manual bool) (*domain.CodeReviewS
 		m.mu.Unlock()
 	}()
 
-	// P0-6d: Guard automatic background polling with preferred execution host deferral & a distributed
+	// P0-6d: Guard automatic background polling with multi-host execution policy deferral & a distributed
 	// worker lease (TTL=3m) so multiple desktop hosts in the same Sync Space do not hammer Yunxiao Codeup
 	// concurrently. Manual user-triggered refreshes (manual=true) always bypass both checks.
+	// Even when Codeup polling is deferred or another host holds the poll lease, still scan locally synced
+	// CRStatusQueued items so round_robin / random / least_busy peers pick up MRs assigned to this host.
 	if !manual {
 		if coord := m.activeSyncCoord(); coord != nil {
-			if _, deferToPreferred := shouldDeferToPreferredHost(ctx, coord); deferToPreferred {
+			if _, deferPoll := shouldDeferAutoExecution(ctx, coord, "worker:code_review_poll"); deferPoll {
 				nowSkip := time.Now().UTC()
 				m.mu.Lock()
 				m.lastPollAt = &nowSkip
 				m.mu.Unlock()
+				if cfg.EffectiveFeatures().CodeReview {
+					if picked := m.pickupQueuedReviews(ctx); picked > 0 {
+						m.pumpQueue()
+						m.emitChanged(nil)
+					}
+				}
 				return m.SummaryStats(ctx), nil
 			}
 			lCtx, lCancel := context.WithTimeout(ctx, 5*time.Second)
@@ -694,6 +746,12 @@ func (m *Manager) SyncNow(ctx context.Context, manual bool) (*domain.CodeReviewS
 				m.mu.Lock()
 				m.lastPollAt = &nowSkip
 				m.mu.Unlock()
+				if cfg.EffectiveFeatures().CodeReview {
+					if picked := m.pickupQueuedReviews(ctx); picked > 0 {
+						m.pumpQueue()
+						m.emitChanged(nil)
+					}
+				}
 				return m.SummaryStats(ctx), nil
 			}
 		}
@@ -1032,17 +1090,14 @@ func (m *Manager) SyncNow(ctx context.Context, manual bool) (*domain.CodeReviewS
 	return m.SummaryStats(ctx), nil
 }
 
-// pickupQueuedReviews scans stored CRStatusQueued items when this host is eligible to execute
-// automatic reviews (preferred host itself, no preferred host configured, or preferred host offline),
-// ensuring queued items fail over seamlessly when the preferred host goes offline.
+// pickupQueuedReviews scans stored CRStatusQueued items and enqueues those assigned to this host
+// under the active multi-host execution policy (per-item workKey "cr:<repo>#<localID>"), supporting
+// both preferred-host failover and per-MR distribution in round_robin / random / least_busy modes.
 func (m *Manager) pickupQueuedReviews(ctx context.Context) int {
 	if m == nil || m.store == nil {
 		return 0
 	}
 	coord := m.activeSyncCoord()
-	if _, deferToPreferred := shouldDeferToPreferredHost(ctx, coord); deferToPreferred {
-		return 0
-	}
 	items, err := m.store.ListActiveCodeReviews(ctx)
 	if err != nil {
 		return 0
@@ -1059,6 +1114,12 @@ func (m *Manager) pickupQueuedReviews(ctx context.Context) int {
 		reviewerHost := strings.TrimSpace(it.ReviewerHostID)
 		if reviewerHost != "" && (selfHostID == "" || !strings.EqualFold(reviewerHost, selfHostID)) {
 			continue
+		}
+		if coord != nil {
+			workKey := "cr:" + it.RepoName + "#" + it.LocalID
+			if _, deferExec := shouldDeferAutoExecution(ctx, coord, workKey); deferExec {
+				continue
+			}
 		}
 		m.mu.Lock()
 		already := m.inQueue[it.ID]
@@ -1575,8 +1636,9 @@ func (m *Manager) executeReviewWithMode(ctx context.Context, id string, gen uint
 
 	syncCoord := m.activeSyncCoord()
 	if !isManualTrigger && syncCoord != nil {
-		if _, deferToPreferred := shouldDeferToPreferredHost(workCtx, syncCoord); deferToPreferred {
-			// Leave the item in CRStatusQueued without acquiring cr:* lease so the online preferred host picks it up.
+		workKey := "cr:" + item.RepoName + "#" + item.LocalID
+		if _, deferExec := shouldDeferAutoExecution(workCtx, syncCoord, workKey); deferExec {
+			// Leave the item in CRStatusQueued without acquiring cr:* lease so the assigned host picks it up.
 			return
 		}
 	}

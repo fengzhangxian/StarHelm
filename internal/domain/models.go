@@ -731,6 +731,8 @@ type AppSettings struct {
 	Sync                    *SyncConfig          `json:"sync,omitempty"`
 	SyncMemberAliases       map[string]string    `json:"syncMemberAliases,omitempty"`
 	SyncPreferredExecHostID string               `json:"syncPreferredExecHostId,omitempty"`
+	SyncExecMode            string               `json:"syncExecMode,omitempty"`
+	SyncExecHostOrder       []string             `json:"syncExecHostOrder,omitempty"`
 	DesktopWidget           *DesktopWidgetConfig `json:"desktopWidget,omitempty"`
 	OnboardingCompleted bool                 `json:"onboardingCompleted"`
 	CloudAIProtocol     string        `json:"cloudAiProtocol,omitempty"` // openai | anthropic
@@ -739,6 +741,40 @@ type AppSettings struct {
 	HasCloudAIAPIKey    bool          `json:"hasCloudAiApiKey,omitempty"`
 	CloudAIModel        string        `json:"cloudAiModel,omitempty"`
 	CloudAISystemPrompt string        `json:"cloudAiSystemPrompt,omitempty"`
+}
+
+// Sync execution policy modes shared across all desktops and mobile via LWW CRDT.
+const (
+	SyncExecModeAuto       = "auto"
+	SyncExecModeOrdered    = "ordered"
+	SyncExecModeRoundRobin = "round_robin"
+	SyncExecModeRandom     = "random"
+	SyncExecModeLeastBusy  = "least_busy"
+)
+
+// ParseSyncExecMode validates and canonicalizes a sync execution policy mode.
+// Empty string is accepted as SyncExecModeAuto; unrecognized values return (SyncExecModeAuto, false).
+func ParseSyncExecMode(mode string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "", SyncExecModeAuto:
+		return SyncExecModeAuto, true
+	case SyncExecModeOrdered:
+		return SyncExecModeOrdered, true
+	case SyncExecModeRoundRobin:
+		return SyncExecModeRoundRobin, true
+	case SyncExecModeRandom:
+		return SyncExecModeRandom, true
+	case SyncExecModeLeastBusy:
+		return SyncExecModeLeastBusy, true
+	default:
+		return SyncExecModeAuto, false
+	}
+}
+
+// NormalizeSyncExecMode returns the canonical sync execution policy mode, defaulting empty or unknown values to SyncExecModeAuto.
+func NormalizeSyncExecMode(mode string) string {
+	canon, _ := ParseSyncExecMode(mode)
+	return canon
 }
 
 // DesktopWidgetConfig persists preferences and screen bounds for StarHelm's native desktop sticky widget.

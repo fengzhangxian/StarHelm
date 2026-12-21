@@ -1357,13 +1357,25 @@
         </div>` : `
         <div class="s-card">
           ${(() => {
-            const prefInfo = getPreferredExecHostInfo(st);
+            const policy = getExecPolicyInfo(st);
             const desktopMembers = members.filter(m => String(m.role || '') !== 'mobile_client');
             const mViews = desktopMembers.map(m => resolveMemberUpdateView(m, peerByID.get(m.hostId), m.hostId === st.hostId, S.multiUpdate));
             const upgradingCnt = mViews.filter(v => v.isUpgrading).length;
             const doneCnt = mViews.filter(v => v.state === 'up_to_date').length;
             const actionableCnt = mViews.filter(v => v.canAutoUpgrade).length;
             const allLatest = Boolean(S.multiUpdate) && mViews.length > 0 && mViews.every(v => v.state === 'up_to_date');
+            let policyPillHtml = '';
+            if (policy.mode === 'ordered') {
+              policyPillHtml = (policy.activeOnline && policy.activeHostName)
+                ? `<span class="sync-pref-pill">★ 顺序优先 · 当前 ${esc(policy.activeHostName)}</span>`
+                : `<span class="sync-pref-pill is-offline">★ 顺序优先 · 离线待接管</span>`;
+            } else if (policy.mode === 'round_robin') {
+              policyPillHtml = `<span class="sync-pref-pill">↻ 轮换均衡</span>`;
+            } else if (policy.mode === 'random') {
+              policyPillHtml = `<span class="sync-pref-pill">⇄ 随机分配</span>`;
+            } else if (policy.mode === 'least_busy') {
+              policyPillHtml = `<span class="sync-pref-pill">◎ 最闲优先</span>`;
+            }
             let updAllBtn = '';
             if (S.multiUpdateTriggering) {
               updAllBtn = `<button type="button" class="btn primary is-loading" disabled><span class="btn-spin" aria-hidden="true"></span><span>下发中…</span></button>`;
@@ -1378,7 +1390,7 @@
           <div class="conn-sec-hd">
             <div class="sync-members-hd-l">
               <span class="cr-section-lbl">空间成员（${members.length} 台）</span>
-              ${prefInfo ? `<span class="sync-pref-pill${prefInfo.online ? '' : ' is-offline'}">★ 优先执行：${esc(prefInfo.displayName)}${prefInfo.online ? '' : ' · 离线自动接管'}</span>` : ''}
+              ${policyPillHtml}
             </div>
             <div class="sync-btn-row">
               <button type="button" class="btn" data-sync-check-updates="1"${S.busy || S.multiUpdateChecking || S.multiUpdateTriggering ? ' disabled' : ''}>${S.multiUpdateChecking ? '检查中…' : '检查多端更新'}</button>
@@ -1469,22 +1481,74 @@
               </div>
             </div>` : ''}
 
+          ${(() => {
+            const policy = getExecPolicyInfo(st);
+            return `
+          <div class="sync-exec-policy-bar">
+            <span class="sync-exec-policy-lbl">执行策略</span>
+            <div class="sync-exec-mode-seg" role="radiogroup" aria-label="执行策略">
+              ${EXEC_POLICY_MODES.map(opt => {
+                const isAct = policy.mode === opt.id;
+                return `<button type="button" class="sync-exec-mode-btn${isAct ? ' is-active' : ''}" role="radio" aria-checked="${isAct ? 'true' : 'false'}" data-sync-exec-mode="${opt.id}"${S.busy || S.settingPreferredBusy ? ' disabled' : ''}>${opt.label}</button>`;
+              }).join('')}
+            </div>
+          </div>`;
+          })()}
+
           <div class="sync-list">
             ${(() => {
-              const prefInfo = getPreferredExecHostInfo(st);
-              const prefHostLower = prefInfo ? prefInfo.hostId.toLowerCase() : '';
-              return members.map(m => {
+              const policy = getExecPolicyInfo(st);
+              const isOrderedView = policy.mode === 'ordered' || policy.mode === 'round_robin';
+              const activeLower = String(policy.activeHostId || '').trim().toLowerCase();
+              const rankByIdLower = new Map();
+              policy.order.forEach((hid, idx) => {
+                const low = String(hid || '').trim().toLowerCase();
+                if (low && !rankByIdLower.has(low)) rankByIdLower.set(low, idx + 1);
+              });
+              const desktopList = [];
+              const mobileList = [];
+              for (const m of members) {
+                const role = String(m?.role || '').trim().toLowerCase();
+                if (role === 'mobile_client' || role === 'mobile') {
+                  mobileList.push(m);
+                } else {
+                  desktopList.push(m);
+                }
+              }
+              const orderedMembers = isOrderedView
+                ? [
+                    ...desktopList.slice().sort((a, b) => {
+                      const ra = rankByIdLower.get(String(a?.hostId || '').trim().toLowerCase()) || 9999;
+                      const rb = rankByIdLower.get(String(b?.hostId || '').trim().toLowerCase()) || 9999;
+                      return ra - rb;
+                    }),
+                    ...mobileList,
+                  ]
+                : members;
+              const desktopCount = desktopList.length;
+              return orderedMembers.map(m => {
               const peer = peerByID.get(m.hostId);
               const isSelf = m.hostId === st.hostId;
-              const isDesktop = String(m.role || '').trim().toLowerCase() !== 'mobile_client';
-              const isPreferred = Boolean(prefHostLower && isDesktop && String(m.hostId || '').trim().toLowerCase() === prefHostLower);
+              const roleLower = String(m.role || '').trim().toLowerCase();
+              const isDesktop = roleLower !== 'mobile_client' && roleLower !== 'mobile';
+              const hidLower = String(m.hostId || '').trim().toLowerCase();
               const online = isSelf || Boolean(peer?.online);
+              const rank = isDesktop ? (rankByIdLower.get(hidLower) || 0) : 0;
+              const isActiveExec = Boolean(isDesktop && online && activeLower && hidLower === activeLower);
+              let statusChipHtml = '';
+              if (policy.mode === 'ordered' && isActiveExec) {
+                statusChipHtml = (policy.isFailover || rank > 1)
+                  ? '<span class="sync-pref-chip is-failover">当前接管</span>'
+                  : '<span class="sync-pref-chip">当前执行</span>';
+              } else if (policy.mode === 'least_busy' && isActiveExec) {
+                statusChipHtml = '<span class="sync-pref-chip">当前最闲</span>';
+              }
               const isRevoking = S.busy && S.busyAction === 'revoke' && S.revokingHostId === m.hostId;
-              const effectiveCustomName = String(m.customName || lookupAlias(st.memberAliases, String(m.hostId || '').trim().toLowerCase()) || '').trim();
+              const effectiveCustomName = String(m.customName || lookupAlias(st.memberAliases, hidLower) || '').trim();
               const displayName = String(effectiveCustomName || peer?.hostName || m.hostName || m.hostId).trim();
               const origHostName = String(m.hostName || '').trim();
               const origHint = (effectiveCustomName && origHostName && effectiveCustomName !== origHostName) ? `原名 ${origHostName} · ` : '';
-              const isRenaming = Boolean(S.renamingHostId && String(S.renamingHostId).trim().toLowerCase() === String(m.hostId || '').trim().toLowerCase());
+              const isRenaming = Boolean(S.renamingHostId && String(S.renamingHostId).trim().toLowerCase() === hidLower);
               const uView = resolveMemberUpdateView(m, peer, isSelf, S.multiUpdate);
               const isHostTriggering = S.multiUpdateHostBusyId === m.hostId;
               const showUpdBtn = !isRenaming && uView.isDesktop && uView.canAutoInstall && !uView.isUpgrading && (uView.needsUpdate || uView.state === 'failed' || uView.state === 'busy');
@@ -1500,6 +1564,7 @@
               return `
                 <div class="sync-member-row${uView.isProgressing ? ' has-prog' : ''}${isRenaming ? ' is-renaming' : ''}">
                   <div class="sync-member-l">
+                    ${isOrderedView && isDesktop && rank > 0 ? `<span class="sync-order-badge${isActiveExec ? ' is-active' : ''}">#${rank}</span>` : ''}
                     <i class="s-dot ${online ? 'ok' : 'muted'}"></i>
                     <div class="sync-member-info">
                       ${isRenaming ? `
@@ -1511,7 +1576,7 @@
                           <strong title="${esc(displayName)}">${esc(displayName)}</strong>
                           ${isSelf ? '<span class="cr-mono-chip">本机</span>' : ''}
                           <span class="cr-mono-chip">${isDesktop ? '桌面端' : '移动端'}</span>
-                          ${isPreferred ? '<span class="sync-pref-chip">★ 优先执行</span>' : ''}
+                          ${statusChipHtml}
                           ${verDiffChip}
                           ${peer?.activeRuns > 0 ? `<span class="cr-mono-chip">运行 ${peer.activeRuns}</span>` : ''}
                           ${renderMemberUpdatePill(uView)}
@@ -1525,9 +1590,11 @@
                       <button type="button" class="btn primary" data-sync-rename-save="${esc(m.hostId)}"${S.renamingSaving ? ' disabled' : ''}>${S.renamingSaving ? '保存中…' : '保存'}</button>
                       <button type="button" class="btn" data-sync-rename-cancel="1"${S.renamingSaving ? ' disabled' : ''}>取消</button>
                     ` : `
-                      ${isDesktop ? (isPreferred
-                        ? `<button type="button" class="btn" data-sync-set-preferred="" aria-label="取消优先执行主机 ${esc(displayName)}"${S.busy || S.renamingSaving || S.settingPreferredBusy ? ' disabled' : ''}>取消优先</button>`
-                        : `<button type="button" class="btn" data-sync-set-preferred="${esc(m.hostId)}" aria-label="将 ${esc(displayName)} 设为优先执行主机"${S.busy || S.renamingSaving || S.settingPreferredBusy ? ' disabled' : ''}>设为优先</button>`) : ''}
+                      ${isOrderedView && isDesktop ? `
+                        <button type="button" class="btn sync-order-btn" data-sync-order-move="up" data-sync-order-host="${esc(m.hostId)}" title="上移" aria-label="上移 ${esc(displayName)}"${rank <= 1 || S.busy || S.renamingSaving || S.settingPreferredBusy ? ' disabled' : ''}>↑</button>
+                        <button type="button" class="btn sync-order-btn" data-sync-order-move="down" data-sync-order-host="${esc(m.hostId)}" title="下移" aria-label="下移 ${esc(displayName)}"${rank <= 0 || rank >= desktopCount || S.busy || S.renamingSaving || S.settingPreferredBusy ? ' disabled' : ''}>↓</button>
+                        ${rank > 1 ? `<button type="button" class="btn sync-order-btn is-top" data-sync-order-move="top" data-sync-order-host="${esc(m.hostId)}" aria-label="将 ${esc(displayName)} 置顶"${S.busy || S.renamingSaving || S.settingPreferredBusy ? ' disabled' : ''}>置顶</button>` : ''}
+                      ` : ''}
                       <button type="button" class="btn" data-sync-rename="${esc(m.hostId)}" aria-label="改名 ${esc(displayName)}"${S.busy || S.renamingSaving ? ' disabled' : ''}>改名</button>
                       ${showUpdBtn ? `<button type="button" class="btn${forceMode ? ' danger' : ' primary'}" data-sync-update-host="${esc(m.hostId)}" data-sync-update-force="${forceMode ? '1' : '0'}" aria-label="更新 ${esc(displayName)}"${S.busy || S.multiUpdateTriggering || isHostTriggering ? ' disabled' : ''}>${esc(updBtnLabel)}</button>` : ''}
                       ${!isSelf ? `<button type="button" class="btn" data-sync-revoke="${esc(m.hostId)}" aria-label="吊销 ${esc(displayName)}"${S.busy ? ' disabled' : ''}>${isRevoking ? '吊销中…' : '吊销'}</button>` : ''}
@@ -1778,20 +1845,190 @@
     return resolveCustomHostName(hid, s, fb);
   }
 
+  const EXEC_POLICY_MODES = [
+    { id: 'auto', label: '自动竞争' },
+    { id: 'ordered', label: '顺序优先' },
+    { id: 'round_robin', label: '轮换均衡' },
+    { id: 'random', label: '随机分配' },
+    { id: 'least_busy', label: '最闲优先' },
+  ];
+  const EXEC_POLICY_LABEL_MAP = Object.freeze({
+    auto: '自动竞争',
+    ordered: '顺序优先',
+    round_robin: '轮换均衡',
+    random: '随机分配',
+    least_busy: '最闲优先',
+  });
+
+  function getExecPolicyInfo(syncStatus) {
+    const ss = (syncStatus && typeof syncStatus === 'object' && syncStatus.syncStatus && typeof syncStatus.syncStatus === 'object')
+      ? syncStatus.syncStatus
+      : (syncStatus || S.status || C()?.ui?.snap?.syncStatus || null);
+    const rawMode = String(ss?.execMode || '').trim().toLowerCase();
+    const prefId = String(ss?.preferredExecHostId || '').trim();
+    const prefLower = prefId.toLowerCase();
+    const mode = Object.prototype.hasOwnProperty.call(EXEC_POLICY_LABEL_MAP, rawMode)
+      ? rawMode
+      : (prefId ? 'ordered' : 'auto');
+    const modeLabel = EXEC_POLICY_LABEL_MAP[mode] || '自动竞争';
+
+    const selfId = String(ss?.hostId || '').trim();
+    const selfLower = selfId.toLowerCase();
+    const members = Array.isArray(ss?.members) ? ss.members : [];
+    const peers = Array.isArray(ss?.peers) ? ss.peers : [];
+    const peerByIdLower = new Map();
+    for (const p of peers) {
+      const pid = String(p?.hostId || '').trim();
+      if (pid) peerByIdLower.set(pid.toLowerCase(), p);
+    }
+
+    const desktopCanonicalByLower = new Map();
+    const desktopIds = [];
+    const mobileLowerSet = new Set();
+    for (const m of members) {
+      const hid = String(m?.hostId || '').trim();
+      if (!hid) continue;
+      const low = hid.toLowerCase();
+      const role = String(m?.role || '').trim().toLowerCase();
+      if (role === 'mobile_client' || role === 'mobile') {
+        mobileLowerSet.add(low);
+        continue;
+      }
+      if (!desktopCanonicalByLower.has(low)) {
+        desktopCanonicalByLower.set(low, hid);
+        desktopIds.push(hid);
+      }
+    }
+    if (desktopIds.length === 0) {
+      if (selfId && !desktopCanonicalByLower.has(selfLower)) {
+        desktopCanonicalByLower.set(selfLower, selfId);
+        desktopIds.push(selfId);
+      }
+      for (const p of peers) {
+        const pid = String(p?.hostId || '').trim();
+        if (!pid) continue;
+        const low = pid.toLowerCase();
+        const role = String(p?.role || '').trim().toLowerCase();
+        if (role === 'mobile_client' || role === 'mobile') {
+          mobileLowerSet.add(low);
+          continue;
+        }
+        if (!desktopCanonicalByLower.has(low)) {
+          desktopCanonicalByLower.set(low, pid);
+          desktopIds.push(pid);
+        }
+      }
+    }
+
+    const rawInputOrder = Array.isArray(ss?.execHostOrder) && ss.execHostOrder.length > 0
+      ? ss.execHostOrder
+      : (prefId ? [prefId] : []);
+    const seenOrder = new Set();
+    const rawOrder = [];
+    for (const entry of rawInputOrder) {
+      const clean = String(entry || '').trim();
+      if (!clean) continue;
+      const low = clean.toLowerCase();
+      if (mobileLowerSet.has(low) || seenOrder.has(low)) continue;
+      if (members.length > 0 && !desktopCanonicalByLower.has(low)) continue;
+      seenOrder.add(low);
+      rawOrder.push(desktopCanonicalByLower.get(low) || clean);
+    }
+    const order = rawOrder.slice();
+    for (const hid of desktopIds) {
+      const low = hid.toLowerCase();
+      if (!seenOrder.has(low)) {
+        seenOrder.add(low);
+        order.push(hid);
+      }
+    }
+
+    const isHostOnline = hid => {
+      const low = String(hid || '').trim().toLowerCase();
+      if (!low) return false;
+      if (selfLower && low === selfLower) return true;
+      const peer = peerByIdLower.get(low);
+      if (peer) return Boolean(peer.online);
+      if (prefLower && low === prefLower && ss?.preferredExecHostOnline !== undefined) {
+        return Boolean(ss.preferredExecHostOnline);
+      }
+      return false;
+    };
+
+    let activeHostId = '';
+    let activeOnline = false;
+    const backendActiveRaw = String(ss?.activeExecHostId || '').trim();
+    if (backendActiveRaw) {
+      const bLow = backendActiveRaw.toLowerCase();
+      activeHostId = desktopCanonicalByLower.get(bLow) || backendActiveRaw;
+      activeOnline = (peerByIdLower.has(bLow) || (selfLower && bLow === selfLower) || (prefLower && bLow === prefLower && ss?.preferredExecHostOnline !== undefined))
+        ? isHostOnline(activeHostId)
+        : true;
+    } else if (mode === 'ordered') {
+      const firstOnline = order.find(hid => isHostOnline(hid)) || '';
+      if (firstOnline) {
+        activeHostId = firstOnline;
+        activeOnline = true;
+      }
+    }
+
+    const activeLower = activeHostId.toLowerCase();
+    const activeIsSelf = Boolean(selfLower && activeLower && activeLower === selfLower);
+    const activeHostName = activeHostId
+      ? (resolveCustomHostName(activeHostId, { syncStatus: ss }, activeIsSelf ? (ss?.hostName || '本机') : '') || activeHostId)
+      : '';
+    const isFailover = Boolean(
+      mode === 'ordered' &&
+      activeHostId &&
+      activeOnline &&
+      order.length > 0 &&
+      order[0].toLowerCase() !== activeLower
+    );
+
+    let autoLabel = '自动（任意在线主机）';
+    if (mode === 'ordered') {
+      autoLabel = (activeOnline && activeHostName)
+        ? `自动（顺序优先：${activeHostName}）`
+        : '自动（顺序优先）';
+    } else if (mode === 'round_robin') {
+      autoLabel = '自动（轮换均衡）';
+    } else if (mode === 'random') {
+      autoLabel = '自动（随机分配）';
+    } else if (mode === 'least_busy') {
+      autoLabel = '自动（最闲优先）';
+    }
+
+    return {
+      mode,
+      modeLabel,
+      autoLabel,
+      order,
+      rawOrder,
+      activeHostId,
+      activeHostName,
+      activeOnline,
+      isFailover,
+    };
+  }
+
   function getPreferredExecHostInfo(syncStatus) {
     const ss = (syncStatus && typeof syncStatus === 'object' && syncStatus.syncStatus && typeof syncStatus.syncStatus === 'object')
       ? syncStatus.syncStatus
       : (syncStatus || S.status || C()?.ui?.snap?.syncStatus || null);
-    const prefId = String(ss?.preferredExecHostId || '').trim();
-    if (!prefId) return null;
+    const policy = getExecPolicyInfo(ss);
+    const prefId = String(ss?.preferredExecHostId || '').trim() || (policy.mode === 'ordered' ? (policy.activeHostId || policy.order[0] || '') : '');
+    if (!prefId || (ss?.execMode && policy.mode !== 'ordered')) return null;
     const prefLower = prefId.toLowerCase();
     const selfId = String(ss?.hostId || '').trim();
     const isSelf = Boolean(selfId && prefLower === selfId.toLowerCase());
     const displayName = resolveCustomHostName(prefId, { syncStatus: ss }, isSelf ? (ss?.hostName || '本机') : '') || prefId;
+    const online = ss?.preferredExecHostOnline !== undefined
+      ? Boolean(ss.preferredExecHostOnline)
+      : Boolean(policy.activeOnline && policy.activeHostId && policy.activeHostId.toLowerCase() === prefLower);
     return {
       hostId: prefId,
       displayName,
-      online: Boolean(ss?.preferredExecHostOnline),
+      online,
       isSelf,
     };
   }
@@ -2515,13 +2752,23 @@
     }
   }
 
-  async function setPreferredExecHost(core, hostId) {
+  async function setExecPolicy(core, mode, hostOrder, toastMsg = '') {
     if (!core?.callBackend || S.settingPreferredBusy) return;
-    const cleanHostId = String(hostId || '').trim();
+    const rawMode = String(mode || '').trim().toLowerCase();
+    const nextMode = Object.prototype.hasOwnProperty.call(EXEC_POLICY_LABEL_MAP, rawMode) ? rawMode : 'auto';
+    const seen = new Set();
+    const nextOrder = [];
+    for (const id of (Array.isArray(hostOrder) ? hostOrder : [])) {
+      const clean = String(id || '').trim();
+      const low = clean.toLowerCase();
+      if (!clean || seen.has(low)) continue;
+      seen.add(low);
+      nextOrder.push(clean);
+    }
     S.settingPreferredBusy = true;
     rerender(true);
     try {
-      const res = await core.callBackend('setSyncPreferredExecHost', { hostId: cleanHostId });
+      const res = await core.callBackend('setSyncExecPolicy', { mode: nextMode, hostOrder: nextOrder });
       const nextSyncStatus = res?.status || res?.syncStatus || res?.snapshot?.syncStatus || null;
       if (nextSyncStatus) {
         setSyncStatus(nextSyncStatus, true);
@@ -2540,18 +2787,27 @@
       if (dispModal?.classList.contains('open')) {
         core.renderDispatchModal?.();
       }
-      if (cleanHostId) {
-        const name = resolveCustomHostName(cleanHostId, nextSyncStatus ? { syncStatus: nextSyncStatus } : core.ui?.snap) || cleanHostId;
-        core.toast?.(`已将「${name}」设为优先执行主机`, 'ok');
-      } else {
-        core.toast?.('已取消优先执行主机，恢复自动分配', 'ok');
-      }
+      const msg = toastMsg || `已切换为「${EXEC_POLICY_LABEL_MAP[nextMode] || nextMode}」`;
+      core.toast?.(msg, 'ok');
     } catch (err) {
-      core.toast?.('设置优先执行主机失败：' + (err?.message || err), 'warn');
+      core.toast?.('更新执行策略失败：' + (err?.message || err), 'warn');
     } finally {
       S.settingPreferredBusy = false;
       if (isSettingsSyncTabOpen()) rerender(true);
     }
+  }
+
+  async function setPreferredExecHost(core, hostId) {
+    const cleanHostId = String(hostId || '').trim();
+    const st = S.status || core?.ui?.snap?.syncStatus || null;
+    const curPolicy = getExecPolicyInfo(st);
+    if (!cleanHostId) {
+      await setExecPolicy(core, 'auto', curPolicy.order, '已切换为「自动竞争」');
+      return;
+    }
+    const nextOrder = [cleanHostId, ...curPolicy.order.filter(id => id.toLowerCase() !== cleanHostId.toLowerCase())];
+    const name = resolveCustomHostName(cleanHostId, st ? { syncStatus: st } : core?.ui?.snap) || cleanHostId;
+    await setExecPolicy(core, 'ordered', nextOrder, `已切换为「顺序优先」（当前优先：${name}）`);
   }
 
   async function generatePairingCode(core) {
@@ -2618,6 +2874,45 @@
       if (!(target instanceof HTMLElement)) return;
       const core = C();
       if (!core?.callBackend) return;
+
+      const execModeBtn = target.closest('[data-sync-exec-mode]');
+      if (execModeBtn) {
+        if (S.busy || S.settingPreferredBusy) return;
+        const nextMode = String(execModeBtn.getAttribute('data-sync-exec-mode') || '').trim().toLowerCase();
+        const st = S.status || core.ui?.snap?.syncStatus || null;
+        const curPolicy = getExecPolicyInfo(st);
+        if (!nextMode || nextMode === curPolicy.mode) return;
+        await setExecPolicy(core, nextMode, curPolicy.order);
+        return;
+      }
+
+      const orderMoveBtn = target.closest('[data-sync-order-move]');
+      if (orderMoveBtn) {
+        if (S.busy || S.renamingSaving || S.settingPreferredBusy) return;
+        const dir = String(orderMoveBtn.getAttribute('data-sync-order-move') || '').trim().toLowerCase();
+        const hid = String(orderMoveBtn.getAttribute('data-sync-order-host') || '').trim();
+        if (!dir || !hid) return;
+        const st = S.status || core.ui?.snap?.syncStatus || null;
+        const curPolicy = getExecPolicyInfo(st);
+        const nextOrder = curPolicy.order.slice();
+        const idx = nextOrder.findIndex(id => String(id || '').trim().toLowerCase() === hid.toLowerCase());
+        if (idx < 0) return;
+        if (dir === 'up') {
+          if (idx <= 0) return;
+          [nextOrder[idx - 1], nextOrder[idx]] = [nextOrder[idx], nextOrder[idx - 1]];
+        } else if (dir === 'down') {
+          if (idx >= nextOrder.length - 1) return;
+          [nextOrder[idx], nextOrder[idx + 1]] = [nextOrder[idx + 1], nextOrder[idx]];
+        } else if (dir === 'top') {
+          if (idx <= 0) return;
+          const [moved] = nextOrder.splice(idx, 1);
+          nextOrder.unshift(moved);
+        } else {
+          return;
+        }
+        await setExecPolicy(core, curPolicy.mode, nextOrder, '已调整主机执行顺序');
+        return;
+      }
 
       const setPrefBtn = target.closest('[data-sync-set-preferred]');
       if (setPrefBtn) {
@@ -3550,6 +3845,7 @@
     renderRemoteHostBadge,
     resolveCustomHostName,
     resolveHostNameById,
+    getExecPolicyInfo,
     getPreferredExecHostInfo,
     renderHostBadgeById,
     getCanonicalIdForLocalRepo,

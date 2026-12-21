@@ -538,6 +538,12 @@ func (s *Service) ensureSyncEngine() *synceng.Engine {
 			if ev == "state:changed" {
 				s.InvalidateCalendarHolidaysCache()
 				s.emitStateChanged()
+				s.codeReviewMu.Lock()
+				cr := s.codeReview
+				s.codeReviewMu.Unlock()
+				if cr != nil {
+					go cr.OnSyncChanged(context.Background())
+				}
 				return
 			}
 			if ev == "sync:status" {
@@ -8242,6 +8248,58 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 					connMgr.PushHotOpsToPeers(pushCtx, pending)
 				}
 			}()
+		}
+		if s.sched != nil {
+			s.sched.BumpStateVersion()
+		}
+		s.emitStateChanged()
+		var snap any
+		if s.sched != nil {
+			if sn, sErr := s.sched.Snapshot(ctx); sErr == nil {
+				snap = sn
+			}
+		}
+		return map[string]any{
+			"ok":         true,
+			"status":     st,
+			"syncStatus": st,
+			"snapshot":   snap,
+		}, nil
+
+	case "setSyncExecPolicy":
+		var p struct {
+			Mode      string   `json:"mode"`
+			HostOrder []string `json:"hostOrder"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		eng := s.ensureSyncEngine()
+		type execPolicySetter interface {
+			SetExecPolicy(ctx context.Context, mode string, hostOrder []string) (*domain.SyncStatus, error)
+		}
+		setter, ok := any(eng).(execPolicySetter)
+		if !ok {
+			return nil, errors.New("当前版本同步引擎暂不支持设置同步执行策略")
+		}
+		st, err := setter.SetExecPolicy(ctx, p.Mode, p.HostOrder)
+		if err != nil {
+			return nil, err
+		}
+		if connMgr := s.currentConnectManager(); connMgr != nil && s.store != nil {
+			go func() {
+				pushCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+				defer cancel()
+				if pending, pErr := s.store.ListPendingSyncOps(pushCtx, 100); pErr == nil && len(pending) > 0 {
+					connMgr.PushHotOpsToPeers(pushCtx, pending)
+				}
+			}()
+		}
+		s.codeReviewMu.Lock()
+		cr := s.codeReview
+		s.codeReviewMu.Unlock()
+		if cr != nil {
+			go cr.OnSyncChanged(context.Background())
 		}
 		if s.sched != nil {
 			s.sched.BumpStateVersion()

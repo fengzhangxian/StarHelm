@@ -116,8 +116,8 @@ func (s *Scheduler) TriggerDependentTasks(ctx context.Context, finishedTaskID st
 		if s.isOwnedByOtherHost(t.OwnerHostID) || s.isTargetedToOtherHost(t.TargetHostID) {
 			continue
 		}
-		// Respect space-wide preferred execution host for unpinned background dependency auto-dispatches.
-		if strings.TrimSpace(t.OwnerHostID) == "" && strings.TrimSpace(t.TargetHostID) == "" && !explicitLocal && s.shouldDeferAutoExecToPreferredHost(ctx) {
+		// Respect space-wide execution policy for unpinned background dependency auto-dispatches.
+		if strings.TrimSpace(t.OwnerHostID) == "" && strings.TrimSpace(t.TargetHostID) == "" && !explicitLocal && s.shouldDeferAutoExecForWork(ctx, "task:"+taskCanonicalSyncKey(t)) {
 			continue
 		}
 		// If the predecessor was owned by another host, still allow triggering when:
