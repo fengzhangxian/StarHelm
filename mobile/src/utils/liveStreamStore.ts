@@ -246,12 +246,20 @@ export function pushTaskScreenPacket(
     typeof packet.dockScreen === 'string' &&
     packet.dockScreen.length > 0
   ) {
-    if (now - screenLastFlushAt >= 500) {
+    if (screenDirty) {
+      cancelTaskScreenFlush();
+      flushTaskScreenInternal(now);
+      return true;
+    }
+    if (
+      screenSnapshot.taskId === taskId &&
+      screenSnapshot.text.length > 0 &&
+      now - screenLastFlushAt >= 500
+    ) {
       screenLastFlushAt = now;
-      const preservedText = screenSnapshot.taskId === taskId ? screenSnapshot.text : '';
       screenSnapshot = {
         taskId,
-        text: preservedText,
+        text: screenSnapshot.text,
         updatedAt: now,
       };
       emitTaskScreen();

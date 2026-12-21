@@ -930,6 +930,111 @@ func (s *ptySession) currentRunID() string {
 	return s.runID
 }
 
+const (
+	terminalQueryTailBytes = 8
+	maxRawPendingBytes     = 2 << 20
+)
+
+var (
+	termQueryCPR   = []byte("\x1b[6n")
+	termReplyCPR   = []byte("\x1b[1;1R")
+	termQueryOSC11 = []byte("\x1b]11;?")
+	termReplyOSC11 = []byte("\x1b]11;rgb:0d0d/1111/1717\x1b\\")
+	termQueryOSC10 = []byte("\x1b]10;?")
+	termReplyOSC10 = []byte("\x1b]10;rgb:e6e6/eded/f3f3\x1b\\")
+)
+
+// scanTerminalQueries scans chunk (with an up-to-8-byte cross-chunk overlap tail) for standard terminal
+// capability/cursor queries (CPR \x1b[6n, OSC 11/10 color queries). Matches completed strictly inside tail
+// are ignored so boundary-adjacent queries are always detected and answered exactly once.
+func scanTerminalQueries(tail, chunk []byte) (replies [][]byte, nextTail []byte) {
+	tailLen := len(tail)
+	totalLen := tailLen + len(chunk)
+	if totalLen == 0 {
+		return nil, nil
+	}
+
+	if len(chunk) > 0 && (bytes.IndexByte(chunk, 0x1b) >= 0 || bytes.IndexByte(tail, 0x1b) >= 0) {
+		combined := make([]byte, totalLen)
+		copy(combined, tail)
+		copy(combined[tailLen:], chunk)
+
+		const maxQueryLen = 6
+		pos := 0
+		if tailLen >= maxQueryLen {
+			pos = tailLen - (maxQueryLen - 1)
+		}
+		for pos < len(combined) {
+			rel := bytes.IndexByte(combined[pos:], 0x1b)
+			if rel < 0 {
+				break
+			}
+			idx := pos + rel
+			rest := combined[idx:]
+			switch {
+			case bytes.HasPrefix(rest, termQueryCPR):
+				if idx+len(termQueryCPR) > tailLen {
+					replies = append(replies, termReplyCPR)
+				}
+				pos = idx + len(termQueryCPR)
+			case bytes.HasPrefix(rest, termQueryOSC11):
+				if idx+len(termQueryOSC11) > tailLen {
+					replies = append(replies, termReplyOSC11)
+				}
+				pos = idx + len(termQueryOSC11)
+			case bytes.HasPrefix(rest, termQueryOSC10):
+				if idx+len(termQueryOSC10) > tailLen {
+					replies = append(replies, termReplyOSC10)
+				}
+				pos = idx + len(termQueryOSC10)
+			default:
+				pos = idx + 1
+			}
+		}
+	}
+
+	keep := totalLen
+	if keep > terminalQueryTailBytes {
+		keep = terminalQueryTailBytes
+	}
+	nextTail = make([]byte, keep)
+	if len(chunk) >= keep {
+		copy(nextTail, chunk[len(chunk)-keep:])
+	} else {
+		fromTail := keep - len(chunk)
+		copy(nextTail, tail[tailLen-fromTail:])
+		copy(nextTail[fromTail:], chunk)
+	}
+	return replies, nextTail
+}
+
+// appendCappedPending appends chunk to dst while capping the buffer at limit newest bytes
+// (never aliasing chunk) so noisy subprocess output cannot spike desktop RAM.
+func appendCappedPending(dst, chunk []byte, limit int) []byte {
+	if limit <= 0 {
+		return nil
+	}
+	if len(chunk) >= limit {
+		out := make([]byte, limit)
+		copy(out, chunk[len(chunk)-limit:])
+		return out
+	}
+	total := len(dst) + len(chunk)
+	if total <= limit {
+		return append(dst, chunk...)
+	}
+	drop := total - limit
+	keepDst := len(dst) - drop
+	if cap(dst) > limit*2 {
+		out := make([]byte, limit)
+		copy(out, dst[drop:])
+		copy(out[keepDst:], chunk)
+		return out
+	}
+	copy(dst, dst[drop:])
+	return append(dst[:keepDst], chunk...)
+}
+
 func (s *ptySession) run(initialPrompt string, isResume bool) {
 	defer close(s.doneCh)
 	defer s.closeCtrlEvents()
@@ -978,23 +1083,20 @@ func (s *ptySession) run(initialPrompt string, isResume bool) {
 		defer close(readDone)
 		defer close(autoReplyCh)
 		buf := make([]byte, 8192)
+		var queryTail []byte
 		for {
 			n, err := s.proc.Read(buf)
 			if n > 0 {
 				chunk := buf[:n]
 				// Auto-respond to standard terminal capability/cursor queries (CPR \x1b[6n, OSC 10/11 color queries)
-				// so TUIs like Codex (ratatui/crossterm) never stall on Windows ConPTY waiting for terminal responses.
-				if bytes.Contains(chunk, []byte("\x1b[6n")) {
-					enqueueAutoReply([]byte("\x1b[1;1R"))
-				}
-				if bytes.Contains(chunk, []byte("\x1b]11;?")) {
-					enqueueAutoReply([]byte("\x1b]11;rgb:0d0d/1111/1717\x1b\\"))
-				}
-				if bytes.Contains(chunk, []byte("\x1b]10;?")) {
-					enqueueAutoReply([]byte("\x1b]10;rgb:e6e6/eded/f3f3\x1b\\"))
+				// across chunk boundaries so TUIs like Codex (ratatui/crossterm) never stall on Windows ConPTY.
+				var replies [][]byte
+				replies, queryTail = scanTerminalQueries(queryTail, chunk)
+				for _, reply := range replies {
+					enqueueAutoReply(reply)
 				}
 				rawMu.Lock()
-				rawPending = append(rawPending, chunk...)
+				rawPending = appendCappedPending(rawPending, chunk, maxRawPendingBytes)
 				big := len(rawPending) >= 16*1024
 				rawMu.Unlock()
 				if big {

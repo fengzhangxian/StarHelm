@@ -564,6 +564,10 @@ func StartDWSLoginWithHooks(
 			return "", false, err
 		}
 		_ = proc.Stdin.Close()
+		stopKill := context.AfterFunc(ctx, func() {
+			_ = proc.Kill()
+		})
+		defer stopKill()
 
 		var bufMu sync.Mutex
 		var buf bytes.Buffer
@@ -605,8 +609,10 @@ func StartDWSLoginWithHooks(
 		go func() { defer wg.Done(); scanStream(proc.Stdout) }()
 		go func() { defer wg.Done(); scanStream(proc.Stderr) }()
 
-		waitErr := proc.Wait()
+		// Drain stdout/stderr pipes to EOF before calling proc.Wait() so Go's os/exec pipe contract
+		// (and HiddenStreamProcess.Wait closing pipes) never truncates fast-exiting stderr output.
 		wg.Wait()
+		waitErr := proc.Wait()
 		bufMu.Lock()
 		outText := buf.String()
 		seen := urlSeen

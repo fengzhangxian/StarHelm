@@ -30298,9 +30298,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const fromRect = card.getBoundingClientRect();
       const ids = tasks.map(x => x.id);
       if (openFirst) {
-        saveDrafts();
-        ui.selectedId = first.id;
-        activatePanel('tasks');
+        jumpToTask(first.id);
       }
       card.classList.add('leaving');
       // Dismissing an old toast (>3s after arrival) NEVER plays a delayed "duang" sound!
@@ -30387,8 +30385,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       closed = true;
       if (autoTimer) clearTimeout(autoTimer);
       if (openTask) {
-        ui.selectedId = payload.taskId;
-        activatePanel('tasks');
+        jumpToTask(payload.taskId);
         setTimeout(() => {
           document.querySelector('.comments-list')?.scrollIntoView({ behavior: 'smooth', block: ui.cmtSortDesc !== false ? 'start' : 'end' });
         }, 60);
@@ -32651,6 +32648,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
     });
     pop.addEventListener('keydown', async ev => {
+      if (isImeGuardBlocked(ev)) return;
       if (ev.target?.id === 'accentHexInput' && ev.key === 'Enter') {
         ev.preventDefault();
         const hex = normalizeHexColor(ev.target.value);
@@ -39529,6 +39527,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     setTimeout(() => $('#autoPrompt')?.focus(), 20);
   });
   document.addEventListener('keydown', e => {
+    if (isImeGuardBlocked(e)) return;
     if (getTopOpenModal()) return;
     if (e.target?.id === 'autoAIPrompt' && (e.ctrlKey || e.metaKey) && e.key === 'Enter') {
       e.preventDefault();

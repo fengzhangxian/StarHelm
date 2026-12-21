@@ -401,10 +401,19 @@ export const SplitWorkbenchScreen = React.memo(function SplitWorkbenchScreen({
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [batchInspectCode, setBatchInspectCode] = useState(hasRepos);
   const userToggledInspectRef = useRef(false);
+  const mountedRef = useRef(true);
   const [launchingBatch, setLaunchingBatch] = useState(false);
   const launchingBatchRef = useRef(false);
   const [busyJobIds, setBusyJobIds] = useState<Record<string, boolean>>({});
   const [clearingFinished, setClearingFinished] = useState(false);
+  const clearingFinishedRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (hasRepos && !userToggledInspectRef.current) {
@@ -526,21 +535,27 @@ export const SplitWorkbenchScreen = React.memo(function SplitWorkbenchScreen({
   const runJobAction = useCallback(async (taskId: string, label: string, fn: () => Promise<void>) => {
     if (!online || busyJobIdsRef.current[taskId]) return;
     busyJobIdsRef.current = { ...busyJobIdsRef.current, [taskId]: true };
-    setBusyJobIds(prev => ({ ...prev, [taskId]: true }));
+    if (typeof mountedRef === 'undefined' || mountedRef.current) {
+      setBusyJobIds(prev => ({ ...prev, [taskId]: true }));
+    }
     try {
       await fn();
     } catch (e) {
-      Alert.alert(`${label}失败`, e instanceof Error ? e.message : String(e));
+      if (typeof mountedRef === 'undefined' || mountedRef.current) {
+        Alert.alert(`${label}失败`, e instanceof Error ? e.message : String(e));
+      }
     } finally {
       const nextRef = { ...busyJobIdsRef.current };
       delete nextRef[taskId];
       busyJobIdsRef.current = nextRef;
-      setBusyJobIds(prev => {
-        if (!prev[taskId]) return prev;
-        const next = { ...prev };
-        delete next[taskId];
-        return next;
-      });
+      if (typeof mountedRef === 'undefined' || mountedRef.current) {
+        setBusyJobIds(prev => {
+          if (!prev[taskId]) return prev;
+          const next = { ...prev };
+          delete next[taskId];
+          return next;
+        });
+      }
     }
   }, [online]);
 
@@ -566,14 +581,22 @@ export const SplitWorkbenchScreen = React.memo(function SplitWorkbenchScreen({
   );
 
   const handleClearFinished = async () => {
-    if (!online || clearingFinished) return;
-    setClearingFinished(true);
+    if (!online || clearingFinishedRef.current) return;
+    clearingFinishedRef.current = true;
+    if (typeof mountedRef === 'undefined' || mountedRef.current) {
+      setClearingFinished(true);
+    }
     try {
       await onClearFinished();
     } catch (e) {
-      Alert.alert('清理失败', e instanceof Error ? e.message : String(e));
+      if (typeof mountedRef === 'undefined' || mountedRef.current) {
+        Alert.alert('清理失败', e instanceof Error ? e.message : String(e));
+      }
     } finally {
-      setClearingFinished(false);
+      clearingFinishedRef.current = false;
+      if (typeof mountedRef === 'undefined' || mountedRef.current) {
+        setClearingFinished(false);
+      }
     }
   };
 
@@ -584,21 +607,29 @@ export const SplitWorkbenchScreen = React.memo(function SplitWorkbenchScreen({
 
   const toggleSelectAll = () => {
     Haptics.selectionAsync().catch(() => {});
+    const visibleSet = new Set(selectableUnsplitIds);
     if (allSelected) {
-      setSelectedIds([]);
+      setSelectedIds(prev => prev.filter(id => !visibleSet.has(id)));
     } else {
-      setSelectedIds(selectableUnsplitIds);
+      setSelectedIds(prev => {
+        const next = new Set(prev);
+        for (const id of selectableUnsplitIds) next.add(id);
+        return Array.from(next);
+      });
     }
   };
 
   const handleBatchLaunch = async () => {
     if (!visibleSelectedIds.length || !online || launchingBatchRef.current) return;
     launchingBatchRef.current = true;
-    setLaunchingBatch(true);
+    if (typeof mountedRef === 'undefined' || mountedRef.current) {
+      setLaunchingBatch(true);
+    }
     try {
       const res = await onBatchStart(visibleSelectedIds, {
         inspectCode: Boolean(batchInspectCode && hasRepos),
       });
+      if (typeof mountedRef !== 'undefined' && !mountedRef.current) return;
       setSelectedIds([]);
       setTab('queue');
       const startedCnt = res?.started?.length || 0;
@@ -613,17 +644,23 @@ export const SplitWorkbenchScreen = React.memo(function SplitWorkbenchScreen({
         Alert.alert('批量拆单已启动', parts.join('，'));
       }
     } catch (e) {
-      Alert.alert('批量拆单启动失败', e instanceof Error ? e.message : String(e));
+      if (typeof mountedRef === 'undefined' || mountedRef.current) {
+        Alert.alert('批量拆单启动失败', e instanceof Error ? e.message : String(e));
+      }
     } finally {
       launchingBatchRef.current = false;
-      setLaunchingBatch(false);
+      if (typeof mountedRef === 'undefined' || mountedRef.current) {
+        setLaunchingBatch(false);
+      }
     }
   };
 
   const handleMergeLaunch = async () => {
     if (visibleSelectedIds.length < 2 || !online || !onMergeStart || launchingBatchRef.current) return;
     launchingBatchRef.current = true;
-    setLaunchingBatch(true);
+    if (typeof mountedRef === 'undefined' || mountedRef.current) {
+      setLaunchingBatch(true);
+    }
     try {
       const byId = new Map(tasks.map(t => [t.id, t]));
       const primaryId = visibleSelectedIds.find(id => byId.get(id)?.source === 'yunxiao') || visibleSelectedIds[0];
@@ -631,15 +668,20 @@ export const SplitWorkbenchScreen = React.memo(function SplitWorkbenchScreen({
       await onMergeStart(primaryId, secondaryIds, {
         inspectCode: Boolean(batchInspectCode && hasRepos),
       });
+      if (typeof mountedRef !== 'undefined' && !mountedRef.current) return;
       setSelectedIds([]);
       setTab('queue');
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
       Alert.alert('合并拆单已启动', `已将 ${visibleSelectedIds.length} 条关联需求合并为 1 个拆单任务，完成后可在「进度」中审阅。`);
     } catch (e) {
-      Alert.alert('合并拆单启动失败', e instanceof Error ? e.message : String(e));
+      if (typeof mountedRef === 'undefined' || mountedRef.current) {
+        Alert.alert('合并拆单启动失败', e instanceof Error ? e.message : String(e));
+      }
     } finally {
       launchingBatchRef.current = false;
-      setLaunchingBatch(false);
+      if (typeof mountedRef === 'undefined' || mountedRef.current) {
+        setLaunchingBatch(false);
+      }
     }
   };
 

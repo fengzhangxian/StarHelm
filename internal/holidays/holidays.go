@@ -210,6 +210,14 @@ func FetchYear(ctx context.Context, year int, opts FetchOptions) (YearEntry, err
 	var lastErr error
 	sawNotPublished := false
 	authoritativePending := false
+	publicNotPublished := make(map[string]struct{})
+	recordPublicNotPublished := func(src SourceSpec) {
+		key := strings.TrimSpace(src.Name)
+		if key == "" {
+			key = strings.TrimSpace(src.URLTemplate)
+		}
+		publicNotPublished[key] = struct{}{}
+	}
 	for i, src := range sources {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			if lastErr == nil {
@@ -274,6 +282,7 @@ func FetchYear(ctx context.Context, year int, opts FetchOptions) (YearEntry, err
 				}
 			} else {
 				sawNotPublished = true
+				recordPublicNotPublished(src)
 			}
 			continue
 		}
@@ -291,6 +300,9 @@ func FetchYear(ctx context.Context, year int, opts FetchOptions) (YearEntry, err
 			if hasJSONPendingFlag(body) {
 				authoritativePending = true
 			}
+			if src.Name != "starhelm-relay" {
+				recordPublicNotPublished(src)
+			}
 			continue
 		}
 		return YearEntry{
@@ -300,7 +312,8 @@ func FetchYear(ctx context.Context, year int, opts FetchOptions) (YearEntry, err
 			Days:      days,
 		}, nil
 	}
-	if (sawNotPublished && lastErr == nil) || authoritativePending {
+	publicNotPublishedCount := len(publicNotPublished)
+	if authoritativePending || (sawNotPublished && lastErr == nil) || publicNotPublishedCount >= 2 {
 		return YearEntry{
 			Year:      year,
 			Source:    "pending",
@@ -396,6 +409,18 @@ func ParseUpstreamPayload(year int, body []byte) (map[string]string, bool, error
 
 	// Format 2: timor.tech ({ "code": 0, "holiday": { "01-01": { "holiday": true, "date": "2027-01-01" } } })
 	if rawHol, ok := root["holiday"]; ok && len(rawHol) > 0 {
+		if rawCode, hasCode := root["code"]; hasCode && len(rawCode) > 0 {
+			var code *int
+			if err := json.Unmarshal(rawCode, &code); err != nil {
+				return nil, false, fmt.Errorf("invalid timor code: %w", err)
+			}
+			if code == nil {
+				return nil, false, errors.New("invalid timor code: null")
+			}
+			if *code != 0 {
+				return nil, false, fmt.Errorf("timor api error code %d", *code)
+			}
+		}
 		var mp map[string]struct {
 			Holiday bool   `json:"holiday"`
 			Date    string `json:"date"`

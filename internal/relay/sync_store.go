@@ -279,8 +279,55 @@ func etagMatchesHeader(headerVal, etag string) bool {
 		return true
 	}
 	cleanTarget := normalizeETag(etag)
+	if cleanTarget == "" {
+		return false
+	}
 	for _, part := range strings.Split(headerVal, ",") {
 		if normalizeETag(part) == cleanTarget {
+			return true
+		}
+	}
+	return false
+}
+
+// etagMatchesStrong implements RFC 9110 §13.1.1 / §8.8.3.2 strong comparison for If-Match:
+// rejects weak W/ and w/ entity-tags, matches "*" iff the object exists (etag != ""),
+// splits comma-separated entity-tags, and compares exact strong entity-tag values.
+func etagMatchesStrong(headerVal, etag string) bool {
+	headerVal = strings.TrimSpace(headerVal)
+	etag = strings.TrimSpace(etag)
+	if headerVal == "" || etag == "" {
+		return false
+	}
+	if headerVal == "*" {
+		return true
+	}
+	if strings.HasPrefix(etag, "W/") || strings.HasPrefix(etag, "w/") {
+		return false
+	}
+	cleanTarget := etag
+	if len(cleanTarget) >= 2 && cleanTarget[0] == '"' && cleanTarget[len(cleanTarget)-1] == '"' {
+		cleanTarget = cleanTarget[1 : len(cleanTarget)-1]
+	} else if strings.ContainsRune(cleanTarget, '"') {
+		return false
+	}
+	if cleanTarget == "" {
+		return false
+	}
+	for _, part := range strings.Split(headerVal, ",") {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			continue
+		}
+		if strings.HasPrefix(p, "W/") || strings.HasPrefix(p, "w/") {
+			continue
+		}
+		if len(p) >= 2 && p[0] == '"' && p[len(p)-1] == '"' {
+			p = p[1 : len(p)-1]
+		} else if strings.ContainsRune(p, '"') {
+			continue
+		}
+		if p == cleanTarget {
 			return true
 		}
 	}
@@ -3078,14 +3125,14 @@ func (s *Server) precheckSyncPutRLocked(
 					"code":  "precondition_failed",
 				}, false, false, dirKnown, false
 			}
-			if normalizeETag(ifNoneMatch) == existingMeta.ETag {
+			if etagMatchesHeader(ifNoneMatch, existingMeta.ETag) {
 				return http.StatusPreconditionFailed, map[string]any{
 					"error": "etag already matches",
 					"code":  "precondition_failed",
 				}, false, false, dirKnown, false
 			}
 		}
-		if ifMatch != "" && (!effectiveExists || normalizeETag(ifMatch) != existingMeta.ETag) {
+		if ifMatch != "" && (!effectiveExists || !etagMatchesStrong(ifMatch, existingMeta.ETag)) {
 			return http.StatusPreconditionFailed, map[string]any{
 				"error": "etag mismatch",
 				"code":  "precondition_failed",
@@ -3386,8 +3433,8 @@ func (s *Server) handleSyncPutObject(w http.ResponseWriter, r *http.Request, spa
 		})
 		return
 	}
-	if ifNoneMatch != "" {
-		if ifNoneMatch == "*" && exists {
+	if ifNoneMatch != "" && exists {
+		if ifNoneMatch == "*" {
 			unlock()
 			writeJSON(w, http.StatusPreconditionFailed, map[string]any{
 				"error": "object already exists",
@@ -3395,7 +3442,7 @@ func (s *Server) handleSyncPutObject(w http.ResponseWriter, r *http.Request, spa
 			})
 			return
 		}
-		if ifNoneMatch != "*" && exists && normalizeETag(ifNoneMatch) == existingETag {
+		if etagMatchesHeader(ifNoneMatch, existingETag) {
 			unlock()
 			writeJSON(w, http.StatusPreconditionFailed, map[string]any{
 				"error": "etag already matches",
@@ -3405,7 +3452,7 @@ func (s *Server) handleSyncPutObject(w http.ResponseWriter, r *http.Request, spa
 		}
 	}
 	if ifMatch != "" {
-		if !exists || normalizeETag(ifMatch) != existingETag {
+		if !exists || !etagMatchesStrong(ifMatch, existingETag) {
 			unlock()
 			writeJSON(w, http.StatusPreconditionFailed, map[string]any{
 				"error": "etag mismatch",
@@ -3762,7 +3809,7 @@ func (s *Server) handleSyncDeleteObject(w http.ResponseWriter, r *http.Request, 
 
 	if ifMatch != "" {
 		existingMeta, exists := entry.objects[key]
-		if !exists || normalizeETag(ifMatch) != existingMeta.ETag {
+		if !exists || !etagMatchesStrong(ifMatch, existingMeta.ETag) {
 			unlock()
 			writeJSON(w, http.StatusPreconditionFailed, map[string]any{
 				"error": "etag mismatch",

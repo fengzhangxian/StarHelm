@@ -37,11 +37,11 @@
 
         <div class="w-head-actions">
           <div class="w-mode-switch" id="wModeSwitch" role="tablist" aria-label="视图模式">
-            <button type="button" class="w-mode-btn active" data-mode="list" title="待办清单视图" aria-label="清单视图">
+            <button type="button" class="w-mode-btn active" data-mode="list" role="tab" aria-selected="true" title="待办清单视图" aria-label="清单视图">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
               <span class="w-mode-lbl">清单</span>
             </button>
-            <button type="button" class="w-mode-btn" data-mode="calendar" title="滴答风格月历视图" aria-label="月历视图">
+            <button type="button" class="w-mode-btn" data-mode="calendar" role="tab" aria-selected="false" title="滴答风格月历视图" aria-label="月历视图">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
               <span class="w-mode-lbl">日历</span>
             </button>
@@ -298,7 +298,7 @@
   </div>
 
   <!-- Commercial-Grade Full-Size Image Lightbox (used in dedicated 星舵图片预览 window) -->
-  <div class="w-lightbox" id="wLightbox" hidden>
+  <div class="w-lightbox" id="wLightbox" hidden role="dialog" aria-modal="true" aria-labelledby="wLbTitle">
     <div class="w-lb-bar">
       <div class="w-lb-head-left">
         <span class="w-lb-title" id="wLbTitle">图片预览</span>
@@ -348,7 +348,7 @@
   </div>
 
   <!-- Centered Floating AI Station Dispatch Dock (used in dedicated 星舵工位派发 window, never opens main StarHelm window!) -->
-  <div class="w-dispatch-dock" id="wDispatchDock" hidden role="dialog" aria-label="AI 工位派发">
+  <div class="w-dispatch-dock" id="wDispatchDock" hidden role="dialog" aria-modal="true" aria-label="AI 工位派发">
     <div class="w-dispatch-card" id="wDispatchCard">
       <div class="w-dispatch-hd">
         <div class="w-dispatch-hd-l">

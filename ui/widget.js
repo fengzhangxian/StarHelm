@@ -106,6 +106,7 @@
     toastTimer: null,
     undoTaskId: '',
     refreshTimer: null,
+    refreshReqSeq: 0,
     ctxTaskId: '',
     ctxDeleteArmedId: '',
     ctxMeta: null,
@@ -679,7 +680,11 @@
 
     const wMode = normalizeMode(cfg.mode);
     document.querySelectorAll('#wModeSwitch .w-mode-btn, #wModeSeg button').forEach(btn => {
-      btn.classList.toggle('active', btn.dataset.mode === wMode);
+      const isActive = btn.dataset.mode === wMode;
+      btn.classList.toggle('active', isActive);
+      if (btn.getAttribute('role') === 'tab') {
+        btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
+      }
     });
     $('#wViewBtn').hidden = wMode === 'calendar';
     $('#wCalNav').hidden = wMode !== 'calendar';
@@ -2917,6 +2922,7 @@
         return;
       }
     }
+    const reqSeq = ++state.refreshReqSeq;
     const syncBtn = $('#wSyncBtn');
     if (spin && syncBtn) syncBtn.classList.add('is-spinning');
     const patchSeqAtStart = state.configPatchSeq;
@@ -2925,6 +2931,7 @@
         ? { sinceVersion: state.stateVersion, sinceHolidaysVersion: state.holidaysVersion || 0, sincePeerSig: state.peerSig || '' }
         : { sinceVersion: 0, sinceHolidaysVersion: 0, sincePeerSig: '' };
       const res = await callBackend('getDesktopWidgetState', reqPayload);
+      if (reqSeq !== state.refreshReqSeq) return;
       if (res && res.unchanged) {
         if (typeof res.stateVersion === 'number' && res.stateVersion > 0) {
           state.stateVersion = res.stateVersion;
@@ -3002,9 +3009,13 @@
         }
       }
     } catch (err) {
-      if (spin) showToast('刷新失败：' + (err?.message || err));
+      if (spin && reqSeq === state.refreshReqSeq) showToast('刷新失败：' + (err?.message || err));
     } finally {
-      if (spin && syncBtn) setTimeout(() => syncBtn.classList.remove('is-spinning'), 320);
+      if (spin && syncBtn && reqSeq === state.refreshReqSeq) {
+        setTimeout(() => {
+          if (reqSeq === state.refreshReqSeq) syncBtn.classList.remove('is-spinning');
+        }, 320);
+      }
     }
   }
 
@@ -7447,12 +7458,12 @@
         if (drag && drag.dispatchDockOpen) return;
         finishDrag(false);
       });
-      window.addEventListener('keydown', e => {
-        if (e.key === 'Escape' && drag) {
-          e.preventDefault();
-          finishDrag(false);
-        }
-      });
+
+      state.cancelCalDrag = () => {
+        if (!drag) return false;
+        finishDrag(false);
+        return true;
+      };
 
       // Expose clean teardown when Go's native 60fps Win32 drag tracker completes a cross-window drop!
       state.finishCalDragFromNative = () => {
@@ -8880,6 +8891,10 @@
       if (IS_LIGHTBOX_WINDOW) return;
     }
     if (e.key === 'Escape') {
+      if (state.calDragging && state.cancelCalDrag?.()) {
+        e.preventDefault();
+        return;
+      }
       if (isCustomDropdownOpen()) {
         closeCustomDropdowns({ restoreFocus: Boolean(ddState.selectPop && !ddState.selectPop.hidden) });
         return;

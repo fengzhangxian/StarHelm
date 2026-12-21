@@ -1195,6 +1195,7 @@ export class ConnectClient {
       this.startHeartbeat();
     };
     ws.onmessage = msgEv => {
+      if (this.stopped || this.ws !== ws) return;
       let ev: WSEventMessage;
       try {
         const frame = JSON.parse(String(msgEv.data)) as { seq: number; ciphertext: string };
@@ -1315,7 +1316,9 @@ export class ConnectClient {
   }
 
   private sendProbePing(timeoutMs: number): Promise<boolean> {
-    if (!this.ws || this.ws.readyState !== 1) {
+    if (this.stopped) return Promise.resolve(false);
+    const targetWs = this.ws;
+    if (!targetWs || targetWs.readyState !== 1) {
       this.connect().catch(() => {});
       return Promise.resolve(false);
     }
@@ -1333,14 +1336,21 @@ export class ConnectClient {
       if (!this.pongTimeout || nextDeadlineMs < this.pongDeadlineMs) {
         if (this.pongTimeout) clearTimeout(this.pongTimeout);
         this.pongDeadlineMs = nextDeadlineMs;
-        this.pongTimeout = setTimeout(() => {
-          this.pongTimeout = null;
-          this.pongDeadlineMs = 0;
+        const timer = setTimeout(() => {
+          if (this.pongTimeout === timer) {
+            this.pongTimeout = null;
+            this.pongDeadlineMs = 0;
+          }
+          if (this.stopped || this.ws !== targetWs) {
+            resolve(false);
+            return;
+          }
           this.markSessionClosed(this.session?.sessionId || this.wsSessionId);
           this.session = null;
           this.closeWebSocketOnly();
           this.connect({ force: true }).catch(() => {});
         }, timeoutMs);
+        this.pongTimeout = timer;
       }
     });
   }

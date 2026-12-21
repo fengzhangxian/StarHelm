@@ -43,11 +43,13 @@ export function UpdateModal({
   const cancelledRef = useRef(false);
   const mountedRef = useRef(true);
   const installingRef = useRef(false);
+  const installRunSeqRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      installRunSeqRef.current += 1;
       cancelledRef.current = true;
       installingRef.current = false;
       const activeHandle = handleRef.current;
@@ -63,6 +65,7 @@ export function UpdateModal({
 
   useEffect(() => {
     if (!visible) {
+      installRunSeqRef.current += 1;
       if (handleRef.current) {
         cancelledRef.current = true;
         const activeHandle = handleRef.current;
@@ -89,6 +92,7 @@ export function UpdateModal({
 
   const startInstall = async () => {
     if (installingRef.current || isBusy) return;
+    const runSeq = ++installRunSeqRef.current;
     installingRef.current = true;
     setErrorMsg('');
     cancelledRef.current = false;
@@ -97,10 +101,11 @@ export function UpdateModal({
       await downloadAndInstallApk(
         info,
         p => {
+          if (runSeq !== installRunSeqRef.current) return;
           if (mountedRef.current && !cancelledRef.current) setProgress(p);
         },
         h => {
-          if (!mountedRef.current || cancelledRef.current) {
+          if (!mountedRef.current || cancelledRef.current || runSeq !== installRunSeqRef.current) {
             const cancelTask = h.cancelAsync ? h.cancelAsync() : h.cancel();
             void Promise.resolve(cancelTask).catch(() => {});
             return;
@@ -108,11 +113,12 @@ export function UpdateModal({
           handleRef.current = h;
         },
       );
-      if (mountedRef.current && !cancelledRef.current) {
+      if (mountedRef.current && !cancelledRef.current && runSeq === installRunSeqRef.current) {
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
       }
     } catch (err) {
       if (!mountedRef.current) return;
+      if (runSeq !== installRunSeqRef.current) return;
       if (cancelledRef.current) {
         setProgress(null);
         return;
@@ -121,22 +127,28 @@ export function UpdateModal({
       setErrorMsg(err instanceof Error ? err.message : String(err));
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(() => {});
     } finally {
-      handleRef.current = null;
-      installingRef.current = false;
+      if (runSeq === installRunSeqRef.current) {
+        handleRef.current = null;
+        installingRef.current = false;
+      }
     }
   };
 
   const cancelDownload = async () => {
+    const cancelSeq = ++installRunSeqRef.current;
     cancelledRef.current = true;
     const activeHandle = handleRef.current;
     handleRef.current = null;
     installingRef.current = false;
+    if (mountedRef.current) {
+      setProgress(null);
+    }
     try {
       if (activeHandle) {
         await (activeHandle.cancelAsync ? activeHandle.cancelAsync() : activeHandle.cancel());
       }
     } catch {}
-    if (mountedRef.current) {
+    if (mountedRef.current && cancelSeq === installRunSeqRef.current) {
       setProgress(null);
     }
   };

@@ -691,11 +691,7 @@ func (s *Server) handleHostConnect(w http.ResponseWriter, r *http.Request) {
 	// 2) Upgrade the authenticated WebSocket into a yamux stream multiplexer.
 	// Note: use Background ctx so websocket.NetConn lifetime is controlled by yamux + close.
 	netConn := websocket.NetConn(context.Background(), wsConn, websocket.MessageBinary)
-	yCfg := yamux.DefaultConfig()
-	yCfg.EnableKeepAlive = true
-	yCfg.KeepAliveInterval = 15 * time.Second
-	yCfg.ConnectionWriteTimeout = 10 * time.Second
-	yCfg.LogOutput = io.Discard
+	yCfg := newHostYamuxConfig()
 	ySess, err := yamux.Server(netConn, yCfg)
 	if err != nil {
 		_ = netConn.Close()
@@ -737,13 +733,62 @@ func (s *Server) writeHostAuthErr(ctx context.Context, wsConn *websocket.Conn, m
 	_ = wsConn.Close(websocket.StatusPolicyViolation, msg)
 }
 
+func newHostYamuxConfig() *yamux.Config {
+	yCfg := yamux.DefaultConfig()
+	yCfg.EnableKeepAlive = true
+	yCfg.KeepAliveInterval = 15 * time.Second
+	yCfg.ConnectionWriteTimeout = 10 * time.Second
+	yCfg.StreamOpenTimeout = 15 * time.Second
+	yCfg.LogOutput = io.Discard
+	return yCfg
+}
+
+func openYamuxStreamContext(ctx context.Context, openFn func() (net.Conn, error)) (net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	type openRes struct {
+		conn net.Conn
+		err  error
+	}
+	ch := make(chan openRes)
+	go func() {
+		conn, err := openFn()
+		select {
+		case ch <- openRes{conn: conn, err: err}:
+		case <-ctx.Done():
+			if err == nil && conn != nil {
+				_ = conn.Close()
+			}
+		}
+	}()
+	select {
+	case res := <-ch:
+		if res.err != nil {
+			return nil, res.err
+		}
+		if err := ctx.Err(); err != nil {
+			if res.conn != nil {
+				_ = res.conn.Close()
+			}
+			return nil, err
+		}
+		return res.conn, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 func (s *Server) newHostSession(hostID string, pub ed25519.PublicKey, hostName string, ySess *yamux.Session) *hostSession {
 	targetURL, _ := url.Parse("http://starhelm-host.local")
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return ySess.OpenStream()
+			return openYamuxStreamContext(ctx, func() (net.Conn, error) {
+				return ySess.OpenStream()
+			})
 		},
 		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   16,
 		IdleConnTimeout:       60 * time.Second,
 		ExpectContinueTimeout: 2 * time.Second,
 	}

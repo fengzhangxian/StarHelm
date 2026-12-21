@@ -500,6 +500,9 @@ func (c *PeerClient) pruneExpiredRouteBackoffLocked(now time.Time, keepRoute str
 }
 
 func (c *PeerClient) markRouteFailed(rt string, err error) {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, ErrBindReqNonceDowngrade) {
+		return
+	}
 	now := time.Now()
 	if c.nowFn != nil {
 		now = c.nowFn()
@@ -612,6 +615,14 @@ func (c *PeerClient) getOrEstablishSession(ctx context.Context, target PeerTarge
 
 	var lastErr error
 	for _, rt := range routes {
+		if ctx.Err() != nil {
+			return "", nil, ctx.Err()
+		}
+		if c.nowFn != nil {
+			now = c.nowFn()
+		} else {
+			now = time.Now()
+		}
 		c.mu.Lock()
 		bo := c.routeBackoff[rt]
 		c.mu.Unlock()

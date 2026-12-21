@@ -320,10 +320,10 @@
 
   <!-- Centered Two-Pane Desktop Settings Modal (Left Nav + Right Settings Panel) -->
   <div class="modal-layer" id="settingsModal">
-    <div class="modal-box settings-modal-box">
+    <div class="modal-box settings-modal-box" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
       <div class="modal-hd">
         <div>
-          <h3>星舵系统设置</h3>
+          <h3 id="settingsModalTitle">星舵系统设置</h3>
         </div>
         <button class="icon-btn" id="closeSettings" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
@@ -351,7 +351,7 @@
 
   <!-- Unified Dispatch Preflight Modal (Single OR Multi-Task) -->
   <div class="modal-layer" id="dispatchModal">
-    <div class="modal-box dispatch-modal-box" data-drop-scope="dispatch">
+    <div class="modal-box dispatch-modal-box" data-drop-scope="dispatch" role="dialog" aria-modal="true" aria-labelledby="pfTitle">
       <div class="modal-hd">
         <div class="pf-hd-l">
           <span class="pf-hd-spark" aria-hidden="true">✦</span>
@@ -501,10 +501,10 @@
 
   <!-- Create Task Modal (supports Local + Two-Way Create to Dida365 / Yunxiao) -->
   <div class="modal-layer" id="newLocalModal">
-    <div class="modal-box medium-modal-box" data-drop-scope="newlocal">
+    <div class="modal-box medium-modal-box" data-drop-scope="newlocal" role="dialog" aria-modal="true" aria-labelledby="newLocalModalTitle">
       <div class="modal-hd">
         <div>
-          <h3>新建任务</h3>
+          <h3 id="newLocalModalTitle">新建任务</h3>
         </div>
         <button class="icon-btn" id="closeNewLocal" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
@@ -573,7 +573,7 @@
 
   <!-- Comprehensive Edit Task Modal (Tool-Aware Two-Way Sync for Dida365 / Yunxiao / Local) -->
   <div class="modal-layer" id="editTaskModal">
-    <div class="modal-box large-modal-box" data-drop-scope="edittask">
+    <div class="modal-box large-modal-box" data-drop-scope="edittask" role="dialog" aria-modal="true" aria-labelledby="etModalTitle">
       <div class="modal-hd">
         <div>
           <h3 id="etModalTitle">编辑任务详情</h3>
@@ -671,7 +671,7 @@
 
   <!-- Source-Aware Direct Complete / Status Transition Modal (Per-Task Status + AI Comment Generator) -->
   <div class="modal-layer" id="closeTaskModal">
-    <div class="modal-box close-task-modal-box">
+    <div class="modal-box close-task-modal-box" role="dialog" aria-modal="true" aria-labelledby="ctTitle">
       <div class="modal-hd">
         <div>
           <h3 id="ctTitle">完成 / 流转任务状态</h3>
@@ -760,7 +760,7 @@
 
   <!-- Permanent Local Task Delete Confirmation Modal -->
   <div class="modal-layer" id="deleteTaskModal">
-    <div class="modal-box" style="width:min(470px, calc(100vw - 32px))">
+    <div class="modal-box" style="width:min(470px, calc(100vw - 32px))" role="dialog" aria-modal="true" aria-labelledby="delTaskTitle">
       <div class="modal-hd">
         <div>
           <h3 id="delTaskTitle">确认删除任务</h3>
@@ -785,10 +785,10 @@
 
   <!-- DingTalk Reply & AI Multi-Style Polish Modal -->
   <div class="modal-layer" id="dingTalkReplyModal">
-    <div class="modal-box dt-reply-modal-box" data-drop-scope="dtreply">
+    <div class="modal-box dt-reply-modal-box" data-drop-scope="dtreply" role="dialog" aria-modal="true" aria-labelledby="dtReplyModalTitle">
       <div class="modal-hd">
         <div>
-          <h3>回复钉钉 · AI 智能润色</h3>
+          <h3 id="dtReplyModalTitle">回复钉钉 · AI 智能润色</h3>
           <p id="dtReplySub"></p>
         </div>
         <button class="icon-btn" id="closeDtReply" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
@@ -920,7 +920,7 @@
 
   <!-- Centered Interactive Checkpoint Decision Modal (Two-Pane Decision Studio: Full AI Context + Actionable Options) -->
   <div class="modal-layer" id="checkpointModal">
-    <div class="modal-box cp-modal-box">
+    <div class="modal-box cp-modal-box" role="dialog" aria-modal="true" aria-labelledby="cpModalTitle">
       <div class="modal-hd cp-modal-hd">
         <div class="cp-hd-main">
           <div class="cp-hd-row">
@@ -945,7 +945,7 @@
 
   <!-- Interactive Image Lightbox Viewer (Zoom, Rotate, Drag-Pan, Local Open) -->
   <div class="modal-layer" id="imageLightboxModal">
-    <div class="modal-box lb-modal-box">
+    <div class="modal-box lb-modal-box" role="dialog" aria-modal="true" aria-labelledby="lbTitle">
       <div class="modal-hd" style="align-items:center;gap:10px">
         <strong id="lbTitle" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0">图片预览</strong>
         <span id="lbDims" style="font-size:11px;color:var(--text-3);font-variant-numeric:tabular-nums;flex-shrink:0"></span>
@@ -973,8 +973,8 @@
 
   <!-- Attach Text / Link Modal (§4.6) -->
   <div class="modal-layer" id="attachTextModal">
-    <div class="modal-box attach-modal-box">
-      <div class="modal-hd"><strong>粘贴文本或链接作为只读附件</strong><button class="icon-btn" id="closeAttachText" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></div>
+    <div class="modal-box attach-modal-box" role="dialog" aria-modal="true" aria-labelledby="attachTextModalTitle">
+      <div class="modal-hd"><strong id="attachTextModalTitle">粘贴文本或链接作为只读附件</strong><button class="icon-btn" id="closeAttachText" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></div>
       <div class="modal-body">
         <div style="display:flex;flex-direction:column;gap:4px">
           <label style="font-size:11.5px;color:var(--text-2)">附件名称</label>
@@ -997,7 +997,7 @@
 
   <!-- Ctrl+K Command Palette -->
   <div class="modal-layer" id="cmdModal">
-    <div class="modal-box cmd-modal-box">
+    <div class="modal-box cmd-modal-box" role="dialog" aria-modal="true" aria-label="全局命令与穿透搜索">
       <div class="cmd-search-bar">
         <svg class="cmd-search-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
         <input id="cmdInput" type="text" class="cmd-search-inp" placeholder="搜索命令、任务，或任意关键词全文穿透…" />
@@ -1015,10 +1015,10 @@
 
   <!-- 3-Way Quit Protection Modal (§5.1 / H2) -->
   <div class="modal-layer" id="quitModal">
-    <div class="modal-box compact-modal-box">
+    <div class="modal-box compact-modal-box" role="dialog" aria-modal="true" aria-labelledby="quitModalTitle">
       <div class="modal-hd">
         <div>
-          <h3>当前仍有 <span id="quitCnt" style="color:var(--warn)">0</span> 个活跃执行任务</h3>
+          <h3 id="quitModalTitle">当前仍有 <span id="quitCnt" style="color:var(--warn)">0</span> 个活跃执行任务</h3>
           <p>选择退出方式：可脱离的会话将在后台继续执行，下次打开自动重连同步。</p>
         </div>
       </div>
@@ -1033,10 +1033,10 @@
 
   <!-- Keyboard Shortcuts Cheat Sheet Modal (?) -->
   <div class="modal-layer" id="shortcutsModal">
-    <div class="modal-box medium-modal-box">
+    <div class="modal-box medium-modal-box" role="dialog" aria-modal="true" aria-labelledby="shortcutsModalTitle">
       <div class="modal-hd">
         <div>
-          <h3>全局快捷键速查</h3>
+          <h3 id="shortcutsModalTitle">全局快捷键速查</h3>
         </div>
         <button class="icon-btn" id="closeShortcuts" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
@@ -1084,7 +1084,7 @@
 
   <!-- Custom Agent Editor Modal -->
   <div class="modal-layer" id="customAgentModal">
-    <div class="modal-box large-modal-box is-auto-h">
+    <div class="modal-box large-modal-box is-auto-h" role="dialog" aria-modal="true" aria-labelledby="caModalTitle">
       <div class="modal-hd">
         <div>
           <h3 id="caModalTitle">新建自定义智能体</h3>
@@ -1201,7 +1201,7 @@
 
   <!-- MCP Server Manual Add/Edit Modal -->
   <div class="modal-layer" id="mcpEditModal">
-    <div class="modal-box medium-modal-box">
+    <div class="modal-box medium-modal-box" role="dialog" aria-modal="true" aria-labelledby="mcpEditTitle">
       <div class="modal-hd">
         <div>
           <h3 id="mcpEditTitle">添加 MCP 服务</h3>
@@ -1260,10 +1260,10 @@
 
   <!-- Discover & Import Local MCP Servers Modal -->
   <div class="modal-layer" id="mcpImportModal">
-    <div class="modal-box medium-modal-box">
+    <div class="modal-box medium-modal-box" role="dialog" aria-modal="true" aria-labelledby="mcpImportModalTitle">
       <div class="modal-hd">
         <div>
-          <h3>从本机已有工具一键导入 MCP</h3>
+          <h3 id="mcpImportModalTitle">从本机已有工具一键导入 MCP</h3>
           <p>只读扫描本机已配置工具</p>
         </div>
         <button class="icon-btn" id="closeMcpImport" type="button" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>

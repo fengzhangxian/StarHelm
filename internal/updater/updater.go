@@ -708,6 +708,11 @@ func (u *Updater) applyDownloadedFile(dstPath, installKind string) (ApplyResult,
 	}
 }
 
+var (
+	closeExtractedExeFn   = func(f *os.File) error { return f.Close() }
+	startWindowsSwapCmdFn = func(cmd *exec.Cmd) error { return cmd.Start() }
+)
+
 func extractSingleExeFromZip(zipPath, outExePath string) error {
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
@@ -730,7 +735,7 @@ func extractSingleExeFromZip(zipPath, outExePath string) error {
 				return err
 			}
 			n, cpErr := io.Copy(out, io.LimitReader(rc, maxAssetBytes+1))
-			clErr := out.Close()
+			clErr := closeExtractedExeFn(out)
 			if cpErr != nil {
 				_ = os.Remove(outExePath)
 				return cpErr
@@ -739,7 +744,11 @@ func extractSingleExeFromZip(zipPath, outExePath string) error {
 				_ = os.Remove(outExePath)
 				return errors.New("便携更新包内的 StarHelm.exe 体积超出安全上限")
 			}
-			return clErr
+			if clErr != nil {
+				_ = os.Remove(outExePath)
+				return clErr
+			}
+			return nil
 		}
 	}
 	return errors.New("便携更新包中未找到 StarHelm.exe")
@@ -775,16 +784,30 @@ func sanitizePortableDataDir(raw string) string {
 func extractPortableRelaunchArgs(args []string) []string {
 	var out []string
 	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--data-dir":
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		switch arg {
+		case "--data-dir", "-data-dir":
 			if i+1 < len(args) {
 				if cleanDir := sanitizePortableDataDir(args[i+1]); cleanDir != "" {
 					out = append(out, "--data-dir", cleanDir)
 				}
 				i++
 			}
-		case "--no-autostart-sync":
+		case "--no-autostart-sync", "-no-autostart-sync":
 			out = append(out, "--no-autostart-sync")
+		default:
+			if raw, ok := strings.CutPrefix(arg, "--data-dir="); ok {
+				if cleanDir := sanitizePortableDataDir(raw); cleanDir != "" {
+					out = append(out, "--data-dir", cleanDir)
+				}
+			} else if raw, ok := strings.CutPrefix(arg, "-data-dir="); ok {
+				if cleanDir := sanitizePortableDataDir(raw); cleanDir != "" {
+					out = append(out, "--data-dir", cleanDir)
+				}
+			}
 		}
 	}
 	return out
@@ -908,7 +931,11 @@ func launchWindowsPortableSwap(pid int, exePath, newExePath string, launchArgs [
 	cmd := exec.Command("cmd.exe")
 	sysutil.HideCmdWindowNoConsole(cmd)
 	setWindowsSwapCmdLine(cmd, buildWindowsSwapCmdLine(scriptPath))
-	return cmd.Start()
+	if err := startWindowsSwapCmdFn(cmd); err != nil {
+		_ = os.Remove(scriptPath)
+		return err
+	}
+	return nil
 }
 
 func selectAsset(assets []ghAsset, goos, goarch string, portable bool) (*ghAsset, string, string) {
