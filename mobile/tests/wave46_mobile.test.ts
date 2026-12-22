@@ -171,11 +171,13 @@ describe('Wave-46 Track 3: CodeReviewDetailScreen selectable copy parity', () =>
     const markdownSrc = readMobileFile('src/components/MarkdownView.tsx');
     const agentOutputSrc = readMobileFile('src/components/AgentOutputView.tsx');
 
-    // 1) MR title & repo/number/author/branch metadata
+    // 1) MR title & repo/number/author/branch copy parity
+    // Single-line ellipsized headers/paths use tap-to-copy (copyWithFeedback) instead of selectable+numberOfLines={1}
+    // to prevent Android TextView vertical line slicing, while multi-line MR title stays selectable.
     assert.match(
       screenSrc,
-      /<Text[^<>]*\bselectable\b[^<>]*>\s*\{\s*item\.repoName\s*\}\s*#\{\s*item\.localId\s*\}/,
-      'Nav MR repo/number title should be selectable',
+      /copyWithFeedback\([^)]*已复制编号/,
+      'Nav MR repo/number title should support tap-to-copy',
     );
     assert.match(
       screenSrc,
@@ -184,18 +186,8 @@ describe('Wave-46 Track 3: CodeReviewDetailScreen selectable copy parity', () =>
     );
     assert.match(
       screenSrc,
-      /<Text[^<>]*\bselectable\b[^<>]*>\s*\{item\.authorName\}\s*<\/Text>/,
-      'MR author metadata should be selectable',
-    );
-    assert.match(
-      screenSrc,
-      /<Text[^<>]*\bselectable\b[^<>]*>\s*\{item\.sourceBranch \|\| '\?'\}\s*<\/Text>/,
-      'Source branch should be selectable',
-    );
-    assert.match(
-      screenSrc,
-      /<Text[^<>]*\bselectable\b[^<>]*>\s*\{item\.targetBranch \|\| '\?'\}\s*<\/Text>/,
-      'Target branch should be selectable',
+      /copyWithFeedback\([^)]*已复制分支名/,
+      'Branch flow bar should support tap-to-copy',
     );
 
     // 2) AI summary (when not in TextInput) & MR description & history summaries via MarkdownView
@@ -238,18 +230,13 @@ describe('Wave-46 Track 3: CodeReviewDetailScreen selectable copy parity', () =>
     );
     assert.match(
       screenSrc,
-      /<Text[^<>]*styles\.fileLocName[^<>]*\bselectable\b[^<>]*>\s*\{loc\.fileName\}\s*<\/Text>/,
-      'Finding file name should be selectable',
+      /styles\.lineNumText[\s\S]{0,80}\{loc\.lineLabel\}/,
+      'Finding line label should render loc.lineLabel',
     );
     assert.match(
       screenSrc,
-      /<Text[^<>]*styles\.lineNumText[^<>]*\bselectable\b[^<>]*>\s*\{loc\.lineLabel\}\s*<\/Text>/,
-      'Finding line label should be selectable',
-    );
-    assert.match(
-      screenSrc,
-      /<Text[^<>]*styles\.fileLocDir[^<>]*\bselectable\b[^<>]*>\s*\{loc\.dirHint\}\s*<\/Text>/,
-      'Finding directory hint should be selectable',
+      /onLongPress=\{[^}]*copyWithFeedback\([^)]*已复制路径/,
+      'Finding file location should support copy-to-clipboard without Android 1-line slicing',
     );
     assert.match(
       screenSrc,
@@ -262,11 +249,16 @@ describe('Wave-46 Track 3: CodeReviewDetailScreen selectable copy parity', () =>
       'Finding suggestion (改法) should render via MarkdownView',
     );
 
-    // 4) Diff file path and diff code lines
+    // 4) Diff file path (tap-to-copy) and diff code lines (selectable)
     assert.match(
       screenSrc,
-      /<Text[^<>]*styles\.diffPathText[^<>]*\bselectable\b[^<>]*>\s*\{activeDiffFile\}\s*<\/Text>/,
-      'Diff file path bar should be selectable',
+      /styles\.diffPathText[\s\S]{0,240}\{activeDiffFile\}/,
+      'Diff file path bar should render activeDiffFile',
+    );
+    assert.match(
+      screenSrc,
+      /copyWithFeedback\(activeDiffFile,\s*'已复制路径'\)/,
+      'Diff file path bar should support tap-to-copy',
     );
     assert.match(
       screenSrc,

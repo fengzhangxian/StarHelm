@@ -319,6 +319,9 @@ type MobileTaskSummary struct {
 	ReleaseDeployMode string            `json:"releaseDeployMode,omitempty"`
 	WaitingGateStepID string            `json:"waitingGateStepId,omitempty"`
 	WaitingGateTitle  string            `json:"waitingGateTitle,omitempty"`
+	HandedOffTo       string            `json:"handedOffTo,omitempty"`
+	HandedOffAt       *time.Time        `json:"handedOffAt,omitempty"`
+	ParentBatchID     string            `json:"parentBatchId,omitempty"`
 	UpdatedAt         time.Time         `json:"updatedAt"`
 	CreatedAt       time.Time         `json:"createdAt"`
 }
@@ -1142,6 +1145,15 @@ func projectMobileTaskSummary(t domain.Task) MobileTaskSummary {
 			SizeBytes:  sm.SizeBytes,
 		})
 	}
+	handedOffTo := strings.TrimSpace(t.HandedOffTo)
+	if handedOffTo == "" && strings.Contains(t.SourceUpdateMsg, "已转派给「") {
+		if idx := strings.Index(t.SourceUpdateMsg, "已转派给「"); idx >= 0 {
+			rest := t.SourceUpdateMsg[idx+len("已转派给「"):]
+			if end := strings.Index(rest, "」"); end > 0 {
+				handedOffTo = strings.TrimSpace(rest[:end])
+			}
+		}
+	}
 	return MobileTaskSummary{
 		ID:              t.ID,
 		SyncKey:         strings.TrimSpace(t.SyncKey),
@@ -1171,6 +1183,9 @@ func projectMobileTaskSummary(t domain.Task) MobileTaskSummary {
 		CheckpointTitle: cpTitle,
 		SplitCount:      len(t.SplitChildren),
 		SplitReviewed:   t.SplitReviewed,
+		HandedOffTo:     handedOffTo,
+		HandedOffAt:     t.HandedOffAt,
+		ParentBatchID:   strings.TrimSpace(t.ParentBatchID),
 		ReleaseStage: func() string {
 			if t.Release != nil {
 				return string(t.Release.Stage)
@@ -1414,6 +1429,9 @@ func (m *Manager) handleMobileListTasks(ctx context.Context) connectproto.Mobile
 			continue
 		}
 		sm := projectMobileTaskSummary(t)
+		if t.Status == domain.StatusArchived && (sm.HandedOffTo == "" || sm.ParentBatchID != "") {
+			continue
+		}
 		if sm.SyncKey == "" && m.store != nil {
 			if sk, sErr := m.store.ResolveSyncKeyByTaskID(ctx, t.ID); sErr == nil {
 				sm.SyncKey = strings.TrimSpace(sk)

@@ -806,12 +806,20 @@ export const SplitWorkbenchScreen = React.memo(function SplitWorkbenchScreen({
 
         {tab === 'unsplit' && (
           <View style={[styles.subBar, styles.subBarUnsplit]}>
-            <Pressable onPress={toggleSelectAll} style={styles.selectAllBtn} hitSlop={8}>
-              <Ionicons
-                name={allSelected ? 'checkbox' : 'square-outline'}
-                size={21}
-                color={allSelected ? theme.accent : theme.text3}
-              />
+            <Pressable
+              onPress={toggleSelectAll}
+              style={({ pressed }) => [styles.selectAllBtn, pressed && { opacity: 0.7 }]}
+              hitSlop={8}
+              accessibilityRole="checkbox"
+              accessibilityState={{ checked: allSelected }}
+            >
+              <View style={styles.selectAllChkBox}>
+                <Ionicons
+                  name={allSelected ? 'checkbox' : 'square-outline'}
+                  size={21}
+                  color={allSelected ? theme.accent : theme.text3}
+                />
+              </View>
               <Text style={{ color: theme.text2, fontSize: 12.5, fontWeight: '600' }}>
                 全选 ({selectableUnsplitIds.length})
               </Text>
@@ -1005,9 +1013,21 @@ const styles = StyleSheet.create({
     paddingHorizontal: 2,
   },
   subBarUnsplit: {
-    paddingLeft: 12,
+    paddingHorizontal: 0,
+    paddingLeft: StyleSheet.hairlineWidth,
+    paddingRight: 4,
   },
-  selectAllBtn: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  selectAllBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 2,
+    minHeight: 32,
+  },
+  selectAllChkBox: {
+    width: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   batchBar: { padding: 12, gap: 10 },
   batchRow: {
     flexDirection: 'row',

@@ -154,7 +154,9 @@ export const DiffCodeView = React.memo(function DiffCodeView({
     >
       <ScrollView
         horizontal
+        nestedScrollEnabled
         showsHorizontalScrollIndicator
+        persistentScrollbar
         contentContainerStyle={{ minWidth: '100%' }}
       >
         {shown.length > 80 ? (
@@ -455,7 +457,7 @@ export const AgentWorkbenchCard = React.memo(function AgentWorkbenchCard({
 
   return (
     <View style={styles.wbWrap}>
-      {/* Single-row segmented switcher (T3 Code / Orca style) */}
+      {/* Compact 3-mode sub-switcher (~32dp) */}
       <View style={[styles.wbSegTrack, { backgroundColor: theme.sub, borderColor: theme.border }]}>
         {(
           [
@@ -477,7 +479,7 @@ export const AgentWorkbenchCard = React.memo(function AgentWorkbenchCard({
               <Text
                 style={{
                   color: active ? theme.accent : theme.text3,
-                  fontSize: 12,
+                  fontSize: 11.5,
                   fontWeight: active ? '700' : '600',
                 }}
                 numberOfLines={1}
@@ -1094,7 +1096,13 @@ export const AgentTerminalView = React.memo(function AgentTerminalView({
           })}
         </View>
       ) : (
-        <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+        <ScrollView
+          horizontal
+          nestedScrollEnabled
+          showsHorizontalScrollIndicator
+          persistentScrollbar
+          contentContainerStyle={{ minWidth: '100%' }}
+        >
           <View style={styles.termInner}>
             {rawLines.map((ln, idx) => {
               const isErr = /\b(error|failed|panic|exception|fatal)\b/i.test(ln);
@@ -1130,21 +1138,23 @@ export const AgentTerminalView = React.memo(function AgentTerminalView({
 });
 
 const styles = StyleSheet.create({
-  wbWrap: { gap: 11 },
+  wbWrap: { gap: 10 },
   wbSegTrack: {
     flexDirection: 'row',
-    borderRadius: RADIUS.pill,
+    alignItems: 'center',
+    height: 32,
+    borderRadius: RADIUS.md,
     borderWidth: StyleSheet.hairlineWidth,
-    padding: 3,
-    gap: 3,
+    padding: 2,
+    gap: 2,
   },
   wbSegBtn: {
     flex: 1,
+    height: 27,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingVertical: 7,
     paddingHorizontal: 6,
-    borderRadius: RADIUS.pill,
+    borderRadius: RADIUS.sm,
   },
   convList: { gap: 9 },
   earlierBtn: {
@@ -1389,7 +1399,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  termInner: { padding: 12 },
+  termInner: { padding: 12, minWidth: '100%' },
   termHint: { padding: 14, fontSize: 12.5 },
   termLine: {
     fontFamily: MONO,

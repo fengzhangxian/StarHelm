@@ -788,11 +788,13 @@ function AutomationEditorModalInner({
                     <Text style={[styles.lbl, { color: theme.text3 }]}>规则说明</Text>
                     <TextInput
                       style={[
-                        styles.input,
+                        styles.descInput,
                         { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 },
                       ]}
                       value={draft.description || ''}
                       onChangeText={v => updateDraft({ description: v })}
+                      multiline
+                      textAlignVertical="top"
                       placeholder="简述该自动化的目标与产出"
                       placeholderTextColor={theme.text3}
                     />
@@ -821,7 +823,7 @@ function AutomationEditorModalInner({
                     <Text style={[styles.secTitle, { color: theme.text1 }]}>触发方式</Text>
                   </View>
 
-                  <View style={styles.chipWrap}>
+                  <View style={styles.triggerGrid}>
                     {TRIGGER_KIND_OPTIONS.map(opt => {
                       const active = tr.kind === opt.kind;
                       return (
@@ -832,7 +834,7 @@ function AutomationEditorModalInner({
                             updateTrigger({ kind: opt.kind });
                           }}
                           style={[
-                            styles.chip,
+                            styles.triggerChip,
                             {
                               backgroundColor: active ? theme.accentSoft : theme.sub,
                               borderColor: active ? theme.accent : theme.border,
@@ -845,6 +847,7 @@ function AutomationEditorModalInner({
                               fontSize: 12.5,
                               fontWeight: active ? '700' : '500',
                             }}
+                            numberOfLines={1}
                           >
                             {opt.label}
                           </Text>
@@ -1112,21 +1115,52 @@ function AutomationEditorModalInner({
                           {schedulePreview.human}
                         </Text>
                         {schedulePreview.nextRuns && schedulePreview.nextRuns.length > 0 && (
-                          <View style={styles.nextRunsRow}>
-                            <Text style={{ color: theme.text3, fontSize: 11 }}>接下来 3 次：</Text>
-                            {schedulePreview.nextRuns.map((stamp, idx) => (
-                              <View
-                                key={idx}
-                                style={[
-                                  styles.nextRunChip,
-                                  { backgroundColor: theme.card, borderColor: theme.border },
-                                ]}
-                              >
-                                <Text style={{ color: theme.text2, fontSize: 11, fontFamily: MONO }}>
-                                  {stamp}
-                                </Text>
-                              </View>
-                            ))}
+                          <View style={styles.nextRunsBlock}>
+                            <Text style={{ color: theme.text3, fontSize: 11, fontWeight: '600' }}>
+                              接下来 3 次
+                            </Text>
+                            <View
+                              style={[
+                                styles.nextRunsCard,
+                                { backgroundColor: theme.card, borderColor: theme.border },
+                              ]}
+                            >
+                              {schedulePreview.nextRuns.map((stamp, idx) => (
+                                <View
+                                  key={idx}
+                                  style={[
+                                    styles.nextRunRow,
+                                    idx > 0 && {
+                                      borderTopWidth: StyleSheet.hairlineWidth,
+                                      borderTopColor: theme.border,
+                                    },
+                                  ]}
+                                >
+                                  <Text
+                                    style={{
+                                      color: theme.accent,
+                                      fontSize: 10.5,
+                                      fontWeight: '700',
+                                      fontFamily: MONO,
+                                      width: 20,
+                                    }}
+                                  >
+                                    #{idx + 1}
+                                  </Text>
+                                  <Text
+                                    style={{
+                                      color: theme.text2,
+                                      fontSize: 11.5,
+                                      fontFamily: MONO,
+                                      flex: 1,
+                                    }}
+                                    numberOfLines={1}
+                                  >
+                                    {stamp}
+                                  </Text>
+                                </View>
+                              ))}
+                            </View>
                           </View>
                         )}
                       </>
@@ -1202,7 +1236,8 @@ function AutomationEditorModalInner({
                             styles.input,
                             {
                               width: 72,
-                              paddingVertical: 6,
+                              height: 32,
+                              paddingVertical: 0,
                               paddingHorizontal: 10,
                               fontSize: 12.5,
                               backgroundColor: theme.sub,
@@ -1267,7 +1302,8 @@ function AutomationEditorModalInner({
                             styles.input,
                             {
                               width: 72,
-                              paddingVertical: 6,
+                              height: 32,
+                              paddingVertical: 0,
                               paddingHorizontal: 10,
                               fontSize: 12.5,
                               backgroundColor: theme.sub,
@@ -2222,6 +2258,17 @@ const styles = StyleSheet.create({
     height: 42,
     fontSize: 13.5,
   },
+  descInput: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: RADIUS.md,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    minHeight: 72,
+    maxHeight: 132,
+    fontSize: 13.5,
+    lineHeight: 20,
+    textAlignVertical: 'top',
+  },
   smInput: {
     borderWidth: StyleSheet.hairlineWidth,
     borderRadius: RADIUS.sm,
@@ -2267,7 +2314,22 @@ const styles = StyleSheet.create({
     gap: 8,
     paddingTop: 2,
   },
-  chipWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
+  chipWrap: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6 },
+  triggerGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'space-between',
+    rowGap: 7,
+  },
+  triggerChip: {
+    width: '31.6%',
+    paddingVertical: 7.5,
+    paddingHorizontal: 6,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   chip: {
     paddingHorizontal: 11,
     paddingVertical: 6.5,
@@ -2305,19 +2367,22 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     paddingHorizontal: 11,
     paddingVertical: 9,
-    gap: 6,
+    gap: 7,
   },
-  nextRunsRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    alignItems: 'center',
+  nextRunsBlock: {
     gap: 5,
   },
-  nextRunChip: {
-    paddingHorizontal: 7,
-    paddingVertical: 3,
+  nextRunsCard: {
     borderRadius: RADIUS.sm,
     borderWidth: StyleSheet.hairlineWidth,
+    overflow: 'hidden',
+  },
+  nextRunRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
   },
   collapseRow: {
     flexDirection: 'row',

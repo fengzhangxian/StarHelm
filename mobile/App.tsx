@@ -260,42 +260,6 @@ function mergeSplitJobsMonotonic(
   });
 }
 
-function ChatFabButton({
-  theme,
-  extraBottom,
-  onPress,
-}: {
-  theme: ReturnType<typeof resolveTheme>;
-  extraBottom: number;
-  onPress: () => void;
-}) {
-  const insets = useSafeAreaInsets();
-  const baseBottom =
-    Platform.OS === 'ios'
-      ? Math.max(insets.bottom, 12) + 6
-      : Math.max(insets.bottom, 14) + 12;
-  return (
-    <Pressable
-      onPress={() => {
-        Haptics.selectionAsync().catch(() => {});
-        onPress();
-      }}
-      style={({ pressed }) => [
-        styles.chatFab,
-        {
-          bottom: baseBottom + extraBottom,
-          backgroundColor: theme.accent,
-          shadowColor: theme.accent,
-          transform: [{ scale: pressed ? 0.93 : 1 }],
-        },
-      ]}
-      hitSlop={6}
-    >
-      <Ionicons name="sparkles" size={19} color={theme.accentFg} />
-    </Pressable>
-  );
-}
-
 function hexToRgba(hex: string, alpha: number): string {
   const clean = hex.replace('#', '').trim();
   const full =
@@ -363,9 +327,10 @@ function FloatingTabDock({
       <LinearGradient
         colors={[
           hexToRgba(theme.bg, 0),
-          hexToRgba(theme.bg, theme.mode === 'dark' ? 0.42 : 0.55),
+          hexToRgba(theme.bg, theme.mode === 'dark' ? 0.50 : 0.54),
+          hexToRgba(theme.bg, theme.mode === 'dark' ? 0.86 : 0.90),
         ]}
-        locations={[0, 1]}
+        locations={[0, 0.52, 1]}
         pointerEvents="none"
         style={[styles.tabDockFade, { height: fadeHeight }]}
       />
@@ -374,6 +339,7 @@ function FloatingTabDock({
         <GlassSurface
           theme={theme}
           strong
+          opaque
           radius={RADIUS.xl}
           style={styles.tabDock}
         >
@@ -4862,6 +4828,7 @@ export default function App() {
             remoteScreenError={taskScreenRemoteNotice?.remoteError}
             busy={busy}
             onBack={handleCloseTaskDetail}
+            onOpenChat={() => setChatOpen(true)}
             onLoadScreen={async () => {
               const taskId = selectedTask.id;
               if (!clientRef.current || connStateRef.current !== 'connected') {
@@ -6054,14 +6021,6 @@ export default function App() {
             }}
           />
           )}
-          {/* Allow launching contextual AI Chat from Task Detail; hide in Code Review Detail so bottom cards & action bar stay unobstructed */}
-          {selectedTask && !selectedCR && !chatOpen && (
-            <ChatFabButton
-              theme={theme}
-              extraBottom={84}
-              onPress={() => setChatOpen(true)}
-            />
-          )}
           {chatOpen && (
           <ConnectedChatModal
             key={activeHost?.hostId || 'none'}
@@ -6258,19 +6217,5 @@ const styles = StyleSheet.create({
     height: 8,
     borderRadius: 4,
     borderWidth: 1.5,
-  },
-  chatFab: {
-    position: 'absolute',
-    right: 16,
-    width: 46,
-    height: 46,
-    borderRadius: 23,
-    zIndex: 40,
-    alignItems: 'center',
-    justifyContent: 'center',
-    shadowOpacity: 0.35,
-    shadowRadius: 10,
-    shadowOffset: { width: 0, height: 4 },
-    elevation: 8,
   },
 });

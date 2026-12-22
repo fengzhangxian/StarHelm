@@ -232,34 +232,32 @@ const CodeReviewRowItem = React.memo(function CodeReviewRowItem({
               {item.status === 'reviewing' ? (
                 <ActivityIndicator size={10} color={stFg} />
               ) : isOk ? (
-                <Ionicons name="checkmark-circle" size={12} color={stFg} />
+                <Ionicons name="checkmark-circle" size={11.5} color={stFg} />
               ) : item.status === 'draft_saved' ? (
-                <Ionicons name="document-text-outline" size={11.5} color={stFg} />
+                <Ionicons name="document-text-outline" size={11} color={stFg} />
               ) : null}
-              <Text style={{ color: stFg, fontSize: 11.5, fontWeight: '700' }}>
+              <Text style={{ color: stFg, fontSize: 11, fontWeight: '700' }}>
                 {statusLabel}
               </Text>
             </View>
 
             {showExtraPublishedBadge && (
               <View style={[styles.badge, { backgroundColor: theme.okSoft, borderColor: theme.okBorder }]}>
-                <Ionicons name="checkmark-circle" size={12} color={theme.ok} />
+                <Ionicons name="checkmark-circle" size={11.5} color={theme.ok} />
                 <Text style={{ color: theme.ok, fontSize: 11, fontWeight: '700' }}>
                   {pub.detailSuffix ? `已发意见 · ${pub.detailSuffix}` : '已发意见'}
                 </Text>
               </View>
             )}
 
-            <View style={[styles.repoChip, { backgroundColor: theme.sub, borderColor: theme.border }]}>
-              <Text style={{ color: theme.text2, fontSize: 11.5, fontWeight: '600' }}>
-                {item.repoName} #{item.localId}
-              </Text>
-            </View>
+            <Text style={[styles.repoInline, { color: theme.text2 }]} numberOfLines={1}>
+              {item.repoName} #{item.localId}
+            </Text>
 
             {reviewerHostLabel ? (
-              <View style={[styles.badge, { backgroundColor: theme.sub, borderColor: theme.border }]}>
-                <Ionicons name="desktop-outline" size={11} color={theme.text2} />
-                <Text style={{ color: theme.text2, fontSize: 11, fontWeight: '600' }} numberOfLines={1}>
+              <View style={styles.hostInline}>
+                <Ionicons name="desktop-outline" size={10.5} color={theme.text3} />
+                <Text style={{ color: theme.text3, fontSize: 11, fontWeight: '500' }} numberOfLines={1}>
                   {reviewerHostLabel}
                 </Text>
               </View>
@@ -267,8 +265,8 @@ const CodeReviewRowItem = React.memo(function CodeReviewRowItem({
 
             {item.highRisk && (
               <View style={[styles.badge, { backgroundColor: theme.warnSoft, borderColor: theme.warnBorder }]}>
-                <Ionicons name="warning-outline" size={11.5} color={theme.warn} />
-                <Text style={{ color: theme.warn, fontSize: 11, fontWeight: '700' }}>高风险</Text>
+                <Ionicons name="warning-outline" size={11} color={theme.warn} />
+                <Text style={{ color: theme.warn, fontSize: 10.5, fontWeight: '700' }}>高风险</Text>
               </View>
             )}
 
@@ -282,37 +280,37 @@ const CodeReviewRowItem = React.memo(function CodeReviewRowItem({
           </Text>
 
           {(item.sourceBranch || item.targetBranch) && (
-            <View style={[styles.branchPill, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+            <View style={styles.branchRow}>
               <Ionicons name="git-branch-outline" size={11.5} color={theme.text3} />
-              <Text style={[styles.branchTxt, { color: theme.text3 }]} numberOfLines={1} ellipsizeMode="middle">
+              <Text style={[styles.branchSrc, { color: theme.text3 }]} numberOfLines={1} ellipsizeMode="middle">
                 {item.sourceBranch || '?'}
               </Text>
-              <Ionicons name="arrow-forward" size={10.5} color={theme.text3} />
-              <Text style={[styles.branchTxt, { color: theme.text2, fontWeight: '600' }]} numberOfLines={1}>
+              <Text style={[styles.branchArrow, { color: theme.text3 }]}>→</Text>
+              <Text style={[styles.branchDst, { color: theme.text2 }]} numberOfLines={1} ellipsizeMode="tail">
                 {item.targetBranch || '?'}
               </Text>
             </View>
           )}
 
           {liveStage ? (
-            <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }} numberOfLines={1}>
+            <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }} numberOfLines={1}>
               {liveStage}
             </Text>
           ) : null}
 
           {item.status === 'failed' && item.errorMsg ? (
-            <Text style={{ color: theme.err, fontSize: 12 }} numberOfLines={2}>
+            <Text style={{ color: theme.err, fontSize: 11.5 }} numberOfLines={2}>
               ⚠ {item.errorMsg}
             </Text>
           ) : null}
 
           <View style={styles.cardMetaRow}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 1 }}>
-              <Text style={{ color: theme.text3, fontSize: 12 }} numberOfLines={1}>
+            <View style={styles.metaLeft}>
+              <Text style={{ color: theme.text3, fontSize: 11.5, flexShrink: 1 }} numberOfLines={1}>
                 {item.authorName ? `${item.authorName} · ` : ''}
                 {item.changedFiles || 0} 文件
               </Text>
-              <View style={[styles.diffPill, { backgroundColor: theme.sub }]}>
+              <View style={styles.diffInline}>
                 <Text style={[styles.monoNum, { color: theme.ok }]}>+{item.addedLines || 0}</Text>
                 <Text style={{ color: theme.text3, fontSize: 10.5 }}>/</Text>
                 <Text style={[styles.monoNum, { color: theme.err }]}>-{item.deletedLines || 0}</Text>
@@ -324,11 +322,11 @@ const CodeReviewRowItem = React.memo(function CodeReviewRowItem({
                 ✓ {findingsCnt} 条已发
               </Text>
             ) : blockerCnt > 0 ? (
-              <Text style={{ color: theme.err, fontSize: 12, fontWeight: '700' }}>
+              <Text style={{ color: theme.err, fontSize: 11.5, fontWeight: '700' }}>
                 {blockerCnt} 需修改 / {findingsCnt} 条
               </Text>
             ) : findingsCnt > 0 ? (
-              <Text style={{ color: theme.warn, fontSize: 12, fontWeight: '600' }}>
+              <Text style={{ color: theme.warn, fontSize: 11.5, fontWeight: '600' }}>
                 {findingsCnt} 条意见
               </Text>
             ) : null}
@@ -365,6 +363,7 @@ export const CodeReviewScreen = React.memo(function CodeReviewScreen({
   const [filter, setFilter] = useState<CRFilterKey>('all');
   const mountedRef = useRef(true);
   const submittingRef = useRef(false);
+  const listRef = useRef<FlatList<CodeReviewItem> | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -492,6 +491,7 @@ export const CodeReviewScreen = React.memo(function CodeReviewScreen({
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator={false}
+          style={styles.filterScroll}
           contentContainerStyle={styles.filterRow}
         >
           {filterChips.map(([key, lbl]) => {
@@ -504,6 +504,7 @@ export const CodeReviewScreen = React.memo(function CodeReviewScreen({
                 onPress={() => {
                   Haptics.selectionAsync().catch(() => {});
                   setFilter(key);
+                  listRef.current?.scrollToOffset({ offset: 0, animated: false });
                 }}
                 style={[
                   styles.filterChip,
@@ -530,8 +531,10 @@ export const CodeReviewScreen = React.memo(function CodeReviewScreen({
       </View>
 
       <FlatList
+        ref={listRef}
         data={filtered}
         keyExtractor={codeReviewKeyExtractor}
+        style={styles.flatList}
         contentContainerStyle={styles.list}
         showsVerticalScrollIndicator={false}
         windowSize={7}
@@ -617,22 +620,23 @@ export const CodeReviewScreen = React.memo(function CodeReviewScreen({
 const styles = StyleSheet.create({
   root: { flex: 1 },
   header: {
+    flexShrink: 0,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: 16,
-    paddingTop: 12,
-    paddingBottom: 10,
+    paddingTop: 8,
+    paddingBottom: 6,
   },
-  title: { fontSize: 22, fontWeight: '700', letterSpacing: -0.4 },
-  acts: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-  ctrlWrap: { paddingHorizontal: 16, paddingBottom: 10, gap: 8 },
+  title: { fontSize: 21, fontWeight: '700', letterSpacing: -0.4 },
+  acts: { flexDirection: 'row', alignItems: 'center', gap: 7 },
+  ctrlWrap: { flexShrink: 0, paddingHorizontal: 16, paddingBottom: 4, gap: 6 },
   searchBox: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-    paddingHorizontal: 12,
-    minHeight: 38,
+    paddingHorizontal: 11,
+    minHeight: 36,
   },
   searchInput: {
     flex: 1,
@@ -642,63 +646,76 @@ const styles = StyleSheet.create({
     textAlignVertical: 'center',
     includeFontPadding: false,
   },
-  filterRow: { flexDirection: 'row', gap: 7 },
+  filterScroll: { flexGrow: 0 },
+  filterRow: { flexDirection: 'row', gap: 6, paddingVertical: 1 },
   filterChip: {
-    paddingHorizontal: 11,
-    paddingVertical: 5.5,
+    paddingHorizontal: 10.5,
+    paddingVertical: 4.5,
     borderRadius: RADIUS.pill,
     borderWidth: StyleSheet.hairlineWidth,
   },
-  list: { paddingHorizontal: 16, paddingTop: 2, paddingBottom: 136, gap: 12 },
+  flatList: { flex: 1 },
+  list: { paddingHorizontal: 16, paddingTop: 8, paddingBottom: 136, gap: 10 },
   emptyCard: { marginTop: 24 },
   emptyInner: { paddingVertical: 42, alignItems: 'center', gap: 12 },
   emptyIcon: { width: 48, height: 48, borderRadius: 24, alignItems: 'center', justifyContent: 'center' },
-  cardInner: { padding: 15, gap: 9 },
+  cardInner: { paddingHorizontal: 13, paddingVertical: 11, gap: 6 },
   cardTop: { flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' },
   badge: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: 8.5,
-    paddingVertical: 3,
+    gap: 3.5,
+    paddingHorizontal: 7.5,
+    paddingVertical: 2.5,
     borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
   },
-  repoChip: {
-    paddingHorizontal: 8.5,
-    paddingVertical: 3,
-    borderRadius: RADIUS.pill,
-  },
-  cardTitle: { fontSize: 15.5, fontWeight: '700', lineHeight: 22, letterSpacing: -0.2 },
-  branchPill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    alignSelf: 'flex-start',
-    maxWidth: '100%',
-    gap: 5,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: RADIUS.sm,
-  },
-  branchTxt: {
-    fontSize: 11,
-    fontFamily: MONO_FONT,
+  repoInline: {
+    fontSize: 11.5,
+    fontWeight: '600',
     flexShrink: 1,
   },
-  cardMetaRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
-  diffPill: {
+  hostInline: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 3,
-    paddingHorizontal: 6.5,
-    paddingVertical: 2,
-    borderRadius: RADIUS.sm,
+    flexShrink: 1,
+  },
+  cardTitle: { fontSize: 15, fontWeight: '700', lineHeight: 20.5, letterSpacing: -0.2 },
+  branchRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4.5,
+    maxWidth: '100%',
+  },
+  branchSrc: {
+    fontSize: 11,
+    fontFamily: MONO_FONT,
+    flexShrink: 2,
+  },
+  branchArrow: {
+    fontSize: 11,
+    fontFamily: MONO_FONT,
+  },
+  branchDst: {
+    fontSize: 11,
+    fontFamily: MONO_FONT,
+    fontWeight: '600',
+    flexShrink: 1,
+  },
+  cardMetaRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
+  metaLeft: { flexDirection: 'row', alignItems: 'center', gap: 7, flexShrink: 1 },
+  diffInline: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 2.5,
   },
   monoNum: {
-    fontSize: 11,
+    fontSize: 11.5,
     fontWeight: '700',
     fontFamily: MONO_FONT,
   },
-  summary: { fontSize: 13.2, lineHeight: 19.5 },
+  summary: { fontSize: 12.5, lineHeight: 18 },
   input: {
     borderWidth: StyleSheet.hairlineWidth,
     borderRadius: RADIUS.md,

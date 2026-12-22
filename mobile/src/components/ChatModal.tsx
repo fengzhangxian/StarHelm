@@ -26,6 +26,7 @@ import {
   GlassTopSheen,
   LiquidBackdrop,
   resolveAndroidBlurSurfaceBg,
+  resolveAndroidOpaqueSurfaceBg,
 } from './LiquidGlass';
 import { InlinePreviewImage, MarkdownView } from './MarkdownView';
 import { pickCompressedScreenshot } from '../utils/media';
@@ -200,24 +201,34 @@ const ChatMessageRow = memo(function ChatMessageRow({
           ))}
         </View>
       )}
-      <View
-        style={[
-          styles.bubble,
-          isUser
-            ? [styles.userBubble, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]
-            : [styles.assistantBubble, { backgroundColor: theme.card, borderColor: theme.border }],
-        ]}
-      >
-        {isUser ? (
+      {isUser ? (
+        <View
+          style={[
+            styles.bubble,
+            styles.userBubble,
+            { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder },
+          ]}
+        >
           <Text selectable style={{ color: theme.text1, fontSize: 13.5, lineHeight: 20 }}>
             {msg.content || '（已发送附件）'}
           </Text>
-        ) : msg.error ? (
-          <Text selectable style={{ color: theme.err, fontSize: 12.5 }}>{msg.error}</Text>
-        ) : (
+        </View>
+      ) : msg.error ? (
+        <View
+          style={[
+            styles.assistantErrBox,
+            { backgroundColor: theme.errSoft, borderColor: theme.errBorder },
+          ]}
+        >
+          <Text selectable style={{ color: theme.err, fontSize: 12.5, lineHeight: 19 }}>
+            {msg.error}
+          </Text>
+        </View>
+      ) : (
+        <View style={styles.assistantCanvas}>
           <MarkdownView content={msg.content} theme={theme} baseDir={repoPath || undefined} />
-        )}
-      </View>
+        </View>
+      )}
       {!isUser && (
         <View style={styles.msgFoot}>
           <Text style={{ color: theme.text3, fontSize: 11, flexShrink: 1 }} numberOfLines={1}>
@@ -375,13 +386,7 @@ const ChatStreamFooter = memo(function ChatStreamFooter({
   return (
     <View style={{ gap: 8 }}>
       {hasStreamBody && (
-        <View
-          style={[
-            styles.bubble,
-            styles.assistantBubble,
-            { backgroundColor: theme.card, borderColor: theme.border },
-          ]}
-        >
+        <View style={styles.assistantCanvas}>
           <View style={styles.streamMdStack}>
             {finalized.map((blk, i) => (
               <FinalizedMarkdownBlock
@@ -1147,7 +1152,7 @@ function ChatModalInner({
       : theme.railBg;
   const composerBg =
     Platform.OS === 'android'
-      ? resolveAndroidBlurSurfaceBg(theme.glassBgStrong, theme.mode, true)
+      ? resolveAndroidOpaqueSurfaceBg(theme)
       : theme.glassBgStrong;
   const hasDraft = Boolean(input.trim() || pendingImgs.length > 0);
   const showComposerActBar = hasDraft && (isRunning || queuedMessages.length > 0);
@@ -1391,9 +1396,9 @@ function ChatModalInner({
               style={[
                 styles.composerWrap,
                 {
-                  borderTopColor: theme.glassBorder,
+                  borderTopColor: theme.border,
                   backgroundColor: composerBg,
-                  paddingBottom: Math.max(insets.bottom, 10) + 4,
+                  paddingBottom: Math.max(insets.bottom, 12) + 8,
                   overflow: 'hidden',
                 },
               ]}
@@ -1608,7 +1613,7 @@ function ChatModalInner({
                 </View>
               )}
 
-              <View style={[styles.inputRow, { backgroundColor: theme.card, borderColor: theme.border }]}>
+              <View style={[styles.inputRow, { backgroundColor: theme.sub, borderColor: theme.border }]}>
                 <Pressable onPress={openRefPicker} style={styles.toolIcon}>
                   <Ionicons name="at-outline" size={20} color={theme.text2} />
                 </Pressable>
@@ -1644,6 +1649,7 @@ function ChatModalInner({
                     theme={theme}
                     variant="primary"
                     size="sm"
+                    icon={sending ? undefined : 'arrow-up'}
                     label={sending ? '发送中…' : '发送'}
                     disabled={!online || sending || !hasDraft}
                     onPress={() => void handleSend(undefined, 'now')}
@@ -1952,10 +1958,10 @@ const styles = StyleSheet.create({
     fontWeight: '600',
   },
   msgList: {
-    paddingHorizontal: 14,
+    paddingHorizontal: 16,
     paddingTop: 14,
-    paddingBottom: 20,
-    gap: 12,
+    paddingBottom: 22,
+    gap: 16,
     flexGrow: 1,
   },
   emptyWrap: {
@@ -2000,9 +2006,16 @@ const styles = StyleSheet.create({
     maxWidth: '86%',
     alignSelf: 'flex-end',
   },
-  assistantBubble: {
+  assistantCanvas: {
     width: '100%',
-    maxWidth: '100%',
+    paddingVertical: 2,
+  },
+  assistantErrBox: {
+    width: '100%',
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderRadius: RADIUS.md,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   refWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 5, justifyContent: 'flex-end' },
   chatImgWrap: {
@@ -2080,9 +2093,9 @@ const styles = StyleSheet.create({
   },
   composerWrap: {
     borderTopWidth: StyleSheet.hairlineWidth,
-    paddingHorizontal: 12,
-    paddingTop: 8,
-    gap: 7,
+    paddingHorizontal: 14,
+    paddingTop: 10,
+    gap: 8,
   },
   queueTray: {
     borderWidth: StyleSheet.hairlineWidth,

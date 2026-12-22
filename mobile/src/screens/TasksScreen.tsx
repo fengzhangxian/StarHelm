@@ -29,13 +29,16 @@ import {
   addDaysLocalDate,
   buildTaskBucketRows,
   buildTaskMetaIndex,
-  computeStatusCounts,
   computeTimeScopeCounts,
   countActiveFilters,
   DEFAULT_TASK_FILTER_STATE,
   formatTaskDateChip,
   formatYmdLocal,
-  getVisibleStatusFilters,
+  isAutomationTask,
+  isHandedOffTask,
+  matchesAdvancedFilters,
+  matchesSourceFilter,
+  matchesTimeScope,
   TIME_SCOPE_OPTIONS,
   type SortOrder,
   type SourceFilter,
@@ -64,11 +67,19 @@ const SORT_FIELD_OPTIONS: ReadonlyArray<{ id: TaskSortField; label: string }> = 
   { id: 'title', label: '标题' },
 ];
 
+const TOP_SOURCE_PILL_ORDER: ReadonlyArray<{ id: SourceFilter; label: string }> = [
+  { id: 'all', label: '全部' },
+  { id: 'dingtalk', label: '钉钉' },
+  { id: 'yunxiao', label: '云效' },
+  { id: 'local', label: '本地' },
+  { id: 'dida365', label: '滴答' },
+];
+
 const SOURCE_FILTER_OPTIONS: ReadonlyArray<{ id: SourceFilter; label: string }> = [
   { id: 'all', label: '全部' },
-  { id: 'local', label: '本地' },
-  { id: 'yunxiao', label: '云效' },
   { id: 'dingtalk', label: '钉钉' },
+  { id: 'yunxiao', label: '云效' },
+  { id: 'local', label: '本地' },
   { id: 'dida365', label: '滴答' },
 ];
 
@@ -168,7 +179,15 @@ const STATUS_BADGE: Record<string, { label: string; tone: 'ok' | 'warn' | 'err' 
   failed: { label: '失败', tone: 'err' },
   cancelled: { label: '已取消', tone: 'muted' },
   shelved: { label: '已搁置', tone: 'muted' },
+  archived: { label: '已归档', tone: 'muted' },
 };
+
+function fadeTransparentColor(hex: string): string {
+  const m = String(hex || '').trim().match(/^#([0-9a-f]{6})$/i);
+  if (!m) return 'rgba(0,0,0,0)';
+  const n = parseInt(m[1], 16);
+  return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},0)`;
+}
 
 function fmtIsoAgo(iso?: string): string {
   if (!iso) return '';
@@ -268,7 +287,7 @@ function TaskDragGrip({
         },
       ]}
     >
-      <Ionicons name="move-outline" size={subtle ? 13.5 : 13} color={subtle ? theme.text3 : theme.text2} />
+      <Ionicons name="reorder-two-outline" size={subtle ? 14 : 13.5} color={subtle ? theme.text3 : theme.text2} />
       {label ? <Text style={{ color: theme.text2, fontSize: 11.5, fontWeight: '600' }}>{label}</Text> : null}
     </View>
   );
@@ -508,10 +527,19 @@ const TaskSectionHeaderRow = React.memo(function TaskSectionHeaderRow({
   theme: ThemePalette;
   showPostpone: boolean;
   postponingBatch: boolean;
-  onToggleCollapse: (sectionId: string) => void;
-  onPostponeOverdue: (overdueIds: string[]) => void;
+  onToggleCollapse: (sectionId: string, currentCollapsed: boolean) => void;
+  onPostponeOverdue: (overdueIds: string[], scopeLabel?: string) => void;
 }) {
-  const secColor =
+  const dotColor =
+    row.dotColor ||
+    (row.tone === 'err'
+      ? theme.err
+      : row.tone === 'accent'
+        ? theme.accent
+        : row.tone === 'done'
+          ? theme.ok
+          : theme.text3);
+  const titleColor =
     row.tone === 'err'
       ? theme.err
       : row.tone === 'accent'
@@ -519,7 +547,7 @@ const TaskSectionHeaderRow = React.memo(function TaskSectionHeaderRow({
         : row.tone === 'done'
           ? theme.ok
           : theme.text2;
-  const secBg =
+  const countBg =
     row.tone === 'err'
       ? theme.errSoft
       : row.tone === 'accent'
@@ -527,29 +555,40 @@ const TaskSectionHeaderRow = React.memo(function TaskSectionHeaderRow({
         : row.tone === 'done'
           ? theme.okSoft
           : theme.sub;
+  const countColor =
+    row.tone === 'err'
+      ? theme.err
+      : row.tone === 'accent'
+        ? theme.accent
+        : row.tone === 'done'
+          ? theme.ok
+          : theme.text3;
 
   const handleToggle = useCallback(() => {
-    onToggleCollapse(row.sectionId);
-  }, [onToggleCollapse, row.sectionId]);
+    onToggleCollapse(row.sectionId, row.collapsed);
+  }, [onToggleCollapse, row.sectionId, row.collapsed]);
 
   const handlePostpone = useCallback(() => {
     if (!row.overdueIds?.length) return;
-    onPostponeOverdue(row.overdueIds);
-  }, [onPostponeOverdue, row.overdueIds]);
+    onPostponeOverdue(row.overdueIds, row.title);
+  }, [onPostponeOverdue, row.overdueIds, row.title]);
 
   return (
     <View style={styles.bucketHeaderRow}>
       <Pressable onPress={handleToggle} style={styles.bucketHeaderLeft} hitSlop={6}>
         <Ionicons
           name={row.collapsed ? 'chevron-forward' : 'chevron-down'}
-          size={13.5}
-          color={secColor}
+          size={13}
+          color={theme.text3}
         />
-        <Text style={[styles.bucketTitle, { color: secColor }]}>{row.title}</Text>
-        <View style={[styles.bucketCountPill, { backgroundColor: secBg }]}>
+        <View style={[styles.bucketStatusDot, { backgroundColor: dotColor }]} />
+        <Text style={[styles.bucketTitle, { color: titleColor }]} numberOfLines={1}>
+          {row.title}
+        </Text>
+        <View style={[styles.bucketCountPill, { backgroundColor: countBg }]}>
           <Text
             style={{
-              color: secColor,
+              color: countColor,
               fontSize: 11,
               fontWeight: '700',
               fontVariant: ['tabular-nums'],
@@ -574,7 +613,11 @@ const TaskSectionHeaderRow = React.memo(function TaskSectionHeaderRow({
         >
           <Ionicons name="arrow-forward-circle-outline" size={12.5} color={theme.err} />
           <Text style={{ color: theme.err, fontSize: 11, fontWeight: '700' }}>
-            {postponingBatch ? '顺延中…' : '一键顺延'}
+            {postponingBatch
+              ? '顺延中…'
+              : row.overdueIds && row.overdueIds.length > 1
+                ? `顺延 (${row.overdueIds.length})`
+                : '顺延'}
           </Text>
         </Pressable>
       )}
@@ -643,7 +686,12 @@ const TaskListRowItem = React.memo(function TaskListRowItem({
   onDragEndTask: (x: number, y: number, task: MobileTaskSummary) => void;
   onDragCancel: () => void;
 }) {
-  const st = STATUS_BADGE[task.status] || { label: task.status, tone: 'muted' as const };
+  const st = isHandedOffTask(task)
+    ? {
+        label: task.handedOffTo ? `已转交 · ${task.handedOffTo}` : '已转交',
+        tone: 'accent' as const,
+      }
+    : STATUS_BADGE[task.status] || { label: task.status, tone: 'muted' as const };
   const c = resolveBadgeColors(theme, st.tone);
   const isDispatchable = task.status === 'inbox' || task.status === 'failed';
   const canQuickDispatch = online && isDispatchable;
@@ -1140,22 +1188,48 @@ export const TasksScreen = React.memo(function TasksScreen({
 
   const taskMeta = useMemo(() => buildTaskMetaIndex(tasks), [tasks]);
 
-  const counts = useMemo(
-    () => computeStatusCounts(tasks, timeScope, filterState, query, taskMeta.now, taskMeta),
-    [tasks, timeScope, filterState, query, taskMeta],
-  );
-
   const timeCounts = useMemo(
     () => computeTimeScopeCounts(tasks, filter, filterState, query, taskMeta.now, taskMeta),
     [tasks, filter, filterState, query, taskMeta],
   );
 
-  const visibleStatusPills = useMemo(
-    () => getVisibleStatusFilters(counts, filter),
-    [counts, filter],
-  );
+  const visibleSourcePills = useMemo(() => {
+    const baseFilter: TaskFilterState = { ...filterState, source: 'all' };
+    const countMap: Record<SourceFilter, number> = {
+      all: 0,
+      dingtalk: 0,
+      yunxiao: 0,
+      local: 0,
+      dida365: 0,
+    };
+    let pureDidaCount = 0;
+    for (let i = 0; i < tasks.length; i++) {
+      const t = tasks[i];
+      if (isHandedOffTask(t) || isAutomationTask(t)) continue;
+      if (t.status === 'archived' || t.status === 'done' || t.status === 'failed' || t.status === 'cancelled') continue;
+      if (!matchesTimeScope(t, timeScope, taskMeta.now)) continue;
+      if (!matchesAdvancedFilters(t, baseFilter, query, taskMeta.now)) continue;
+      countMap.all += 1;
+      const src = String(t.source || '').toLowerCase();
+      if (matchesSourceFilter(t, 'dingtalk') || src.startsWith('dingtalk_')) countMap.dingtalk += 1;
+      if (matchesSourceFilter(t, 'yunxiao')) countMap.yunxiao += 1;
+      if (matchesSourceFilter(t, 'local')) countMap.local += 1;
+      if (src === 'dida365') {
+        countMap.dida365 += 1;
+        pureDidaCount += 1;
+      }
+    }
+    return TOP_SOURCE_PILL_ORDER.filter(
+      opt => opt.id !== 'dida365' || pureDidaCount > 0 || filterState.source === 'dida365',
+    ).map(opt => ({
+      id: opt.id,
+      label: opt.label,
+      count: countMap[opt.id],
+    }));
+  }, [tasks, timeScope, filterState, query, taskMeta]);
 
   const activeFilterCount = useMemo(() => countActiveFilters(filterState), [filterState]);
+  const filterSheetBadgeCount = activeFilterCount - (filterState.source !== 'all' ? 1 : 0);
 
   const activeScopeDef = useMemo(
     () => TIME_SCOPE_OPTIONS.find(o => o.id === timeScope) || TIME_SCOPE_OPTIONS[3],
@@ -1199,13 +1273,13 @@ export const TasksScreen = React.memo(function TasksScreen({
     ? baseDockBottom + 148
     : 96;
 
-  const toggleSectionCollapse = useCallback((sectionId: string) => {
+  const toggleSectionCollapse = useCallback((sectionId: string, currentCollapsed: boolean) => {
     Haptics.selectionAsync().catch(() => {});
     if (sectionId === 'done') {
       setDoneExpanded(v => !v);
       return;
     }
-    setCollapsedSections(prev => ({ ...prev, [sectionId]: !prev[sectionId] }));
+    setCollapsedSections(prev => ({ ...prev, [sectionId]: !currentCollapsed }));
   }, []);
 
   const showStationDock =
@@ -1490,14 +1564,14 @@ export const TasksScreen = React.memo(function TasksScreen({
   }, []);
 
   const handlePostponeOverdue = useCallback(
-    (overdueIds: string[]) => {
+    (overdueIds: string[], scopeLabel?: string) => {
       if (!onPostponeTasks || postponingOverdueRef.current || overdueIds.length === 0) return;
       postponingOverdueRef.current = true;
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
       setPostponingBatch(true);
       void (async () => {
         try {
-          await onPostponeTasks(overdueIds, '已逾期');
+          await onPostponeTasks(overdueIds, scopeLabel || '已逾期');
         } catch {
           // Caller handles user-facing error reporting
         } finally {
@@ -1710,8 +1784,7 @@ export const TasksScreen = React.memo(function TasksScreen({
     ({ item: row }: { item: TaskListRow }) => {
       if (row.type === 'section') {
         const showPostpone = Boolean(
-          row.sectionId === 'overdue' &&
-            row.overdueIds &&
+          row.overdueIds &&
             row.overdueIds.length > 0 &&
             canMutate &&
             onPostponeTasks &&
@@ -1732,21 +1805,34 @@ export const TasksScreen = React.memo(function TasksScreen({
       const item = row.task;
       const isSelected = selectedIds.has(item.id);
       const dateChip = taskMeta.byId.get(item.id)?.dateChip ?? formatTaskDateChip(item, taskMeta.now);
-      const ownerBadge =
-        item.ownerHostId || item.ownerHostName
-          ? resolvePeerHostName(item.ownerHostId, syncSpace?.peers, item.ownerHostName, syncSpace?.memberAliases)
-          : '';
+      const activeHostIdLower = (host?.hostId || '').trim().toLowerCase();
+      const itemOwnerIdLower = (item.ownerHostId || '').trim().toLowerCase();
+      const isPeerOwnerHost = itemOwnerIdLower
+        ? Boolean(activeHostIdLower && itemOwnerIdLower !== activeHostIdLower)
+        : Boolean(
+            item.ownerHostName &&
+              headerHostName &&
+              item.ownerHostName.trim() !== headerHostName.trim(),
+          );
+      const ownerBadge = isPeerOwnerHost
+        ? resolvePeerHostName(item.ownerHostId, syncSpace?.peers, item.ownerHostName, syncSpace?.memberAliases)
+        : '';
+      const itemTargetIdLower = (item.targetHostId || '').trim().toLowerCase();
+      const isPeerTargetHost = Boolean(
+        itemTargetIdLower && (!activeHostIdLower || itemTargetIdLower !== activeHostIdLower),
+      );
       const scheduledTargetHostName =
         !ownerBadge && item.scheduledDispatchAt && item.targetHostId
           ? resolvePeerHostName(item.targetHostId, syncSpace?.peers, host, syncSpace?.memberAliases)
           : '';
       const pendingTargetHostName =
-        !ownerBadge && !scheduledTargetHostName && item.targetHostId
+        !ownerBadge && !scheduledTargetHostName && isPeerTargetHost && item.targetHostId
           ? resolvePeerHostName(item.targetHostId, syncSpace?.peers, host, syncSpace?.memberAliases)
           : '';
       const hostLabel = scheduledTargetHostName || pendingTargetHostName;
       const hostLabelScheduled = Boolean(scheduledTargetHostName);
-      const showDragGrip = !isMultiMode && hasReadyStations && item.status !== 'done';
+      const showDragGrip =
+        !isMultiMode && hasReadyStations && (item.status === 'inbox' || item.status === 'failed');
       const multiDragCount = isSelected && selectedTaskList.length > 1 ? selectedTaskList.length : 0;
 
       return (
@@ -1796,6 +1882,7 @@ export const TasksScreen = React.memo(function TasksScreen({
       syncSpace?.peers,
       syncSpace?.memberAliases,
       host,
+      headerHostName,
       hasReadyStations,
       selectedTaskList.length,
       swipedTaskId,
@@ -1828,25 +1915,25 @@ export const TasksScreen = React.memo(function TasksScreen({
     >
       {/* Header Row (All controls neatly aligned in 1 single row) */}
       <View style={styles.header}>
-        <Pressable
-          hitSlop={6}
-          onPress={() => {
-            Haptics.selectionAsync().catch(() => {});
-            onOpenHostSwitcher();
-          }}
-          style={styles.hostWrap}
-        >
-          <GlassSurface
-            theme={theme}
-            strong
-            blur={false}
-            radius={RADIUS.pill}
-            style={styles.hostPillSurface}
-            contentStyle={styles.hostPillContent}
+        <View style={styles.hostSlot}>
+          <Pressable
+            hitSlop={6}
+            onPress={() => {
+              Haptics.selectionAsync().catch(() => {});
+              onOpenHostSwitcher();
+            }}
+            style={styles.hostWrap}
           >
-            <View style={styles.hostPillInner}>
-              <Animated.View style={[styles.dot, { backgroundColor: dotColor, opacity: dotPulse }]} />
-              <View style={styles.hostNameGroup}>
+            <GlassSurface
+              theme={theme}
+              strong
+              blur={false}
+              radius={RADIUS.pill}
+              style={styles.hostPillSurface}
+              contentStyle={styles.hostPillContent}
+            >
+              <View style={styles.hostPillInner}>
+                <Animated.View style={[styles.dot, { backgroundColor: dotColor, opacity: dotPulse }]} />
                 <Text
                   style={[styles.hostName, { color: theme.text1 }]}
                   numberOfLines={1}
@@ -1876,16 +1963,16 @@ export const TasksScreen = React.memo(function TasksScreen({
                     </Text>
                   </View>
                 ) : null}
+                {routeLabel ? (
+                  <Text style={[styles.routeBadge, { color: routeColor }]} numberOfLines={1}>
+                    {headerSpaceCount ? `· ${routeLabel}` : routeLabel}
+                  </Text>
+                ) : null}
+                <Ionicons name="chevron-down" size={12.5} color={theme.text3} style={styles.hostChevron} />
               </View>
-              {routeLabel ? (
-                <Text style={[styles.routeBadge, { color: routeColor }]} numberOfLines={1}>
-                  {routeLabel}
-                </Text>
-              ) : null}
-              <Ionicons name="chevron-down" size={13} color={theme.text3} style={styles.hostChevron} />
-            </View>
-          </GlassSurface>
-        </Pressable>
+            </GlassSurface>
+          </Pressable>
+        </View>
 
         <View style={styles.hdActions}>
           <Pressable
@@ -2084,7 +2171,7 @@ export const TasksScreen = React.memo(function TasksScreen({
         </View>
       )}
 
-      {/* Sleek Single-Row Compact Control Bar: [Time Scope Dropdown] [Auto-Hide-Zero Status Pills] [Filter & Sort] */}
+      {/* Sleek Single-Row Compact Control Bar: [Time Scope Dropdown] [Desktop-Aligned Source Pills] [Filter & Sort] */}
       <View style={styles.controlBar}>
         <Pressable
           accessibilityLabel="切换时间范围"
@@ -2129,59 +2216,62 @@ export const TasksScreen = React.memo(function TasksScreen({
           />
         </Pressable>
 
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          style={styles.statusScrollFlex}
-          contentContainerStyle={styles.statusPillScroll}
-        >
-          {visibleStatusPills.map(st => {
-            const active = filter === st.id;
-            return (
-              <Pressable
-                key={st.id}
-                hitSlop={6}
-                onPress={() => {
-                  Haptics.selectionAsync().catch(() => {});
-                  if (filter === st.id) {
-                    listRef.current?.scrollToOffset({ offset: 0, animated: true });
-                  } else {
-                    setFilter(st.id);
-                    listRef.current?.scrollToOffset({ offset: 0, animated: false });
-                  }
-                }}
-                style={[
-                  styles.statusPill,
-                  {
-                    backgroundColor: active ? theme.accentSoft : theme.sub,
-                    borderWidth: active ? StyleSheet.hairlineWidth : 0,
-                    borderColor: active ? theme.accentBorder : 'transparent',
-                  },
-                ]}
-              >
-                <Text
-                  style={{
-                    color: active ? theme.accent : theme.text2,
-                    fontSize: 12,
-                    fontWeight: active ? '700' : '500',
+        <View style={styles.statusScrollWrap}>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            style={styles.statusScrollFlex}
+            contentContainerStyle={styles.statusPillScroll}
+          >
+            {visibleSourcePills.map(src => {
+              const active = filterState.source === src.id;
+              return (
+                <Pressable
+                  key={src.id}
+                  hitSlop={6}
+                  onPress={() => {
+                    Haptics.selectionAsync().catch(() => {});
+                    if (filter !== 'all') setFilter('all');
+                    if (filterState.source === src.id) {
+                      listRef.current?.scrollToOffset({ offset: 0, animated: true });
+                    } else {
+                      setFilterState(prev => ({ ...prev, source: src.id }));
+                      listRef.current?.scrollToOffset({ offset: 0, animated: false });
+                    }
                   }}
+                  style={[
+                    styles.statusPill,
+                    {
+                      backgroundColor: active ? theme.accentSoft : theme.sub,
+                      borderWidth: active ? StyleSheet.hairlineWidth : 0,
+                      borderColor: active ? theme.accentBorder : 'transparent',
+                    },
+                  ]}
                 >
-                  {st.label}
-                </Text>
-                <Text
-                  style={{
-                    color: active ? theme.accent : theme.text3,
-                    fontSize: 11,
-                    fontWeight: '600',
-                    fontVariant: ['tabular-nums'],
-                  }}
-                >
-                  {st.count}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </ScrollView>
+                  <Text
+                    style={{
+                      color: active ? theme.accent : theme.text2,
+                      fontSize: 12,
+                      fontWeight: active ? '700' : '500',
+                    }}
+                  >
+                    {src.label}
+                  </Text>
+                  <Text
+                    style={{
+                      color: active ? theme.accent : theme.text3,
+                      fontSize: 11,
+                      fontWeight: '600',
+                      fontVariant: ['tabular-nums'],
+                    }}
+                  >
+                    {src.count}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+        </View>
 
         <Pressable
           accessibilityLabel="筛选与排序"
@@ -2193,21 +2283,21 @@ export const TasksScreen = React.memo(function TasksScreen({
           style={[
             styles.filterBtn,
             {
-              backgroundColor: activeFilterCount > 0 ? theme.accentSoft : theme.sub,
-              borderWidth: activeFilterCount > 0 ? StyleSheet.hairlineWidth : 0,
-              borderColor: activeFilterCount > 0 ? theme.accentBorder : 'transparent',
+              backgroundColor: filterSheetBadgeCount > 0 ? theme.accentSoft : theme.sub,
+              borderWidth: filterSheetBadgeCount > 0 ? StyleSheet.hairlineWidth : 0,
+              borderColor: filterSheetBadgeCount > 0 ? theme.accentBorder : 'transparent',
             },
           ]}
         >
           <Ionicons
             name="options-outline"
             size={14.5}
-            color={activeFilterCount > 0 ? theme.accent : theme.text2}
+            color={filterSheetBadgeCount > 0 ? theme.accent : theme.text2}
           />
-          {activeFilterCount > 0 ? (
+          {filterSheetBadgeCount > 0 ? (
             <View style={[styles.filterBadgeDot, { backgroundColor: theme.accent }]}>
               <Text style={{ color: theme.accentFg, fontSize: 9.5, fontWeight: '800' }}>
-                {activeFilterCount}
+                {filterSheetBadgeCount}
               </Text>
             </View>
           ) : null}
@@ -2961,9 +3051,15 @@ const styles = StyleSheet.create({
     paddingBottom: 10,
     gap: 8,
   },
-  hostWrap: { flex: 1, minWidth: 0 },
-  hostPillSurface: { width: '100%' },
-  hostPillContent: { width: '100%', minWidth: 0 },
+  hostSlot: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  hostWrap: { maxWidth: '100%', flexShrink: 1 },
+  hostPillSurface: { maxWidth: '100%' },
+  hostPillContent: { minWidth: 0 },
   hostPillInner: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -2971,21 +3067,13 @@ const styles = StyleSheet.create({
     paddingLeft: 10,
     paddingRight: 8,
     height: 34,
-    width: '100%',
     minWidth: 0,
   },
   dot: {
-    width: 7,
-    height: 7,
-    borderRadius: 4,
+    width: 6.5,
+    height: 6.5,
+    borderRadius: 3.5,
     flexShrink: 0,
-  },
-  hostNameGroup: {
-    flex: 1,
-    minWidth: 0,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
   },
   hostName: {
     flexShrink: 1,
@@ -2997,18 +3085,18 @@ const styles = StyleSheet.create({
   spaceCountPill: {
     flexShrink: 0,
     paddingHorizontal: 5,
-    paddingVertical: 1.5,
+    paddingVertical: 1,
     borderRadius: RADIUS.pill,
   },
   spaceCountText: {
     fontSize: 10.5,
     fontWeight: '700',
+    fontVariant: ['tabular-nums'],
   },
   routeBadge: {
     fontSize: 11,
     fontWeight: '500',
     flexShrink: 0,
-    textAlign: 'right',
   },
   hostChevron: { flexShrink: 0 },
   hdActions: { flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 },
@@ -3361,6 +3449,11 @@ const styles = StyleSheet.create({
     borderRadius: RADIUS.pill,
     flexShrink: 0,
   },
+  statusScrollWrap: {
+    flex: 1,
+    minWidth: 0,
+    position: 'relative',
+  },
   statusScrollFlex: {
     flex: 1,
     minWidth: 0,
@@ -3369,7 +3462,14 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-    paddingRight: 4,
+    paddingRight: 18,
+  },
+  statusFadeMask: {
+    position: 'absolute',
+    right: 0,
+    top: 0,
+    bottom: 0,
+    width: 22,
   },
   statusPill: {
     flexDirection: 'row',
@@ -3404,21 +3504,28 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingTop: 6,
-    paddingBottom: 2,
+    paddingTop: 8,
+    paddingBottom: 3,
     paddingHorizontal: 2,
   },
   bucketHeaderLeft: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 5,
+    gap: 6,
     flex: 1,
     minWidth: 0,
+  },
+  bucketStatusDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    flexShrink: 0,
   },
   bucketTitle: {
     fontSize: 12.5,
     fontWeight: '700',
     letterSpacing: -0.1,
+    flexShrink: 1,
   },
   bucketCountPill: {
     paddingHorizontal: 6.5,

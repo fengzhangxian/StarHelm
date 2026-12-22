@@ -58,6 +58,20 @@ export interface StatusFilterOption {
   count: number;
 }
 
+export type TaskSectionTone =
+  | 'err'
+  | 'accent'
+  | 'muted'
+  | 'done'
+  | 'shelved'
+  | 'attn'
+  | 'active'
+  | 'inbox'
+  | 'split'
+  | 'auto'
+  | 'history'
+  | 'handoff';
+
 export type TaskListRow =
   | {
       type: 'section';
@@ -65,7 +79,8 @@ export type TaskListRow =
       sectionId: string;
       title: string;
       count: number;
-      tone: 'err' | 'accent' | 'muted' | 'done';
+      tone: TaskSectionTone;
+      dotColor?: string;
       collapsed: boolean;
       overdueIds?: string[];
     }
@@ -75,6 +90,17 @@ export type TaskListRow =
       sectionId: string;
       task: MobileTaskSummary;
     };
+
+export const DESKTOP_GROUP_DOT_COLORS = {
+  shelved: '#7c5cff',
+  attn: '#b26bff',
+  active: '#38bdf8',
+  inbox: '#d99b26',
+  splitTrack: '#1ea866',
+  autoTasks: '#0ea5c6',
+  history: '#64748b',
+  handedOff: '#38bdf8',
+} as const;
 
 export const TIME_SCOPE_OPTIONS: ReadonlyArray<{ id: TimeScope; label: string }> = [
   { id: 'today', label: '今天' },
@@ -440,6 +466,25 @@ export function isDoneTaskStatus(status: string): boolean {
   return status === 'done' || status === 'cancelled';
 }
 
+export function isHandedOffTask(task: MobileTaskSummary): boolean {
+  return (
+    task.status === 'archived' &&
+    !task.parentBatchId &&
+    Boolean(String(task.handedOffTo || '').trim())
+  );
+}
+
+export function isAutomationTask(task: MobileTaskSummary): boolean {
+  return (
+    String(task.id || '').startsWith('auto_tsk_') ||
+    String(task.sourceLabel || '').trim() === '自动化'
+  );
+}
+
+export function isSplitTrackTask(task: MobileTaskSummary): boolean {
+  return task.status === 'inbox' && Number(task.splitCount || 0) > 0;
+}
+
 export function matchesTimeScope(task: MobileTaskSummary, scope: TimeScope, now = new Date()): boolean {
   if (scope === 'all') return true;
   const span = getTaskDateSpan(task, now);
@@ -707,6 +752,44 @@ export interface BuildBucketsResult {
   doneCount: number;
 }
 
+function hasNarrowTaskFilter(filters: TaskFilterState, qLower: string): boolean {
+  return Boolean(
+    qLower ||
+      filters.source !== 'all' ||
+      filters.priority !== null ||
+      filters.pinnedOnly ||
+      filters.overdueOnly,
+  );
+}
+
+function resolveDesktopSectionCollapsed(
+  sectionId: string,
+  defaultExpanded: boolean,
+  autoExpand: boolean,
+  collapsedSections: Record<string, boolean>,
+  doneExpanded = false,
+): boolean {
+  if (typeof collapsedSections[sectionId] === 'boolean') {
+    return collapsedSections[sectionId];
+  }
+  if (sectionId === 'history' && doneExpanded) {
+    return false;
+  }
+  if (autoExpand) {
+    return false;
+  }
+  return !defaultExpanded;
+}
+
+function collectOverdueIds(list: MobileTaskSummary[], idx: TaskMetaIndex): string[] {
+  const ids: string[] = [];
+  for (let i = 0; i < list.length; i++) {
+    const t = list[i];
+    if (idx.byId.get(t.id)?.overdue) ids.push(t.id);
+  }
+  return ids;
+}
+
 export function buildTaskBucketRows(opts: BuildBucketsOptions): BuildBucketsResult {
   const {
     tasks,
@@ -722,6 +805,239 @@ export function buildTaskBucketRows(opts: BuildBucketsOptions): BuildBucketsResu
   const idx = opts.metaIndex || buildTaskMetaIndex(tasks, now);
   const { todayYmd, tomYmd, weekEndYmd } = idx;
   const qLower = query.trim().toLowerCase();
+
+  // Desktop-aligned left sidebar grouping for the default All + All view
+  if (timeScope === 'all' && statusFilter === 'all') {
+    const shelvedRaw: MobileTaskSummary[] = [];
+    const attnRaw: MobileTaskSummary[] = [];
+    const activeRaw: MobileTaskSummary[] = [];
+    const inboxRaw: MobileTaskSummary[] = [];
+    const splitTrackRaw: MobileTaskSummary[] = [];
+    const autoRunningRaw: MobileTaskSummary[] = [];
+    const autoAttentionRaw: MobileTaskSummary[] = [];
+    const autoOtherRaw: MobileTaskSummary[] = [];
+    const historyRaw: MobileTaskSummary[] = [];
+    const handedOffRaw: MobileTaskSummary[] = [];
+
+    for (let i = 0; i < tasks.length; i++) {
+      const t = tasks[i];
+      const meta = idx.byId.get(t.id);
+      if (!meta) continue;
+      if (!matchesAdvancedFiltersWithMeta(t, meta, filters, qLower)) continue;
+
+      if (isHandedOffTask(t)) {
+        handedOffRaw.push(t);
+        continue;
+      }
+      if (t.status === 'archived') {
+        continue;
+      }
+      if (isAutomationTask(t)) {
+        if (t.status === 'running' || t.status === 'queued') {
+          autoRunningRaw.push(t);
+        } else if (t.status === 'needs_me' || t.status === 'paused' || t.status === 'review') {
+          autoAttentionRaw.push(t);
+        } else {
+          autoOtherRaw.push(t);
+        }
+        continue;
+      }
+
+      switch (t.status) {
+        case 'shelved':
+          shelvedRaw.push(t);
+          break;
+        case 'needs_me':
+        case 'paused':
+        case 'review':
+          attnRaw.push(t);
+          break;
+        case 'running':
+        case 'queued':
+          activeRaw.push(t);
+          break;
+        case 'inbox':
+          if (isSplitTrackTask(t)) splitTrackRaw.push(t);
+          else inboxRaw.push(t);
+          break;
+        case 'done':
+        case 'failed':
+        case 'cancelled':
+          historyRaw.push(t);
+          break;
+      }
+    }
+
+    const shelved = sortTaskList(shelvedRaw, filters.sortBy, filters.sortOrder, idx.now, idx);
+    const attn = sortTaskList(attnRaw, filters.sortBy, filters.sortOrder, idx.now, idx);
+    const active = sortTaskList(activeRaw, filters.sortBy, filters.sortOrder, idx.now, idx);
+    const inbox = sortTaskList(inboxRaw, filters.sortBy, filters.sortOrder, idx.now, idx);
+    const splitTrack = sortTaskList(splitTrackRaw, filters.sortBy, filters.sortOrder, idx.now, idx);
+    const autoRunning = sortTaskList(autoRunningRaw, filters.sortBy, filters.sortOrder, idx.now, idx);
+    const autoAttention = sortTaskList(autoAttentionRaw, filters.sortBy, filters.sortOrder, idx.now, idx);
+    const autoOther = sortTaskList(autoOtherRaw, filters.sortBy, filters.sortOrder, idx.now, idx);
+    const autoTasks = [...autoRunning, ...autoAttention, ...autoOther];
+    const history = sortTaskList(historyRaw, filters.sortBy, filters.sortOrder, idx.now, idx);
+    const handedOff = sortTaskList(handedOffRaw, filters.sortBy, filters.sortOrder, idx.now, idx);
+
+    const isSearching = qLower.length > 0;
+    const hasNarrowFilter = hasNarrowTaskFilter(filters, qLower);
+    const nonHistoryCount =
+      shelved.length +
+      attn.length +
+      active.length +
+      inbox.length +
+      splitTrack.length +
+      autoTasks.length +
+      handedOff.length;
+
+    const rows: TaskListRow[] = [];
+    const visibleTasks: MobileTaskSummary[] = [];
+    const allOverdueIds: string[] = [];
+
+    const pushDesktopSection = (spec: {
+      sectionId: string;
+      title: string;
+      tone: TaskSectionTone;
+      dotColor: string;
+      list: MobileTaskSummary[];
+      defaultExpanded: boolean;
+      autoExpand?: boolean;
+      showWhenEmpty?: boolean;
+      includeOverdue?: boolean;
+    }) => {
+      if (spec.list.length === 0 && !spec.showWhenEmpty) return;
+      const secOverdue = spec.includeOverdue ? collectOverdueIds(spec.list, idx) : [];
+      if (secOverdue.length > 0) allOverdueIds.push(...secOverdue);
+      const collapsed = resolveDesktopSectionCollapsed(
+        spec.sectionId,
+        spec.defaultExpanded,
+        Boolean(spec.autoExpand),
+        collapsedSections,
+        doneExpanded,
+      );
+      rows.push({
+        type: 'section',
+        key: `sec:${spec.sectionId}`,
+        sectionId: spec.sectionId,
+        title: spec.title,
+        count: spec.list.length,
+        tone: spec.tone,
+        dotColor: spec.dotColor,
+        collapsed,
+        overdueIds: secOverdue.length > 0 ? secOverdue : undefined,
+      });
+      if (!collapsed) {
+        for (let i = 0; i < spec.list.length; i++) {
+          const task = spec.list[i];
+          rows.push({ type: 'task', key: `task:${task.id}`, sectionId: spec.sectionId, task });
+          visibleTasks.push(task);
+        }
+      }
+    };
+
+    // 1. 搁置 (default collapsed)
+    pushDesktopSection({
+      sectionId: 'shelved',
+      title: '搁置',
+      tone: 'shelved',
+      dotColor: DESKTOP_GROUP_DOT_COLORS.shelved,
+      list: shelved,
+      defaultExpanded: false,
+    });
+
+    // 2. 需要你确认 (default expanded)
+    pushDesktopSection({
+      sectionId: 'attn',
+      title: '需要你确认',
+      tone: 'attn',
+      dotColor: DESKTOP_GROUP_DOT_COLORS.attn,
+      list: attn,
+      defaultExpanded: true,
+      includeOverdue: true,
+    });
+
+    // 3. 执行与排队 (default expanded)
+    pushDesktopSection({
+      sectionId: 'active',
+      title: '执行与排队',
+      tone: 'active',
+      dotColor: DESKTOP_GROUP_DOT_COLORS.active,
+      list: active,
+      defaultExpanded: true,
+      includeOverdue: true,
+    });
+
+    // 4. 待派发 (default expanded; shown even when count === 0 if no narrow filter/search and tasks exist)
+    pushDesktopSection({
+      sectionId: 'inbox',
+      title: '待派发',
+      tone: 'inbox',
+      dotColor: DESKTOP_GROUP_DOT_COLORS.inbox,
+      list: inbox,
+      defaultExpanded: true,
+      showWhenEmpty: !hasNarrowFilter && tasks.length > 0,
+      includeOverdue: true,
+    });
+
+    // 5. 拆分追踪 (default collapsed; auto-expands when searching)
+    pushDesktopSection({
+      sectionId: 'splitTrack',
+      title: '拆分追踪',
+      tone: 'split',
+      dotColor: DESKTOP_GROUP_DOT_COLORS.splitTrack,
+      list: splitTrack,
+      defaultExpanded: false,
+      autoExpand: isSearching,
+      includeOverdue: true,
+    });
+
+    // 6. 自动化任务 (default collapsed; auto-expands when running/needs-attention or searching)
+    const autoParts: string[] = [];
+    if (autoRunning.length > 0) autoParts.push(`${autoRunning.length} 运行中`);
+    if (autoAttention.length > 0) autoParts.push(`${autoAttention.length} 待处理`);
+    const autoTitle = autoParts.length > 0 ? `自动化任务 · ${autoParts.join(' · ')}` : '自动化任务';
+    pushDesktopSection({
+      sectionId: 'autoTasks',
+      title: autoTitle,
+      tone: 'auto',
+      dotColor: DESKTOP_GROUP_DOT_COLORS.autoTasks,
+      list: autoTasks,
+      defaultExpanded: false,
+      autoExpand: isSearching || autoRunning.length + autoAttention.length > 0,
+      includeOverdue: true,
+    });
+
+    // 7. 已完成与异常 (default collapsed; auto-expands on search or when only history matches)
+    pushDesktopSection({
+      sectionId: 'history',
+      title: '已完成与异常',
+      tone: 'history',
+      dotColor: DESKTOP_GROUP_DOT_COLORS.history,
+      list: history,
+      defaultExpanded: false,
+      autoExpand: isSearching || (history.length > 0 && nonHistoryCount === 0),
+    });
+
+    // 8. 已转交 (default collapsed; auto-expands on search)
+    pushDesktopSection({
+      sectionId: 'handedOff',
+      title: '已转交',
+      tone: 'handoff',
+      dotColor: DESKTOP_GROUP_DOT_COLORS.handedOff,
+      list: handedOff,
+      defaultExpanded: false,
+      autoExpand: isSearching,
+    });
+
+    return {
+      rows,
+      visibleTasks,
+      totalActiveCount: attn.length + active.length + inbox.length + splitTrack.length + autoRunning.length + autoAttention.length,
+      overdueIds: allOverdueIds,
+      doneCount: history.length,
+    };
+  }
 
   const matched: MobileTaskSummary[] = [];
   const doneCandidates: MobileTaskSummary[] = [];

@@ -233,7 +233,8 @@ export type TaskStatus =
   | 'done'
   | 'failed'
   | 'cancelled'
-  | 'shelved';
+  | 'shelved'
+  | 'archived';
 
 export interface MobileWidgetAttachment {
   id: string;
@@ -279,6 +280,9 @@ export interface MobileTaskSummary {
   ownerHostId?: string;
   ownerHostName?: string;
   targetHostId?: string;
+  handedOffTo?: string;
+  handedOffAt?: string;
+  parentBatchId?: string;
   scheduledDispatchAt?: string;
   screenBlobSha256?: string;
   stepsBlobSha256?: string;

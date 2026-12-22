@@ -3,6 +3,7 @@ import {
   ActivityIndicator,
   Alert,
   BackHandler,
+  Clipboard,
   KeyboardAvoidingView,
   Linking,
   Platform,
@@ -22,6 +23,7 @@ import { InlineMarkdownText, MarkdownView } from '../components/MarkdownView';
 import { DiffCodeView } from '../components/AgentOutputView';
 import { usePreviewActions } from '../context/PreviewContext';
 import { resolvePeerHostName } from '../utils/dispatchHelpers';
+import { isLikelyLocalFilePath, parseLocalFileRef } from '../utils/fileRef';
 import { RADIUS, type ThemePalette } from '../theme';
 import type { CodeReviewFinding, CodeReviewItem, MobileSyncSpaceInfo, MobileTaskSummary, RepoEntry } from '../types';
 
@@ -172,6 +174,177 @@ function formatFileLocation(filePath: string, line?: number): {
   }
   const lineLabel = line && line > 0 ? `L${line}` : '';
   return { fileName, dirHint, lineLabel };
+}
+
+function copyTextToClipboard(text: string): boolean {
+  const value = String(text || '').trim();
+  if (!value) return false;
+  try {
+    if (Platform.OS === 'web') {
+      const nav = (globalThis as { navigator?: { clipboard?: { writeText?: (s: string) => Promise<void> } } }).navigator;
+      if (nav?.clipboard?.writeText) {
+        void nav.clipboard.writeText(value).catch(() => {});
+        return true;
+      }
+    }
+    Clipboard.setString(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function insertWordJoinerInFileRef(raw: string): string {
+  const withoutFileScheme = raw.replace(/^file:\/\//i, '');
+  const ref = parseLocalFileRef(withoutFileScheme);
+  const dotIdx = ref.filePart.lastIndexOf('.');
+  if (dotIdx > 0 && dotIdx < ref.filePart.length - 1) {
+    const guardedFilePart = `${ref.filePart.slice(0, dotIdx + 1)}\u2060${ref.filePart.slice(dotIdx + 1)}`;
+    const suffix = withoutFileScheme.slice(ref.filePart.length);
+    return `${guardedFilePart}${suffix}`;
+  }
+  return `${withoutFileScheme}\u2060`;
+}
+
+interface BriefFileChip {
+  dedupeKey: string;
+  label: string;
+  path: string;
+  isChangedFile: boolean;
+  added?: number;
+  deleted?: number;
+}
+
+interface PreparedChangeBrief {
+  content: string;
+  chips: BriefFileChip[];
+  extractedPathMap: Map<string, string>;
+}
+
+const BRIEF_BARE_PATH_RE =
+  /(^|[\s(>：:，,（"'])((?:\.\.?[\\/])?[A-Za-z0-9_\u4e00-\u9fa5.-]+(?:[\\/][A-Za-z0-9_\u4e00-\u9fa5.$@+-]+)+\.[A-Za-z0-9]{2,8}(?::\d+(?:-\d+)?)?)/g;
+
+function prepareChangeBriefForDisplay(
+  rawBrief: string,
+  resolveChangedFileRef: (rawRef: string) => string | null,
+  fileStatsByPath: Map<string, { added: number; deleted: number }>,
+): PreparedChangeBrief {
+  const src = String(rawBrief || '');
+  const chips: BriefFileChip[] = [];
+  const seenKeys = new Set<string>();
+  const extractedPathMap = new Map<string, string>();
+  if (!src.trim()) return { content: src, chips, extractedPathMap };
+
+  const registerRef = (rawToken: string, explicitTarget?: string) => {
+    const cleanToken = rawToken.replace(/[\u200B\u2060]/g, '').trim();
+    const targetSrc = (explicitTarget || cleanToken).replace(/[\u200B\u2060]/g, '').trim();
+    if (!targetSrc) return;
+    const ref = parseLocalFileRef(targetSrc);
+    if (ref.isImage) return;
+    const matched = resolveChangedFileRef(targetSrc) || resolveChangedFileRef(cleanToken);
+    const resolvedPath = matched || ref.filePart;
+    const dedupeKey = (matched || ref.filePart).replace(/\\/g, '/').toLowerCase();
+    extractedPathMap.set(cleanToken.toLowerCase(), resolvedPath);
+    extractedPathMap.set(ref.filePart.toLowerCase(), resolvedPath);
+    if (seenKeys.has(dedupeKey)) return;
+    seenKeys.add(dedupeKey);
+    const stats = matched ? fileStatsByPath.get(matched) : undefined;
+    chips.push({
+      dedupeKey,
+      label: ref.baseName || resolvedPath.split(/[\\/]/).pop() || resolvedPath,
+      path: resolvedPath,
+      isChangedFile: Boolean(matched),
+      added: stats?.added,
+      deleted: stats?.deleted,
+    });
+  };
+
+  const processProseSegment = (segment: string): string => {
+    const placeholders: string[] = [];
+    const stash = (rendered: string) => {
+      const idx = placeholders.length;
+      placeholders.push(rendered);
+      return `\uE000BF${idx}\uE001`;
+    };
+
+    // 1. Preserve explicit image markdown untouched, convert local non-image markdown file links to guarded inline code
+    let out = segment.replace(/(!)?\[([^\]]+)\]\(([^)\n]+)\)/g, (full, bang, label, rawTarget) => {
+      if (bang) return stash(full);
+      const target = String(rawTarget || '').trim();
+      if (/^(?:https?|mailto|tel|javascript|data|dingtalk-|source-media|starhelm):/i.test(target)) {
+        return stash(full);
+      }
+      if (!isLikelyLocalFilePath(target)) return full;
+      const ref = parseLocalFileRef(target);
+      if (ref.isImage) return stash(full);
+      const cleanLabel = String(label || '').trim().replace(/^`|`$/g, '') || ref.baseName;
+      registerRef(cleanLabel, target);
+      return stash(`\`${insertWordJoinerInFileRef(cleanLabel)}\``);
+    });
+
+    // 2. Guard backticked local file paths so MarkdownView renders tappable inline code instead of stacked preview bars
+    out = out.replace(/(`+)([^`\n]+?)\1/g, (full, ticks, inner) => {
+      const trimmed = String(inner || '').trim();
+      if (!trimmed) return stash(full);
+      if (isLikelyLocalFilePath(trimmed)) {
+        const ref = parseLocalFileRef(trimmed);
+        if (ref.isImage) return stash(full);
+        registerRef(trimmed);
+        return stash(`${ticks}${insertWordJoinerInFileRef(trimmed)}${ticks}`);
+      }
+      const matched = resolveChangedFileRef(trimmed);
+      if (matched) {
+        registerRef(trimmed, matched);
+      }
+      return stash(full);
+    });
+
+    // 3. Convert bare relative/nested local file paths in prose into guarded tappable inline code
+    out = out.replace(BRIEF_BARE_PATH_RE, (full, prefix, cand) => {
+      const cleanCand = String(cand || '').replace(/[.,;。，；）)]+$/, '');
+      const trailing = String(cand || '').slice(cleanCand.length);
+      if (!isLikelyLocalFilePath(cleanCand)) return full;
+      const ref = parseLocalFileRef(cleanCand);
+      if (ref.isImage) return full;
+      registerRef(cleanCand);
+      return `${prefix}\`${insertWordJoinerInFileRef(cleanCand)}\`${trailing}`;
+    });
+
+    return out.replace(/\uE000BF(\d+)\uE001/g, (_, idx) => placeholders[Number(idx)] ?? '');
+  };
+
+  // Split by fenced code blocks line-by-line so code blocks stay 100% untouched
+  const lines = src.replace(/\r\n/g, '\n').split('\n');
+  const outLines: string[] = [];
+  let inFence = false;
+  let fenceChar = '';
+  let fenceLen = 0;
+
+  for (const ln of lines) {
+    if (!inFence) {
+      const openM = ln.match(/^\s*(`{3,}|~{3,})/);
+      if (openM) {
+        inFence = true;
+        fenceChar = openM[1][0];
+        fenceLen = openM[1].length;
+        outLines.push(ln);
+        continue;
+      }
+      outLines.push(processProseSegment(ln));
+    } else {
+      const closeM = ln.match(/^\s*(`{3,}|~{3,})\s*$/);
+      if (closeM && closeM[1][0] === fenceChar && closeM[1].length >= fenceLen) {
+        inFence = false;
+      }
+      outLines.push(ln);
+    }
+  }
+
+  return {
+    content: outLines.join('\n'),
+    chips,
+    extractedPathMap,
+  };
 }
 
 function inspectPublishInfo(rawItem: CodeReviewItem, localFindings: CodeReviewFinding[]): PublishInfo {
@@ -368,7 +541,10 @@ export function CodeReviewDetailScreen({
   const [findings, setFindings] = useState<CodeReviewFinding[]>(item.findings || []);
   const [republishIds, setRepublishIds] = useState<Record<string, boolean>>({});
   const [descExpanded, setDescExpanded] = useState(false);
+  const [compactHeroExpanded, setCompactHeroExpanded] = useState(false);
   const [histBriefOpen, setHistBriefOpen] = useState<Record<string, boolean>>({});
+  const [toastMsg, setToastMsg] = useState('');
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Link Task / Requirement BottomSheet
   const [linkSheetOpen, setLinkSheetOpen] = useState(false);
@@ -402,8 +578,29 @@ export function CodeReviewDetailScreen({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
     };
   }, []);
+
+  const showToast = (msg: string) => {
+    if (!mountedRef.current || !msg) return;
+    setToastMsg(msg);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => {
+      toastTimerRef.current = null;
+      if (!mountedRef.current) return;
+      setToastMsg(cur => (cur === msg ? '' : cur));
+    }, 1800);
+  };
+
+  const copyWithFeedback = (text: string, label: string) => {
+    if (!copyTextToClipboard(text)) return;
+    Haptics.selectionAsync().catch(() => {});
+    showToast(label);
+  };
 
   const matchedRepoPath = useMemo(() => {
     const direct = String(item.repoPath || '').trim();
@@ -437,6 +634,12 @@ export function CodeReviewDetailScreen({
       setFindings(item.findings || []);
       setRepublishIds({});
       setDescExpanded(false);
+      setCompactHeroExpanded(false);
+      setToastMsg('');
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
       setSummaryMode('edit');
       setSelectedFile(item.files?.[0]?.path || '');
       setFileDiffCache({});
@@ -636,6 +839,7 @@ export function CodeReviewDetailScreen({
 
   const openDiff = () => {
     Haptics.selectionAsync().catch(() => {});
+    setCompactHeroExpanded(false);
     setTab('diff');
     if (files.length > 0) {
       const fp = selectedFile || files[0].path;
@@ -644,6 +848,16 @@ export function CodeReviewDetailScreen({
       onLoadDiff();
     }
   };
+
+  const fileStatsByPath = useMemo(() => {
+    const map = new Map<string, { added: number; deleted: number }>();
+    for (const f of files) {
+      if (f?.path) {
+        map.set(f.path, { added: f.added || 0, deleted: f.deletedLines || 0 });
+      }
+    }
+    return map;
+  }, [files]);
 
   const changedFileLookup = useMemo(() => {
     const byFull = new Map<string, string>();
@@ -680,7 +894,7 @@ export function CodeReviewDetailScreen({
   const resolveChangedFileRef = useMemo(() => {
     return (rawRef: string): string | null => {
       if (files.length === 0) return null;
-      let clean = String(rawRef || '').trim().replace(/^['"`]|['"`]$/g, '');
+      let clean = String(rawRef || '').replace(/[\u200B\u2060]/g, '').trim().replace(/^['"`]|['"`]$/g, '');
       clean = clean.replace(/:(\d+)(?:-\d+)?$/, '').replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
       if (!clean || clean.length > 260) return null;
       const low = clean.toLowerCase();
@@ -705,12 +919,41 @@ export function CodeReviewDetailScreen({
     };
   }, [files.length, changedFileLookup]);
 
+  const preparedChangeBrief = useMemo(
+    () => prepareChangeBriefForDisplay(item.changeBrief || '', resolveChangedFileRef, fileStatsByPath),
+    [item.changeBrief, resolveChangedFileRef, fileStatsByPath],
+  );
+
+  const resolveBriefFileRef = useMemo(() => {
+    return (rawRef: string): string | null => {
+      const clean = String(rawRef || '').replace(/[\u200B\u2060]/g, '').trim();
+      if (!clean) return null;
+      const changed = resolveChangedFileRef(clean);
+      if (changed) return changed;
+      return preparedChangeBrief.extractedPathMap.get(clean.toLowerCase()) || null;
+    };
+  }, [resolveChangedFileRef, preparedChangeBrief.extractedPathMap]);
+
   const handleMarkdownFilePress = (fileRef: string): boolean => {
     const matched = resolveChangedFileRef(fileRef);
     if (!matched) return false;
     Haptics.selectionAsync().catch(() => {});
+    setCompactHeroExpanded(false);
     setTab('diff');
     void loadSingleFile(matched);
+    return true;
+  };
+
+  const handleBriefFilePress = (fileRef: string): boolean => {
+    const cleanRef = String(fileRef || '').replace(/[\u200B\u2060]/g, '').trim();
+    if (!cleanRef) return false;
+    if (handleMarkdownFilePress(cleanRef)) return true;
+    Haptics.selectionAsync().catch(() => {});
+    const ref = parseLocalFileRef(cleanRef);
+    openFilePreview(ref.filePart || cleanRef, {
+      baseDir: matchedRepoPath,
+      title: ref.baseName || cleanRef.split(/[\\/]/).pop() || cleanRef,
+    });
     return true;
   };
 
@@ -1057,6 +1300,14 @@ export function CodeReviewDetailScreen({
   const emphasizePassBtn = publishInfo.isPublished ? pendingPublishCnt === 0 : pendingPublishCnt === 0;
   const showDraftAction = publishInfo.isPublished ? unpublishedSelectedCnt > 0 : pendingPublishCnt > 0;
   const activeDiffFile = selectedFile || files[0]?.path || '';
+  const isCompactHeroTab = tab === 'review' || tab === 'diff';
+  const showFullHero = !isCompactHeroTab || compactHeroExpanded;
+  const branchFlowCopyText = item.sourceBranch && item.targetBranch
+    ? `${item.sourceBranch} -> ${item.targetBranch}`
+    : (item.sourceBranch || item.targetBranch || '');
+  const rejectBtnBg = theme.mode === 'dark' ? 'rgba(244, 63, 94, 0.18)' : theme.errSoft;
+  const rejectBtnBorder = theme.mode === 'dark' ? 'rgba(251, 113, 133, 0.42)' : theme.errBorder;
+  const rejectBtnFg = theme.mode === 'dark' ? '#FDA4AF' : theme.err;
 
   return (
     <KeyboardAvoidingView
@@ -1077,14 +1328,19 @@ export function CodeReviewDetailScreen({
           </Pressable>
         </View>
 
-        <Text
-          style={[styles.navTitle, { color: theme.text1 }]}
-          numberOfLines={1}
-          ellipsizeMode="middle"
-          selectable
+        <Pressable
+          style={styles.navTitleWrap}
+          hitSlop={6}
+          onPress={() => copyWithFeedback(`${item.repoName} #${item.localId}`, '已复制编号')}
         >
-          {item.repoName} #{item.localId}
-        </Text>
+          <Text
+            style={[styles.navTitle, { color: theme.text1 }]}
+            numberOfLines={1}
+            ellipsizeMode="middle"
+          >
+            {item.repoName} #{item.localId}
+          </Text>
+        </Pressable>
 
         <View style={styles.navRight}>
           {isWorking ? (
@@ -1136,7 +1392,10 @@ export function CodeReviewDetailScreen({
                   borderWidth: StyleSheet.hairlineWidth,
                 },
               ]}
-              onPress={() => setTab('brief')}
+              onPress={() => {
+                setCompactHeroExpanded(false);
+                setTab('brief');
+              }}
             >
               <Text style={{ color: tab === 'brief' ? theme.accent : theme.text2, fontWeight: '700', fontSize: 12 }}>
                 改动解读
@@ -1151,7 +1410,10 @@ export function CodeReviewDetailScreen({
                   borderWidth: StyleSheet.hairlineWidth,
                 },
               ]}
-              onPress={() => setTab('review')}
+              onPress={() => {
+                setCompactHeroExpanded(false);
+                setTab('review');
+              }}
             >
               <Text style={{ color: tab === 'review' ? theme.accent : theme.text2, fontWeight: '700', fontSize: 12 }}>
                 意见{findings.length ? ` (${findings.length})` : ''}
@@ -1181,7 +1443,10 @@ export function CodeReviewDetailScreen({
                   borderWidth: StyleSheet.hairlineWidth,
                 },
               ]}
-              onPress={() => setTab('history')}
+              onPress={() => {
+                setCompactHeroExpanded(false);
+                setTab('history');
+              }}
             >
               <Text style={{ color: tab === 'history' ? theme.accent : theme.text2, fontWeight: '700', fontSize: 12 }}>
                 历史{historyList.length ? ` (${historyList.length})` : ''}
@@ -1196,213 +1461,299 @@ export function CodeReviewDetailScreen({
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
       >
-        {/* Clean Unified MR Overview Card */}
-        <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
-          <View style={styles.overviewInner}>
-            {/* Row 1: Status badges + compact Yunxiao link */}
-            <View style={styles.overviewTopRow}>
-              <View style={styles.overviewBadgeGroup}>
+        {!showFullHero ? (
+          <Pressable
+            onPress={() => {
+              Haptics.selectionAsync().catch(() => {});
+              setCompactHeroExpanded(true);
+            }}
+            style={({ pressed }) => [
+              styles.compactHeroBar,
+              {
+                backgroundColor: theme.card,
+                borderColor: publishInfo.isPublished ? theme.okBorder : theme.glassBorder,
+                opacity: pressed ? 0.84 : 1,
+              },
+            ]}
+          >
+            <View
+              style={[
+                styles.compactHeroStatus,
+                {
+                  backgroundColor: publishInfo.isPublished ? theme.okSoft : statusStyle.bg,
+                  borderColor: publishInfo.isPublished ? theme.okBorder : statusStyle.border,
+                },
+              ]}
+            >
+              {item.status === 'reviewing' ? (
+                <ActivityIndicator size={9} color={statusStyle.fg} />
+              ) : (
                 <View
                   style={[
-                    styles.statusPill,
-                    { backgroundColor: statusStyle.bg, borderColor: statusStyle.border },
+                    styles.compactHeroDot,
+                    { backgroundColor: publishInfo.isPublished ? theme.ok : statusStyle.fg },
                   ]}
-                >
-                  {item.status === 'reviewing' ? (
-                    <ActivityIndicator size={10} color={statusStyle.fg} />
-                  ) : statusMeta.tone === 'ok' ? (
-                    <Ionicons name="checkmark-circle" size={12} color={statusStyle.fg} />
-                  ) : item.status === 'draft_saved' ? (
-                    <Ionicons name="document-text-outline" size={11.5} color={statusStyle.fg} />
-                  ) : null}
-                  <Text style={{ color: statusStyle.fg, fontSize: 11.5, fontWeight: '700' }}>
-                    {statusMeta.label}
-                  </Text>
-                </View>
-
-                {showPublishedOverviewBadge && (
-                  <View
-                    style={[
-                      styles.statusPill,
-                      { backgroundColor: theme.okSoft, borderColor: theme.okBorder },
-                    ]}
-                  >
-                    <Ionicons name="checkmark-circle" size={12} color={theme.ok} />
-                    <Text style={{ color: theme.ok, fontSize: 11.5, fontWeight: '700' }}>已发意见</Text>
-                  </View>
-                )}
-
-                {(extItem.reviewRound || 0) > 1 && (
-                  <View style={[styles.statusPill, { backgroundColor: theme.sub, borderColor: theme.border }]}>
-                    <Text style={{ color: theme.text3, fontSize: 11, fontWeight: '600' }}>
-                      第 {extItem.reviewRound} 轮
-                    </Text>
-                  </View>
-                )}
-
-                {reviewerHostLabel ? (
-                  <View style={[styles.statusPill, { backgroundColor: theme.sub, borderColor: theme.border }]}>
-                    <Ionicons name="desktop-outline" size={11.5} color={theme.text2} />
-                    <Text style={{ color: theme.text2, fontSize: 11, fontWeight: '600' }} numberOfLines={1} selectable>
-                      {reviewerHostLabel}
-                    </Text>
-                  </View>
-                ) : null}
-              </View>
-
-              {item.url ? (
-                <Pressable
-                  onPress={() => {
-                    Haptics.selectionAsync().catch(() => {});
-                    void Linking.openURL(item.url!).catch(() => {});
-                  }}
-                  hitSlop={8}
-                  style={[
-                    styles.yunxiaoLinkPill,
-                    { borderColor: theme.accentBorder, backgroundColor: theme.accentSoft },
-                  ]}
-                >
-                  <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '700' }}>云效</Text>
-                  <Ionicons name="open-outline" size={11.5} color={theme.accent} />
-                </Pressable>
-              ) : null}
+                />
+              )}
+              <Text
+                style={{
+                  color: publishInfo.isPublished ? theme.ok : statusStyle.fg,
+                  fontSize: 10.5,
+                  fontWeight: '700',
+                }}
+              >
+                {publishInfo.isPublished ? (publishInfo.badgeLabel || statusMeta.label) : statusMeta.label}
+              </Text>
             </View>
-
-            {/* Row 2: Full-width MR title (never squeezed by right-side buttons) */}
-            <Text style={[styles.title, { color: theme.text1 }]} selectable>
+            <Text
+              style={[styles.compactHeroTitle, { color: theme.text1 }]}
+              numberOfLines={1}
+              ellipsizeMode="tail"
+            >
               {item.title || item.displayTitle}
             </Text>
+            <Ionicons name="chevron-down" size={14} color={theme.text3} />
+          </Pressable>
+        ) : (
+          <>
+            {/* Clean Unified MR Overview Card */}
+            <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
+              <View style={styles.overviewInner}>
+                {/* Row 1: Status badges + compact Yunxiao link */}
+                <View style={styles.overviewTopRow}>
+                  <View style={styles.overviewBadgeGroup}>
+                    <View
+                      style={[
+                        styles.statusPill,
+                        { backgroundColor: statusStyle.bg, borderColor: statusStyle.border },
+                      ]}
+                    >
+                      {item.status === 'reviewing' ? (
+                        <ActivityIndicator size={10} color={statusStyle.fg} />
+                      ) : statusMeta.tone === 'ok' ? (
+                        <Ionicons name="checkmark-circle" size={12} color={statusStyle.fg} />
+                      ) : item.status === 'draft_saved' ? (
+                        <Ionicons name="document-text-outline" size={11.5} color={statusStyle.fg} />
+                      ) : null}
+                      <Text style={{ color: statusStyle.fg, fontSize: 11.5, fontWeight: '700' }}>
+                        {statusMeta.label}
+                      </Text>
+                    </View>
 
-            {/* Row 3: Author + Files + Monospace Diff Stats */}
-            <View style={styles.overviewMetaRow}>
-              <View style={styles.metaAuthorGroup}>
-                {item.authorName ? (
-                  <>
-                    <Ionicons name="person-outline" size={12.5} color={theme.text3} />
-                    <Text style={{ color: theme.text2, fontSize: 12, fontWeight: '600' }} numberOfLines={1} selectable>
-                      {item.authorName}
+                    {showPublishedOverviewBadge && (
+                      <View
+                        style={[
+                          styles.statusPill,
+                          { backgroundColor: theme.okSoft, borderColor: theme.okBorder },
+                        ]}
+                      >
+                        <Ionicons name="checkmark-circle" size={12} color={theme.ok} />
+                        <Text style={{ color: theme.ok, fontSize: 11.5, fontWeight: '700' }}>已发意见</Text>
+                      </View>
+                    )}
+
+                    {(extItem.reviewRound || 0) > 1 && (
+                      <View style={[styles.statusPill, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+                        <Text style={{ color: theme.text3, fontSize: 11, fontWeight: '600' }}>
+                          第 {extItem.reviewRound} 轮
+                        </Text>
+                      </View>
+                    )}
+
+                    {reviewerHostLabel ? (
+                      <View style={[styles.statusPill, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+                        <Ionicons name="desktop-outline" size={11.5} color={theme.text2} />
+                        <Text style={{ color: theme.text2, fontSize: 11, fontWeight: '600' }} numberOfLines={1}>
+                          {reviewerHostLabel}
+                        </Text>
+                      </View>
+                    ) : null}
+                  </View>
+
+                  <View style={styles.overviewRightActions}>
+                    {item.url ? (
+                      <Pressable
+                        onPress={() => {
+                          Haptics.selectionAsync().catch(() => {});
+                          void Linking.openURL(item.url!).catch(() => {});
+                        }}
+                        hitSlop={8}
+                        style={[
+                          styles.yunxiaoLinkPill,
+                          { borderColor: theme.accentBorder, backgroundColor: theme.accentSoft },
+                        ]}
+                      >
+                        <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '700' }}>云效</Text>
+                        <Ionicons name="open-outline" size={11.5} color={theme.accent} />
+                      </Pressable>
+                    ) : null}
+                    {isCompactHeroTab && (
+                      <Pressable
+                        onPress={() => {
+                          Haptics.selectionAsync().catch(() => {});
+                          setCompactHeroExpanded(false);
+                        }}
+                        hitSlop={8}
+                        style={[
+                          styles.yunxiaoLinkPill,
+                          { borderColor: theme.border, backgroundColor: theme.sub },
+                        ]}
+                      >
+                        <Text style={{ color: theme.text2, fontSize: 11, fontWeight: '600' }}>收起</Text>
+                        <Ionicons name="chevron-up" size={11.5} color={theme.text2} />
+                      </Pressable>
+                    )}
+                  </View>
+                </View>
+
+                {/* Row 2: Full-width MR title (never squeezed by right-side buttons) */}
+                <Text style={[styles.title, { color: theme.text1 }]} selectable>
+                  {item.title || item.displayTitle}
+                </Text>
+
+                {/* Row 3: Author + Files + Monospace Diff Stats */}
+                <View style={styles.overviewMetaRow}>
+                  <View style={styles.metaAuthorGroup}>
+                    {item.authorName ? (
+                      <>
+                        <Ionicons name="person-outline" size={12.5} color={theme.text3} />
+                        <Text style={{ color: theme.text2, fontSize: 12, fontWeight: '600' }} numberOfLines={1}>
+                          {item.authorName}
+                        </Text>
+                        <Text style={{ color: theme.text3, fontSize: 12 }}>·</Text>
+                      </>
+                    ) : null}
+                    <Text style={{ color: theme.text3, fontSize: 12 }}>
+                      {item.changedFiles || 0} 个文件
                     </Text>
-                    <Text style={{ color: theme.text3, fontSize: 12 }}>·</Text>
-                  </>
-                ) : null}
-                <Text style={{ color: theme.text3, fontSize: 12 }} selectable>
-                  {item.changedFiles || 0} 个文件
-                </Text>
-              </View>
+                  </View>
 
-              <View style={[styles.diffStatPill, { backgroundColor: theme.sub, borderColor: theme.border }]}>
-                <Text style={[styles.monoDiffStat, { color: theme.ok }]} selectable>+{item.addedLines || 0}</Text>
-                <Text style={{ color: theme.text3, fontSize: 10.5 }}>/</Text>
-                <Text style={[styles.monoDiffStat, { color: theme.err }]} selectable>-{item.deletedLines || 0}</Text>
-              </View>
-            </View>
+                  <View style={styles.diffStatInline}>
+                    <Text style={[styles.monoDiffStat, { color: theme.ok }]}>+{item.addedLines || 0}</Text>
+                    <Text style={{ color: theme.text3, fontSize: 10.5 }}>/</Text>
+                    <Text style={[styles.monoDiffStat, { color: theme.err }]}>-{item.deletedLines || 0}</Text>
+                  </View>
+                </View>
 
-            {/* Row 4: Clean Branch Flow Pill */}
-            {(item.sourceBranch || item.targetBranch) && (
-              <View style={[styles.branchFlowPill, { backgroundColor: theme.sub, borderColor: theme.border }]}>
-                <Ionicons name="git-branch-outline" size={12} color={theme.text3} />
-                <Text
-                  style={[styles.branchFlowText, { color: theme.text2 }]}
-                  numberOfLines={1}
-                  ellipsizeMode="middle"
-                  selectable
-                >
-                  {item.sourceBranch || '?'}
-                </Text>
-                <Ionicons name="arrow-forward" size={11} color={theme.text3} />
-                <Text
-                  style={[styles.branchFlowText, { color: theme.text1, fontWeight: '600' }]}
-                  numberOfLines={1}
-                  selectable
-                >
-                  {item.targetBranch || '?'}
-                </Text>
+                {/* Row 4: Clean Tappable Branch Flow Row (tap to copy full branch name) */}
+                {(item.sourceBranch || item.targetBranch) && (
+                  <Pressable
+                    onPress={() => copyWithFeedback(branchFlowCopyText, '已复制分支名')}
+                    hitSlop={4}
+                    style={({ pressed }) => [
+                      styles.branchFlowPill,
+                      {
+                        backgroundColor: theme.sub,
+                        borderColor: theme.border,
+                        opacity: pressed ? 0.76 : 1,
+                      },
+                    ]}
+                  >
+                    <Ionicons name="git-branch-outline" size={12} color={theme.text3} />
+                    <Text
+                      style={[styles.branchFlowText, { color: theme.text2, flexShrink: 2 }]}
+                      numberOfLines={1}
+                      ellipsizeMode="middle"
+                    >
+                      {item.sourceBranch || '?'}
+                    </Text>
+                    <Ionicons name="arrow-forward" size={11} color={theme.text3} />
+                    <Text
+                      style={[styles.branchFlowText, { color: theme.text1, fontWeight: '600' }]}
+                      numberOfLines={1}
+                      ellipsizeMode="tail"
+                    >
+                      {item.targetBranch || '?'}
+                    </Text>
+                    <Ionicons name="copy-outline" size={11.5} color={theme.text3} style={{ marginLeft: 'auto' }} />
+                  </Pressable>
+                )}
+
+                {/* Compact Amber Risk / Large-Diff Strip (integrated cleanly, not a heavy separate box) */}
+                {item.highRisk && (item.riskFlags || []).length > 0 && (
+                  <View
+                    style={[
+                      styles.riskStrip,
+                      { backgroundColor: theme.warnSoft, borderColor: theme.warnBorder },
+                    ]}
+                  >
+                    <Ionicons name="warning-outline" size={13.5} color={theme.warn} />
+                    <Text style={[styles.riskStripText, { color: theme.warn }]} numberOfLines={2} selectable>
+                      {(item.riskFlags || []).join(' · ')}
+                    </Text>
+                  </View>
+                )}
+              </View>
+            </GlassSurface>
+
+            {/* Prominent Emerald Published Status Banner (Above-the-fold Anchor) */}
+            {publishInfo.isPublished && (
+              <View
+                style={[
+                  styles.publishBanner,
+                  { backgroundColor: theme.okSoft, borderColor: theme.okBorder },
+                ]}
+              >
+                <View style={[styles.publishIconCircle, { backgroundColor: theme.ok }]}>
+                  <Ionicons name="checkmark" size={15} color={checkIconContrast} />
+                </View>
+                <View style={{ flex: 1, gap: 2 }}>
+                  <Text style={[styles.publishBannerTitle, { color: theme.ok }]} selectable>
+                    {publishInfo.bannerTitle}
+                  </Text>
+                  {publishInfo.bannerSubtitle ? (
+                    <Text style={[styles.publishBannerSub, { color: theme.text2 }]} selectable>
+                      {publishInfo.bannerSubtitle}
+                    </Text>
+                  ) : null}
+                </View>
               </View>
             )}
 
-            {/* Compact Amber Risk / Large-Diff Strip (integrated cleanly, not a heavy separate box) */}
-            {item.highRisk && (item.riskFlags || []).length > 0 && (
+            {/* Draft Saved Amber Banner */}
+            {publishInfo.kind === 'draft' && (
               <View
                 style={[
-                  styles.riskStrip,
+                  styles.publishBanner,
                   { backgroundColor: theme.warnSoft, borderColor: theme.warnBorder },
                 ]}
               >
-                <Ionicons name="warning-outline" size={13.5} color={theme.warn} />
-                <Text style={[styles.riskStripText, { color: theme.warn }]} numberOfLines={2} selectable>
-                  {(item.riskFlags || []).join(' · ')}
-                </Text>
+                <View style={[styles.publishIconCircle, { backgroundColor: theme.warn }]}>
+                  <Ionicons name="document-text-outline" size={14} color={draftIconContrast} />
+                </View>
+                <View style={{ flex: 1, gap: 2 }}>
+                  <Text style={[styles.publishBannerTitle, { color: theme.warn }]} selectable>
+                    {publishInfo.bannerTitle}
+                  </Text>
+                  {publishInfo.bannerSubtitle ? (
+                    <Text style={[styles.publishBannerSub, { color: theme.text2 }]} selectable>
+                      {publishInfo.bannerSubtitle}
+                    </Text>
+                  ) : null}
+                </View>
               </View>
             )}
-          </View>
-        </GlassSurface>
 
-        {/* Prominent Emerald Published Status Banner (Above-the-fold Anchor) */}
-        {publishInfo.isPublished && (
-          <View
-            style={[
-              styles.publishBanner,
-              { backgroundColor: theme.okSoft, borderColor: theme.okBorder },
-            ]}
-          >
-            <View style={[styles.publishIconCircle, { backgroundColor: theme.ok }]}>
-              <Ionicons name="checkmark" size={15} color={checkIconContrast} />
-            </View>
-            <View style={{ flex: 1, gap: 2 }}>
-              <Text style={[styles.publishBannerTitle, { color: theme.ok }]} selectable>
-                {publishInfo.bannerTitle}
-              </Text>
-              {publishInfo.bannerSubtitle ? (
-                <Text style={[styles.publishBannerSub, { color: theme.text2 }]} selectable>
-                  {publishInfo.bannerSubtitle}
-                </Text>
-              ) : null}
-            </View>
-          </View>
-        )}
-
-        {/* Draft Saved Amber Banner */}
-        {publishInfo.kind === 'draft' && (
-          <View
-            style={[
-              styles.publishBanner,
-              { backgroundColor: theme.warnSoft, borderColor: theme.warnBorder },
-            ]}
-          >
-            <View style={[styles.publishIconCircle, { backgroundColor: theme.warn }]}>
-              <Ionicons name="document-text-outline" size={14} color={draftIconContrast} />
-            </View>
-            <View style={{ flex: 1, gap: 2 }}>
-              <Text style={[styles.publishBannerTitle, { color: theme.warn }]} selectable>
-                {publishInfo.bannerTitle}
-              </Text>
-              {publishInfo.bannerSubtitle ? (
-                <Text style={[styles.publishBannerSub, { color: theme.text2 }]} selectable>
-                  {publishInfo.bannerSubtitle}
-                </Text>
-              ) : null}
-            </View>
-          </View>
-        )}
-
-        {/* Writeback Failure Banner */}
-        {publishInfo.kind === 'error' && (
-          <View
-            style={[
-              styles.publishBanner,
-              { backgroundColor: theme.errSoft, borderColor: theme.errBorder },
-            ]}
-          >
-            <Ionicons name="alert-circle" size={19} color={theme.err} />
-            <View style={{ flex: 1, gap: 2 }}>
-              <Text style={[styles.publishBannerTitle, { color: theme.err }]} selectable>
-                {publishInfo.bannerTitle}
-              </Text>
-              <Text style={[styles.publishBannerSub, { color: theme.text2 }]} selectable>
-                {publishInfo.bannerSubtitle}
-              </Text>
-            </View>
-          </View>
+            {/* Writeback Failure Banner */}
+            {publishInfo.kind === 'error' && (
+              <View
+                style={[
+                  styles.publishBanner,
+                  { backgroundColor: theme.errSoft, borderColor: theme.errBorder },
+                ]}
+              >
+                <Ionicons name="alert-circle" size={19} color={theme.err} />
+                <View style={{ flex: 1, gap: 2 }}>
+                  <Text style={[styles.publishBannerTitle, { color: theme.err }]} selectable>
+                    {publishInfo.bannerTitle}
+                  </Text>
+                  <Text style={[styles.publishBannerSub, { color: theme.text2 }]} selectable>
+                    {publishInfo.bannerSubtitle}
+                  </Text>
+                </View>
+              </View>
+            )}
+          </>
         )}
 
         {/* Live Reviewing Progress Banner */}
@@ -1581,13 +1932,75 @@ export function CodeReviewDetailScreen({
                     </Text>
                   </View>
                 ) : (item.changeBrief || '').trim() ? (
-                  <MarkdownView
-                    theme={theme}
-                    content={item.changeBrief}
-                    baseDir={matchedRepoPath}
-                    onFilePress={handleMarkdownFilePress}
-                    resolveCodeFileRef={resolveChangedFileRef}
-                  />
+                  <>
+                    <MarkdownView
+                      theme={theme}
+                      content={preparedChangeBrief.content}
+                      baseDir={matchedRepoPath}
+                      onFilePress={handleBriefFilePress}
+                      resolveCodeFileRef={resolveBriefFileRef}
+                    />
+                    {preparedChangeBrief.chips.length > 0 && (
+                      <View style={[styles.briefFilesWrap, { borderTopColor: theme.border }]}>
+                        <View style={styles.briefFilesHeader}>
+                          <Ionicons name="documents-outline" size={12} color={theme.text3} />
+                          <Text style={{ color: theme.text3, fontSize: 11, fontWeight: '600' }}>
+                            相关文件 ({preparedChangeBrief.chips.length})
+                          </Text>
+                        </View>
+                        <ScrollView
+                          horizontal
+                          showsHorizontalScrollIndicator={false}
+                          style={styles.briefFilesScroll}
+                          contentContainerStyle={styles.briefFilesRow}
+                        >
+                          {preparedChangeBrief.chips.map(chip => (
+                            <Pressable
+                              key={chip.dedupeKey}
+                              onPress={() => handleBriefFilePress(chip.path)}
+                              style={({ pressed }) => [
+                                styles.briefFileChip,
+                                {
+                                  backgroundColor: chip.isChangedFile ? theme.accentSoft : theme.sub,
+                                  borderColor: chip.isChangedFile ? theme.accentBorder : theme.border,
+                                  opacity: pressed ? 0.78 : 1,
+                                },
+                              ]}
+                            >
+                              <Ionicons
+                                name="document-text-outline"
+                                size={12}
+                                color={chip.isChangedFile ? theme.accent : theme.text3}
+                              />
+                              <Text
+                                style={[
+                                  styles.briefFileChipName,
+                                  { color: chip.isChangedFile ? theme.accent : theme.text2 },
+                                ]}
+                                numberOfLines={1}
+                              >
+                                {chip.label}
+                              </Text>
+                              {chip.isChangedFile && ((chip.added || 0) > 0 || (chip.deleted || 0) > 0) ? (
+                                <View style={styles.briefFileChipStats}>
+                                  {(chip.added || 0) > 0 && (
+                                    <Text style={[styles.briefFileChipDiffNum, { color: theme.ok }]}>
+                                      +{chip.added}
+                                    </Text>
+                                  )}
+                                  {(chip.deleted || 0) > 0 && (
+                                    <Text style={[styles.briefFileChipDiffNum, { color: theme.err }]}>
+                                      -{chip.deleted}
+                                    </Text>
+                                  )}
+                                </View>
+                              ) : null}
+                            </Pressable>
+                          ))}
+                        </ScrollView>
+                      </View>
+                    )}
+                  </>
                 ) : (
                   <View style={styles.briefEmptyRow}>
                     <Text style={{ color: theme.text3, fontSize: 12.5, flex: 1 }}>当前记录尚无改动解读</Text>
@@ -1628,7 +2041,6 @@ export function CodeReviewDetailScreen({
                       style={[styles.descPreviewText, { color: theme.text2 }]}
                       numberOfLines={1}
                       ellipsizeMode="tail"
-                      selectable
                     >
                       {cleanedDescPreview || '查看完整说明'}
                     </Text>
@@ -1727,15 +2139,21 @@ export function CodeReviewDetailScreen({
 
               {activeDiffFile ? (
                 <View style={[styles.diffPathBar, { backgroundColor: theme.sub, borderColor: theme.border }]}>
-                  <Ionicons name="document-text-outline" size={13} color={theme.text3} />
-                  <Text
-                    style={[styles.diffPathText, { color: theme.text2 }]}
-                    numberOfLines={1}
-                    ellipsizeMode="head"
-                    selectable
+                  <Pressable
+                    style={({ pressed }) => [styles.diffPathTouch, { opacity: pressed ? 0.72 : 1 }]}
+                    hitSlop={4}
+                    onPress={() => copyWithFeedback(activeDiffFile, '已复制路径')}
                   >
-                    {activeDiffFile}
-                  </Text>
+                    <Ionicons name="document-text-outline" size={13} color={theme.text3} />
+                    <Text
+                      style={[styles.diffPathText, { color: theme.text2 }]}
+                      numberOfLines={1}
+                      ellipsizeMode="head"
+                    >
+                      {activeDiffFile}
+                    </Text>
+                    <Ionicons name="copy-outline" size={12} color={theme.text3} />
+                  </Pressable>
                   <Pressable
                     onPress={() => {
                       const fileName = activeDiffFile.split(/[\\/]/).pop() || activeDiffFile;
@@ -1930,18 +2348,29 @@ export function CodeReviewDetailScreen({
                               color={theme.accent}
                             />
                           </Pressable>
-                          {histBriefOpen[`${item.id}:${h.round}`] && (
-                            <View style={[styles.histBriefBox, { backgroundColor: theme.sub, borderColor: theme.border }]}>
-                              <MarkdownView
-                                theme={theme}
-                                content={h.changeBrief}
-                                compact
-                                baseDir={matchedRepoPath}
-                                onFilePress={handleMarkdownFilePress}
-                                resolveCodeFileRef={resolveChangedFileRef}
-                              />
-                            </View>
-                          )}
+                          {histBriefOpen[`${item.id}:${h.round}`] && (() => {
+                            const prepHist = prepareChangeBriefForDisplay(
+                              h.changeBrief || '',
+                              resolveChangedFileRef,
+                              fileStatsByPath,
+                            );
+                            return (
+                              <View style={[styles.histBriefBox, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+                                <MarkdownView
+                                  theme={theme}
+                                  content={prepHist.content}
+                                  compact
+                                  baseDir={matchedRepoPath}
+                                  onFilePress={handleBriefFilePress}
+                                  resolveCodeFileRef={raw => {
+                                    const clean = String(raw || '').replace(/[\u200B\u2060]/g, '').trim();
+                                    if (!clean) return null;
+                                    return resolveChangedFileRef(clean) || prepHist.extractedPathMap.get(clean.toLowerCase()) || null;
+                                  }}
+                                />
+                              </View>
+                            );
+                          })()}
                         </View>
                       ) : null}
                     </View>
@@ -1970,7 +2399,6 @@ export function CodeReviewDetailScreen({
                       style={[styles.descPreviewText, { color: theme.text2 }]}
                       numberOfLines={1}
                       ellipsizeMode="tail"
-                      selectable
                     >
                       {cleanedDescPreview || '查看完整说明'}
                     </Text>
@@ -2346,6 +2774,12 @@ export function CodeReviewDetailScreen({
                               onPress={() => {
                                 jumpToFindingFile(f.filePath);
                               }}
+                              onLongPress={() =>
+                                copyWithFeedback(
+                                  f.line && f.line > 0 ? `${f.filePath}:${f.line}` : f.filePath,
+                                  '已复制路径',
+                                )
+                              }
                               style={({ pressed }) => [
                                 styles.fileLocPill,
                                 {
@@ -2361,7 +2795,6 @@ export function CodeReviewDetailScreen({
                                   style={[styles.fileLocName, { color: theme.accent }]}
                                   numberOfLines={1}
                                   ellipsizeMode="middle"
-                                  selectable
                                 >
                                   {loc.fileName}
                                 </Text>
@@ -2372,7 +2805,7 @@ export function CodeReviewDetailScreen({
                                       { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder },
                                     ]}
                                   >
-                                    <Text style={[styles.lineNumText, { color: theme.codeText }]} selectable>
+                                    <Text style={[styles.lineNumText, { color: theme.codeText }]}>
                                       {loc.lineLabel}
                                     </Text>
                                   </View>
@@ -2389,7 +2822,6 @@ export function CodeReviewDetailScreen({
                                   style={[styles.fileLocDir, { color: theme.text3 }]}
                                   numberOfLines={1}
                                   ellipsizeMode="head"
-                                  selectable
                                 >
                                   {loc.dirHint}
                                 </Text>
@@ -2486,9 +2918,9 @@ export function CodeReviewDetailScreen({
               <View style={styles.footCol}>
                 {publishInfo.isPublished && pendingPublishCnt === 0 && (
                   <View style={styles.footPublishedHint}>
-                    <Ionicons name="checkmark-circle" size={13} color={theme.ok} />
-                    <Text style={{ color: theme.ok, fontSize: 11.5, fontWeight: '600' }} numberOfLines={1}>
-                      意见已发布到云效 · 可直接决定通过/不通过，或更新补充
+                    <Ionicons name="checkmark-circle" size={11.5} color={theme.ok} />
+                    <Text style={{ color: theme.ok, fontSize: 11, fontWeight: '600', lineHeight: 14 }} numberOfLines={1}>
+                      意见已发布到云效 · 可直接决定通过/不通过
                     </Text>
                   </View>
                 )}
@@ -2504,15 +2936,27 @@ export function CodeReviewDetailScreen({
                     onPress={() => confirmAndSubmit('COMMENT_ONLY', false)}
                     style={{ flex: publishBtnState.flex }}
                   />
-                  <GlassButton
-                    theme={theme}
-                    variant="danger"
-                    size="sm"
-                    label="不通过"
+                  <Pressable
                     disabled={submitting}
-                    onPress={() => confirmAndSubmit('NOT_PASS', false)}
-                    style={{ flex: 0.85 }}
-                  />
+                    onPress={() => {
+                      if (submitting) return;
+                      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+                      confirmAndSubmit('NOT_PASS', false);
+                    }}
+                    style={({ pressed }) => [
+                      styles.rejectActionBtn,
+                      {
+                        backgroundColor: rejectBtnBg,
+                        borderColor: rejectBtnBorder,
+                        opacity: submitting ? 0.45 : pressed ? 0.8 : 1,
+                        transform: [{ scale: pressed ? 0.97 : 1 }],
+                      },
+                    ]}
+                  >
+                    <Text style={[styles.rejectActionLabel, { color: rejectBtnFg }]} numberOfLines={1}>
+                      不通过
+                    </Text>
+                  </Pressable>
                   <GlassButton
                     theme={theme}
                     variant={emphasizePassBtn ? 'success' : 'glass'}
@@ -2864,6 +3308,27 @@ export function CodeReviewDetailScreen({
           </ScrollView>
         )}
       </BottomSheet>
+      {/* Floating Copy Feedback Toast */}
+      {toastMsg ? (
+        <View
+          style={[styles.toastWrap, { bottom: canEditOpinion ? 94 : 34 }]}
+          pointerEvents="none"
+        >
+          <View
+            style={[
+              styles.toastPill,
+              {
+                backgroundColor: theme.glassBgStrong,
+                borderColor: theme.okBorder,
+                shadowColor: theme.shadowColor,
+              },
+            ]}
+          >
+            <Ionicons name="checkmark-circle" size={14} color={theme.ok} />
+            <Text style={{ color: theme.text1, fontSize: 12, fontWeight: '600' }}>{toastMsg}</Text>
+          </View>
+        </View>
+      ) : null}
     </KeyboardAvoidingView>
   );
 }
@@ -2897,15 +3362,19 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 7,
   },
-  navTitle: {
+  navTitleWrap: {
     flex: 1,
     minWidth: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  navTitle: {
     textAlign: 'center',
     fontSize: 15,
     fontWeight: '700',
     letterSpacing: -0.2,
   },
-  segWrap: { paddingHorizontal: 16, marginBottom: 10 },
+  segWrap: { paddingHorizontal: 16, marginBottom: 8 },
   segRow: { flexDirection: 'row', padding: 4, gap: 4 },
   segBtn: {
     flex: 1,
@@ -2914,7 +3383,40 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
     borderRadius: RADIUS.pill,
   },
-  body: { paddingHorizontal: 16, paddingTop: 2, gap: 12 },
+  body: { paddingHorizontal: 16, paddingTop: 2, gap: 11 },
+
+  // Compact 1-Line Hero Summary Bar (used on 意见 & Diff tabs)
+  compactHeroBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    minHeight: 34,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: RADIUS.md,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  compactHeroStatus: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexShrink: 0,
+  },
+  compactHeroDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+  },
+  compactHeroTitle: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: 12.5,
+    fontWeight: '600',
+  },
 
   // MR Overview Card
   overviewInner: { padding: 14, gap: 10 },
@@ -2931,6 +3433,12 @@ const styles = StyleSheet.create({
     gap: 6,
     flex: 1,
   },
+  overviewRightActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    flexShrink: 0,
+  },
   statusPill: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -2946,6 +3454,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 9,
     paddingVertical: 4,
     borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   title: {
     fontSize: 16.5,
@@ -2965,13 +3474,10 @@ const styles = StyleSheet.create({
     gap: 5,
     flex: 1,
   },
-  diffStatPill: {
+  diffStatInline: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 3.5,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: RADIUS.sm,
+    gap: 3,
   },
   monoDiffStat: {
     fontSize: 11.5,
@@ -2985,6 +3491,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 9,
     paddingVertical: 5.5,
     borderRadius: RADIUS.sm,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   branchFlowText: {
     fontSize: 11.5,
@@ -3264,15 +3771,68 @@ const styles = StyleSheet.create({
   diffPathBar: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
+    gap: 8,
     paddingHorizontal: 10,
-    paddingVertical: 7,
+    paddingVertical: 6.5,
     borderRadius: RADIUS.sm,
     borderWidth: StyleSheet.hairlineWidth,
   },
+  diffPathTouch: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
   diffPathText: {
     flex: 1,
+    minWidth: 0,
     fontSize: 11.5,
+    fontFamily: MONO_FONT,
+  },
+  briefFilesWrap: {
+    paddingTop: 9,
+    marginTop: 2,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    gap: 6,
+  },
+  briefFilesHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4.5,
+  },
+  briefFilesScroll: {
+    flexGrow: 0,
+  },
+  briefFilesRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingVertical: 1,
+  },
+  briefFileChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4.5,
+    height: 28,
+    paddingHorizontal: 9,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  briefFileChipName: {
+    fontSize: 11.5,
+    fontWeight: '600',
+    fontFamily: MONO_FONT,
+    maxWidth: 200,
+  },
+  briefFileChipStats: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+  },
+  briefFileChipDiffNum: {
+    fontSize: 10,
+    fontWeight: '700',
     fontFamily: MONO_FONT,
   },
   miniPillBtn: {
@@ -3305,28 +3865,61 @@ const styles = StyleSheet.create({
   // Bottom Action Bar
   footWrap: {
     paddingHorizontal: 14,
-    paddingTop: 8,
-    paddingBottom: 10,
+    paddingTop: 5,
+    paddingBottom: 8,
   },
-  footCol: { paddingHorizontal: 9, paddingVertical: 9, gap: 8 },
+  footCol: { paddingHorizontal: 8, paddingVertical: 7, gap: 6 },
   footPublishedHint: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 5,
+    gap: 4,
     paddingHorizontal: 4,
   },
   foot: { flexDirection: 'row', gap: 6 },
+  rejectActionBtn: {
+    flex: 0.85,
+    height: 35,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 10,
+  },
+  rejectActionLabel: {
+    fontSize: 12.5,
+    fontWeight: '600',
+    letterSpacing: 0.1,
+  },
   draftLinkPill: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     alignSelf: 'center',
     gap: 5,
-    paddingHorizontal: 14,
-    minHeight: 32,
+    paddingHorizontal: 12,
+    minHeight: 29,
     borderRadius: RADIUS.pill,
     borderWidth: StyleSheet.hairlineWidth,
+  },
+  toastWrap: {
+    position: 'absolute',
+    left: 20,
+    right: 20,
+    alignItems: 'center',
+  },
+  toastPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 13,
+    paddingVertical: 7,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    shadowRadius: 12,
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.24,
+    elevation: 4,
   },
 
   // BottomSheet Inputs

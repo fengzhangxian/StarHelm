@@ -130,6 +130,7 @@ export function QuickCreateSheet({
   const [aiBusy, setAiBusy] = useState(false);
   const [aiNote, setAiNote] = useState('');
   const [err, setErr] = useState('');
+  const [keyboardVisible, setKeyboardVisible] = useState(false);
 
   const mountedRef = useRef(true);
   const openSeqRef = useRef(0);
@@ -141,10 +142,18 @@ export function QuickCreateSheet({
 
   useLayoutEffect(() => {
     mountedRef.current = true;
+    const showSub = Keyboard.addListener('keyboardDidShow', () => {
+      if (mountedRef.current) setKeyboardVisible(true);
+    });
+    const hideSub = Keyboard.addListener('keyboardDidHide', () => {
+      if (mountedRef.current) setKeyboardVisible(false);
+    });
     return () => {
       mountedRef.current = false;
       openSeqRef.current += 1;
       aiBusyRef.current = false;
+      showSub.remove();
+      hideSub.remove();
     };
   }, []);
 
@@ -363,14 +372,24 @@ export function QuickCreateSheet({
   };
 
   const canSubmit = Boolean(title.trim()) && !submitting;
+  const compactEditor = (keyboardVisible || datePickerOpen) && !expanded;
+
+  const handleCloseSheet = () => {
+    Keyboard.dismiss();
+    onClose();
+  };
 
   return (
-    <BottomSheet visible={visible} title="新建待办" theme={theme} onClose={onClose}>
+    <BottomSheet visible={visible} title="新建待办" theme={theme} onClose={handleCloseSheet}>
       <ScrollView
         ref={scrollRef}
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"
-        style={{ maxHeight: expanded ? 580 : 500 }}
+        style={[
+          styles.scrollBody,
+          { maxHeight: expanded ? 560 : keyboardVisible ? 300 : 500 },
+        ]}
+        contentContainerStyle={styles.scrollContent}
       >
         {!connected ? (
           <View style={[styles.offlinePill, { backgroundColor: theme.warn + '20', borderColor: theme.warn + '44' }]}>
@@ -462,7 +481,7 @@ export function QuickCreateSheet({
           </View>
 
           {mdPreview ? (
-            <View style={[styles.mdPreviewInner, datePickerOpen && { minHeight: 62 }, expanded && { minHeight: 190 }]}>
+            <View style={[styles.mdPreviewInner, compactEditor && { minHeight: 58 }, expanded && { minHeight: 190 }]}>
               {desc.trim() ? (
                 <MarkdownView content={desc} theme={theme} compact />
               ) : (
@@ -474,7 +493,7 @@ export function QuickCreateSheet({
               style={[
                 styles.taInner,
                 { color: theme.text1 },
-                datePickerOpen && { minHeight: 62, maxHeight: 78 },
+                compactEditor && { minHeight: 58, maxHeight: 92 },
                 expanded && { minHeight: 190, maxHeight: 280 },
               ]}
               value={desc}
@@ -698,108 +717,101 @@ export function QuickCreateSheet({
         {err ? <Text style={{ color: theme.err, fontSize: 12, marginBottom: 8 }}>{err}</Text> : null}
       </ScrollView>
 
-      {/* Compact Execution Host Picker right above Sticky Footer when >1 desktop peer exists */}
-      {canDispatch && spacePeers.length > 1 ? (
-        <View style={[styles.hostBar, { borderTopColor: theme.border }]}>
-          <Text style={[styles.hostBarLbl, { color: theme.text3 }]}>执行电脑</Text>
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            keyboardShouldPersistTaps="handled"
-            contentContainerStyle={styles.hostChipsRow}
-          >
-            {spacePeers.map(peer => {
-              const active = peer.online && peer.hostId === targetHostId;
-              const loadTxt = formatPeerLoadLabel(peer);
-              return (
-                <Pressable
-                  key={peer.hostId}
-                  disabled={!peer.online}
-                  style={[
-                    styles.hostChip,
-                    {
-                      backgroundColor: active ? theme.accent + '22' : theme.sub,
-                      borderColor: active ? theme.accent + '77' : theme.border,
-                      opacity: peer.online ? 1 : 0.45,
-                    },
-                  ]}
-                  onPress={() => {
-                    if (!peer.online) return;
-                    targetHostIdRef.current = peer.hostId;
-                    setTargetHostId(peer.hostId);
-                  }}
-                >
-                  <View
+      {/* Pinned Footer: Subtle top divider + Execution Host Picker + Sticky Action CTAs */}
+      <View style={[styles.pinnedFooter, { borderTopColor: theme.border }]}>
+        {canDispatch && spacePeers.length > 1 ? (
+          <View style={styles.hostBar}>
+            <Text style={[styles.hostBarLbl, { color: theme.text3 }]}>执行电脑</Text>
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              keyboardShouldPersistTaps="handled"
+              contentContainerStyle={styles.hostChipsRow}
+            >
+              {spacePeers.map(peer => {
+                const active = peer.online && peer.hostId === targetHostId;
+                const loadTxt = formatPeerLoadLabel(peer);
+                return (
+                  <Pressable
+                    key={peer.hostId}
+                    disabled={!peer.online}
                     style={[
-                      styles.hostDot,
-                      { backgroundColor: peer.online ? theme.ok : theme.text3 },
+                      styles.hostChip,
+                      {
+                        backgroundColor: active ? theme.accentSoft : theme.sub,
+                        borderColor: active ? theme.accentBorder : theme.border,
+                        opacity: peer.online ? 1 : 0.55,
+                      },
                     ]}
-                  />
-                  <Text
-                    style={{
-                      color: active ? theme.accent : peer.online ? theme.text1 : theme.text3,
-                      fontSize: 11.5,
-                      fontWeight: active ? '700' : '500',
-                      maxWidth: 110,
-                    }}
-                    numberOfLines={1}
-                  >
-                    {resolvePeerHostName(peer.hostId, spacePeers, peer.hostName, memberAliases)}
-                  </Text>
-                  <Text
-                    style={{
-                      color: active ? theme.accent : theme.text3,
-                      fontSize: 10.5,
+                    onPress={() => {
+                      if (!peer.online) return;
+                      targetHostIdRef.current = peer.hostId;
+                      setTargetHostId(peer.hostId);
                     }}
                   >
-                    {loadTxt}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </ScrollView>
-        </View>
-      ) : null}
+                    <View
+                      style={[
+                        styles.hostDot,
+                        { backgroundColor: peer.online ? theme.ok : theme.text3 },
+                      ]}
+                    />
+                    <Text
+                      style={{
+                        color: active ? theme.accent : peer.online ? theme.text1 : theme.text3,
+                        fontSize: 11.5,
+                        fontWeight: active ? '700' : '500',
+                        maxWidth: 110,
+                      }}
+                      numberOfLines={1}
+                    >
+                      {resolvePeerHostName(peer.hostId, spacePeers, peer.hostName, memberAliases)}
+                    </Text>
+                    <Text
+                      style={{
+                        color: active ? theme.accent : theme.text3,
+                        fontSize: 10.5,
+                      }}
+                    >
+                      {loadTxt}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+          </View>
+        ) : null}
 
-      {/* Sticky Footer CTAs — ALWAYS visible even when inline datepicker is expanded */}
-      <View
-        style={[
-          styles.actionRow,
-          {
-            borderTopColor: theme.border,
-            borderTopWidth: canDispatch && spacePeers.length > 1 ? 0 : StyleSheet.hairlineWidth,
-            paddingTop: canDispatch && spacePeers.length > 1 ? 6 : 10,
-            marginTop: canDispatch && spacePeers.length > 1 ? 0 : 4,
-          },
-        ]}
-      >
-        {canDispatch ? (
+        <View style={styles.actionRow}>
+          {canDispatch ? (
+            <GlassButton
+              theme={theme}
+              variant="glass"
+              size="md"
+              icon="flash-outline"
+              label="保存并派给 AI"
+              disabled={!canSubmit}
+              onPress={() => void handleSave(true)}
+              style={{ flex: 1 }}
+            />
+          ) : null}
           <GlassButton
             theme={theme}
-            variant="glass"
+            variant="primary"
             size="md"
-            icon="flash-outline"
-            label="保存并派给 AI"
+            label={submitting ? '保存中…' : connected ? '保存待办' : '离线暂存'}
             disabled={!canSubmit}
-            onPress={() => void handleSave(true)}
+            onPress={() => void handleSave(false)}
             style={{ flex: 1 }}
           />
-        ) : null}
-        <GlassButton
-          theme={theme}
-          variant="primary"
-          size="md"
-          label={submitting ? '保存中…' : connected ? '保存待办' : '离线暂存'}
-          disabled={!canSubmit}
-          onPress={() => void handleSave(false)}
-          style={{ flex: 1 }}
-        />
+        </View>
       </View>
     </BottomSheet>
   );
 }
 
 const styles = StyleSheet.create({
+  scrollBody: { flexShrink: 1 },
+  scrollContent: { paddingBottom: 20 },
   offlinePill: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -967,14 +979,16 @@ const styles = StyleSheet.create({
   thumbWrap: { position: 'relative' },
   thumb: { width: 38, height: 38, borderRadius: 6 },
   thumbRm: { position: 'absolute', top: -5, right: -5 },
+  pinnedFooter: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingTop: 10,
+    marginTop: 4,
+    gap: 8,
+  },
   hostBar: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    paddingTop: 8,
-    paddingBottom: 2,
-    marginTop: 4,
   },
   hostBarLbl: {
     fontSize: 11.5,
@@ -1004,6 +1018,6 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-    marginBottom: 8,
+    marginBottom: 4,
   },
 });

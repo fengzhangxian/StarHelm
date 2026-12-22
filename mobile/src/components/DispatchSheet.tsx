@@ -123,6 +123,7 @@ export function DispatchSheet({
   const [useWorktree, setUseWorktree] = useState(true);
   const [extraNotes, setExtraNotes] = useState('');
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [showUnavailableStations, setShowUnavailableStations] = useState(false);
 
   const initKeyRef = useRef('');
   const targetHostIdRef = useRef(targetHostId);
@@ -166,6 +167,7 @@ export function DispatchSheet({
     if (!visible) {
       initKeyRef.current = '';
       submittingRef.current = false;
+      setShowUnavailableStations(false);
       return;
     }
     if (tasks.length === 0) return;
@@ -209,6 +211,7 @@ export function DispatchSheet({
     setUseWorktree(true);
     setExtraNotes('');
     setShowAdvanced(false);
+    setShowUnavailableStations(false);
   }, [visible, taskKey, initialStationId, bootstrap?.hostId]);
 
   useEffect(() => {
@@ -236,7 +239,16 @@ export function DispatchSheet({
     () => resolveEffectiveStationsForPeer(stations, selectedPeer),
     [stations, selectedPeer],
   );
-  const hasAnyPeerReadyStation = effectiveStations.some(s => s.peerReady);
+  const { readyStations, unavailableStations } = useMemo(() => {
+    const ready: typeof effectiveStations = [];
+    const unavailable: typeof effectiveStations = [];
+    for (const st of effectiveStations) {
+      if (st.peerReady) ready.push(st);
+      else unavailable.push(st);
+    }
+    return { readyStations: ready, unavailableStations: unavailable };
+  }, [effectiveStations]);
+  const hasAnyPeerReadyStation = readyStations.length > 0;
   const peerRepos = useMemo(
     () => resolvePeerRepoEntries(selectedPeer),
     [selectedPeer],
@@ -444,7 +456,7 @@ export function DispatchSheet({
 
         <Text style={[styles.lbl, { color: theme.text3 }]}>执行工位</Text>
         <View style={styles.chipWrap}>
-          {effectiveStations.map(st => {
+          {(readyStations.length > 0 ? readyStations : unavailableStations).map(st => {
             const active = st.id === stationId;
             const disabledSt = !st.peerReady && hasAnyPeerReadyStation;
             return (
@@ -457,7 +469,6 @@ export function DispatchSheet({
                   {
                     backgroundColor: active ? theme.accentSoft : theme.sub,
                     borderColor: active ? theme.accent : theme.border,
-                    opacity: st.peerReady ? 1 : 0.48,
                   },
                 ]}
                 onPress={() => {
@@ -480,7 +491,7 @@ export function DispatchSheet({
                   {st.name}
                 </Text>
                 {!st.peerReady && (
-                  <Text style={{ color: theme.text3, fontSize: 10.5, fontWeight: '500' }}>未就绪</Text>
+                  <Text style={{ color: theme.text3, fontSize: 11, fontWeight: '500' }}>未就绪</Text>
                 )}
               </Pressable>
             );
@@ -489,6 +500,48 @@ export function DispatchSheet({
             <Text style={{ color: theme.warn, fontSize: 13 }}>桌面端暂无就绪工位</Text>
           )}
         </View>
+        {readyStations.length > 0 && unavailableStations.length > 0 && (
+          <View style={styles.unavailWrap}>
+            <Pressable
+              style={styles.unavailToggle}
+              onPress={() => setShowUnavailableStations(v => !v)}
+              hitSlop={6}
+            >
+              <Text style={{ color: theme.text3, fontSize: 12, fontWeight: '500' }}>
+                {showUnavailableStations
+                  ? `收起不可用工位 (${unavailableStations.length})`
+                  : `展开不可用工位 (${unavailableStations.length})`}
+              </Text>
+              <Ionicons
+                name={showUnavailableStations ? 'chevron-up' : 'chevron-down'}
+                size={13}
+                color={theme.text3}
+              />
+            </Pressable>
+            {showUnavailableStations && (
+              <View style={styles.unavailChipWrap}>
+                {unavailableStations.map(st => (
+                  <View
+                    key={st.id}
+                    style={[
+                      styles.chip,
+                      styles.stationChip,
+                      {
+                        backgroundColor: theme.sub,
+                        borderColor: theme.border,
+                      },
+                    ]}
+                  >
+                    <Text style={{ color: theme.text3, fontSize: 12.5, fontWeight: '600' }}>
+                      {st.name}
+                    </Text>
+                    <Text style={{ color: theme.text3, fontSize: 11, fontWeight: '500' }}>未就绪</Text>
+                  </View>
+                ))}
+              </View>
+            )}
+          </View>
+        )}
 
         <TextInput
           style={[
@@ -773,6 +826,20 @@ const styles = StyleSheet.create({
   },
   lbl: { fontSize: 12, fontWeight: '600', marginBottom: 6, marginTop: 6 },
   chipWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 7, marginBottom: 10 },
+  unavailWrap: { marginTop: -4, marginBottom: 10 },
+  unavailToggle: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingVertical: 4,
+    alignSelf: 'flex-start',
+  },
+  unavailChipWrap: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 7,
+    marginTop: 6,
+  },
   chip: { paddingHorizontal: 11, paddingVertical: 7.5, borderRadius: RADIUS.pill, borderWidth: StyleSheet.hairlineWidth },
   stationChip: { flexDirection: 'row', alignItems: 'center', gap: 5 },
   hostChip: { flexDirection: 'row', alignItems: 'center', gap: 5, maxWidth: '100%' },

@@ -60,19 +60,46 @@ export function resolveAndroidBlurSurfaceBg(
   color: string,
   mode: 'dark' | 'light',
   strong = false,
+  opaque = false,
 ): string {
-  const targetAlpha = mode === 'dark' ? (strong ? 0.95 : 0.90) : strong ? 0.96 : 0.92;
+  const targetAlpha = opaque
+    ? 1
+    : mode === 'dark'
+      ? strong
+        ? 0.985
+        : 0.92
+      : strong
+        ? 0.99
+        : 0.94;
   const m = color.match(/^rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([0-9.]+)\s*\)$/i);
   if (m) {
+    if (opaque) {
+      return `rgb(${m[1]}, ${m[2]}, ${m[3]})`;
+    }
     const existingAlpha = Number(m[4]);
     const finalAlpha = Number.isFinite(existingAlpha)
       ? Math.max(existingAlpha, targetAlpha)
       : targetAlpha;
     return `rgba(${m[1]}, ${m[2]}, ${m[3]}, ${finalAlpha})`;
   }
+  if (opaque) {
+    if (/^#[0-9a-f]{6}$/i.test(color.trim())) return color.trim();
+    return mode === 'dark' ? '#151925' : '#FFFFFF';
+  }
   return mode === 'dark'
-    ? `rgba(20, 23, 33, ${targetAlpha})`
+    ? `rgba(21, 25, 37, ${targetAlpha})`
     : `rgba(255, 255, 255, ${targetAlpha})`;
+}
+
+/**
+ * Returns a 100% opaque elevated surface color derived from the theme for Android sheets,
+ * modals, and floating docks so underlying content never ghosts through.
+ */
+export function resolveAndroidOpaqueSurfaceBg(theme: ThemePalette): string {
+  if (theme.modalBg && /^#[0-9a-f]{6}$/i.test(theme.modalBg.trim())) {
+    return theme.modalBg.trim();
+  }
+  return resolveAndroidBlurSurfaceBg(theme.glassBgStrong, theme.mode, true, true);
 }
 
 /**
@@ -156,6 +183,7 @@ export function GlassSurface({
   style,
   contentStyle,
   strong = false,
+  opaque = false,
   blur = true,
   bordered = true,
   radius = RADIUS.lg,
@@ -165,6 +193,7 @@ export function GlassSurface({
   style?: StyleProp<ViewStyle>;
   contentStyle?: StyleProp<ViewStyle>;
   strong?: boolean;
+  opaque?: boolean;
   blur?: boolean;
   bordered?: boolean;
   radius?: number;
@@ -185,7 +214,9 @@ export function GlassSurface({
       : theme.card;
   const surfaceBg =
     Platform.OS === 'android'
-      ? resolveAndroidBlurSurfaceBg(rawSurfaceBg, theme.mode, strong)
+      ? opaque
+        ? resolveAndroidOpaqueSurfaceBg(theme)
+        : resolveAndroidBlurSurfaceBg(rawSurfaceBg, theme.mode, strong)
       : rawSurfaceBg;
 
   return (
@@ -257,9 +288,11 @@ export function GlassButton({
   };
 
   const isQuiet = variant === 'glass' || variant === 'ghost';
+  const isDisabledPrimary = variant === 'primary' && disabled;
 
-  const textColor =
-    variant === 'primary'
+  const textColor = isDisabledPrimary
+    ? theme.text3
+    : variant === 'primary'
       ? theme.accentFg
       : variant === 'danger'
         ? theme.err
@@ -271,8 +304,9 @@ export function GlassButton({
               ? theme.text2
               : theme.text1;
 
-  const bgColor =
-    variant === 'danger'
+  const bgColor = isDisabledPrimary
+    ? theme.sub
+    : variant === 'danger'
       ? theme.errSoft
       : variant === 'success'
         ? theme.okSoft
@@ -284,8 +318,9 @@ export function GlassButton({
               ? 'rgba(255, 255, 255, 0.088)'
               : 'rgba(15, 23, 42, 0.062)';
 
-  const borderColor =
-    variant === 'danger'
+  const borderColor = isDisabledPrimary
+    ? theme.border
+    : variant === 'danger'
       ? theme.errBorder
       : variant === 'success'
         ? theme.okBorder
@@ -294,7 +329,12 @@ export function GlassButton({
           : 'transparent';
 
   return (
-    <Animated.View style={[{ transform: [{ scale }], opacity: disabled ? 0.45 : 1 }, style]}>
+    <Animated.View
+      style={[
+        { transform: [{ scale }], opacity: isDisabledPrimary ? 1 : disabled ? 0.45 : 1 },
+        style,
+      ]}
+    >
       <Pressable
         disabled={disabled}
         onPressIn={() => animateTo(0.968)}
@@ -303,7 +343,7 @@ export function GlassButton({
         style={[
           styles.btnBase,
           { height, borderRadius, paddingHorizontal: padH },
-          variant === 'primary'
+          variant === 'primary' && !disabled
             ? {
                 shadowColor: theme.accent,
                 shadowOpacity: Platform.OS === 'ios' ? 0.34 : 0,
@@ -323,7 +363,7 @@ export function GlassButton({
                 },
         ]}
       >
-        {variant === 'primary' && (
+        {variant === 'primary' && !disabled && (
           <>
             <LinearGradient
               colors={[theme.accent, theme.accent2]}

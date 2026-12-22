@@ -6,9 +6,12 @@ import {
   computeTimeScopeCounts,
   countActiveFilters,
   DEFAULT_TASK_FILTER_STATE,
+  DESKTOP_GROUP_DOT_COLORS,
   formatTaskDateChip,
   getTaskDateSpan,
   getVisibleStatusFilters,
+  isAutomationTask,
+  isHandedOffTask,
   matchesTimeScope,
   sortTaskList,
   type TaskFilterState,
@@ -125,18 +128,30 @@ test('sortTaskList keeps pinned tasks first across all sort fields and orders', 
   assert.deepEqual(byTitleAsc.map(t => t.id), ['pin', 'urg', 'nodue']);
 });
 
-test('buildTaskBucketRows creates overdue, primary, undated, day-by-day week, and collapsible done buckets', () => {
+test('buildTaskBucketRows aligns all+all view with Desktop sidebar groups and preserves week day-by-day buckets', () => {
   const now = new Date(2026, 11, 19, 10, 0, 0); // Saturday 2026-12-19
   const tasks: MobileTaskSummary[] = [
-    mkTask({ id: 'od1', title: '逾期项', dueAt: '2026-12-17' }),
-    mkTask({ id: 'td1', title: '今日项', dueAt: '2026-12-19' }),
-    mkTask({ id: 'tm1', title: '明日项', dueAt: '2026-12-20' }),
-    mkTask({ id: 'd3', title: '周一项', dueAt: '2026-12-21' }),
-    mkTask({ id: 'ud1', title: '无日期项' }),
+    mkTask({ id: 'sh1', title: '搁置项', status: 'shelved' }),
+    mkTask({ id: 'rv1', title: '待验收项', status: 'review', dueAt: '2026-12-17' }),
+    mkTask({ id: 'nm1', title: '待审批项', status: 'needs_me' }),
+    mkTask({ id: 'rn1', title: '执行中项', status: 'running', dueAt: '2026-12-19' }),
+    mkTask({ id: 'qd1', title: '排队中项', status: 'queued' }),
+    mkTask({ id: 'in1', title: '待派发项', status: 'inbox', dueAt: '2026-12-20' }),
+    mkTask({ id: 'sp1', title: '已拆父单', status: 'inbox', splitCount: 3, dueAt: '2026-12-21' }),
+    mkTask({ id: 'auto_tsk_1', title: '定时巡检任务', status: 'done' }),
     mkTask({ id: 'dn1', title: '已完成项', status: 'done', updatedAt: '2026-12-19T09:00:00Z' }),
+    mkTask({ id: 'fl1', title: '异常失败项', status: 'failed', updatedAt: '2026-12-19T08:30:00Z' }),
+    mkTask({ id: 'ho1', title: '转交同事项', status: 'archived', handedOffTo: '张三' }),
+    mkTask({ id: 'ho_batch_child', title: '批量子单不进已转交', status: 'archived', handedOffTo: '李四', parentBatchId: 'batch_1' }),
+    mkTask({ id: 'arch_plain', title: '普通归档不显示', status: 'archived' }),
   ];
 
-  // 1. All scope: overdue + primary + undated + collapsed done
+  assert.equal(isHandedOffTask(tasks.find(t => t.id === 'ho1')!), true);
+  assert.equal(isHandedOffTask(tasks.find(t => t.id === 'ho_batch_child')!), false);
+  assert.equal(isHandedOffTask(tasks.find(t => t.id === 'arch_plain')!), false);
+  assert.equal(isAutomationTask(tasks.find(t => t.id === 'auto_tsk_1')!), true);
+
+  // 1. All + All scope: exact 8 Desktop sidebar groups in order
   const allRes = buildTaskBucketRows({
     tasks,
     timeScope: 'all',
@@ -147,27 +162,109 @@ test('buildTaskBucketRows creates overdue, primary, undated, day-by-day week, an
     doneExpanded: false,
     now,
   });
-  const sectionTitles = allRes.rows.filter(r => r.type === 'section').map(r => r.title);
-  assert.deepEqual(sectionTitles, ['已逾期', '进行中 / 已排期', '未设日期', '已完成']);
-  assert.deepEqual(allRes.overdueIds, ['od1']);
-  assert.equal(allRes.doneCount, 1);
-  // Done is collapsed by default so dn1 is NOT in visible task rows yet
-  assert.equal(allRes.rows.some(r => r.type === 'task' && r.task.id === 'dn1'), false);
+  const sections = allRes.rows.filter(r => r.type === 'section');
+  assert.deepEqual(
+    sections.map(s => [s.sectionId, s.title, s.count, s.collapsed, s.dotColor]),
+    [
+      ['shelved', '搁置', 1, true, DESKTOP_GROUP_DOT_COLORS.shelved],
+      ['attn', '需要你确认', 2, false, DESKTOP_GROUP_DOT_COLORS.attn],
+      ['active', '执行与排队', 2, false, DESKTOP_GROUP_DOT_COLORS.active],
+      ['inbox', '待派发', 1, false, DESKTOP_GROUP_DOT_COLORS.inbox],
+      ['splitTrack', '拆分追踪', 1, true, DESKTOP_GROUP_DOT_COLORS.splitTrack],
+      ['autoTasks', '自动化任务', 1, true, DESKTOP_GROUP_DOT_COLORS.autoTasks],
+      ['history', '已完成与异常', 2, true, DESKTOP_GROUP_DOT_COLORS.history],
+      ['handedOff', '已转交', 1, true, DESKTOP_GROUP_DOT_COLORS.handedOff],
+    ],
+  );
+  assert.deepEqual(allRes.overdueIds, ['rv1']);
+  assert.equal(allRes.doneCount, 2);
 
-  // Expanding done reveals dn1
-  const expandedDoneRes = buildTaskBucketRows({
+  // Default collapsed sections hide their task rows until toggled open
+  const visibleIds = allRes.visibleTasks.map(t => t.id);
+  assert.equal(visibleIds.includes('rv1'), true);
+  assert.equal(visibleIds.includes('rn1'), true);
+  assert.equal(visibleIds.includes('in1'), true);
+  assert.equal(visibleIds.includes('sh1'), false);
+  assert.equal(visibleIds.includes('sp1'), false);
+  assert.equal(visibleIds.includes('auto_tsk_1'), false);
+  assert.equal(visibleIds.includes('dn1'), false);
+  assert.equal(visibleIds.includes('ho1'), false);
+  assert.equal(visibleIds.includes('ho_batch_child'), false);
+  assert.equal(visibleIds.includes('arch_plain'), false);
+
+  // Explicitly toggling collapsed sections open reveals their tasks
+  const toggledRes = buildTaskBucketRows({
     tasks,
     timeScope: 'all',
     statusFilter: 'all',
     filters: DEFAULT_TASK_FILTER_STATE,
     query: '',
-    collapsedSections: {},
-    doneExpanded: true,
+    collapsedSections: { shelved: false, splitTrack: false, history: false, handedOff: false },
+    doneExpanded: false,
     now,
   });
-  assert.equal(expandedDoneRes.rows.some(r => r.type === 'task' && r.task.id === 'dn1'), true);
+  const toggledIds = toggledRes.visibleTasks.map(t => t.id);
+  assert.equal(toggledIds.includes('sh1'), true);
+  assert.equal(toggledIds.includes('sp1'), true);
+  assert.equal(toggledIds.includes('dn1'), true);
+  assert.equal(toggledIds.includes('fl1'), true);
+  assert.equal(toggledIds.includes('ho1'), true);
 
-  // 2. Week scope: overdue + day-by-day sub-buckets (今天 / 明天 / 12-21 周一)
+  // Search auto-expands splitTrack, autoTasks, history, handedOff
+  const searchRes = buildTaskBucketRows({
+    tasks,
+    timeScope: 'all',
+    statusFilter: 'all',
+    filters: DEFAULT_TASK_FILTER_STATE,
+    query: '转交',
+    collapsedSections: {},
+    doneExpanded: false,
+    now,
+  });
+  assert.equal(searchRes.visibleTasks.some(t => t.id === 'ho1'), true);
+
+  // Running/attention automation task auto-expands autoTasks and formats title like Desktop
+  const autoActiveTasks: MobileTaskSummary[] = [
+    mkTask({ id: 'auto_tsk_run', title: '自动同步', status: 'running' }),
+    mkTask({ id: 'auto_tsk_rev', title: '自动验收', status: 'review', sourceLabel: '自动化' }),
+    mkTask({ id: 'dn_only', title: '已完成', status: 'done' }),
+  ];
+  const autoRes = buildTaskBucketRows({
+    tasks: autoActiveTasks,
+    timeScope: 'all',
+    statusFilter: 'all',
+    filters: DEFAULT_TASK_FILTER_STATE,
+    query: '',
+    collapsedSections: {},
+    doneExpanded: false,
+    now,
+  });
+  const autoSections = autoRes.rows.filter(r => r.type === 'section');
+  // Empty 待派发 0 is still shown when no narrow filter/search is active
+  const inboxSec = autoSections.find(s => s.sectionId === 'inbox');
+  assert.ok(inboxSec);
+  assert.equal(inboxSec.title, '待派发');
+  assert.equal(inboxSec.count, 0);
+
+  const autoSec = autoSections.find(s => s.sectionId === 'autoTasks');
+  assert.ok(autoSec);
+  assert.equal(autoSec.title, '自动化任务 · 1 运行中 · 1 待处理');
+  assert.equal(autoSec.collapsed, false);
+
+  // History-only tasks auto-expand 已完成与异常
+  const historyOnlyRes = buildTaskBucketRows({
+    tasks: [mkTask({ id: 'only_done', title: '唯一完成项', status: 'done' })],
+    timeScope: 'all',
+    statusFilter: 'all',
+    filters: DEFAULT_TASK_FILTER_STATE,
+    query: '',
+    collapsedSections: {},
+    doneExpanded: false,
+    now,
+  });
+  assert.equal(historyOnlyRes.visibleTasks.some(t => t.id === 'only_done'), true);
+
+  // 2. Week scope still creates overdue + day-by-day sub-buckets (今天 / 明天 / 12-21 周一)
   const weekRes = buildTaskBucketRows({
     tasks,
     timeScope: 'week',

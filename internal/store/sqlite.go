@@ -2188,11 +2188,21 @@ func (s *Store) ListTasksForWidget(ctx context.Context, doneLimit int) ([]domain
 }
 
 // ListTasksForMobile returns all non-archived tasks hydrated ONLY with attachments and unresolved checkpoints (no steps, no screens, no archived decode).
+func isHandedOffTaskForMobile(t domain.Task) bool {
+	if t.ManuallyArchived || strings.TrimSpace(t.ParentBatchID) != "" {
+		return false
+	}
+	if strings.TrimSpace(t.HandedOffTo) != "" {
+		return true
+	}
+	return strings.Contains(t.SourceUpdateMsg, "已转派给「")
+}
+
 func (s *Store) ListTasksForMobile(ctx context.Context) ([]domain.Task, error) {
 	var out []domain.Task
 	err := s.withTaskCache(ctx, true, func(st *taskCacheState) {
 		for i := range st.orderedTasks {
-			if st.orderedTasks[i].Status == domain.StatusArchived {
+			if st.orderedTasks[i].Status == domain.StatusArchived && !isHandedOffTaskForMobile(st.orderedTasks[i]) {
 				continue
 			}
 			t := cloneTaskBase(st.orderedTasks[i])

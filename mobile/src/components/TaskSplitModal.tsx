@@ -228,6 +228,7 @@ function TaskSplitModalInner({
   const [subAgent, setSubAgent] = useState('');
   const [model, setModel] = useState('');
   const [effort, setEffort] = useState('');
+  const [configOpen, setConfigOpen] = useState(false);
   const [engineOpen, setEngineOpen] = useState(false);
   const [rulesOpen, setRulesOpen] = useState(false);
   const [composerExpanded, setComposerExpanded] = useState(true);
@@ -334,6 +335,7 @@ function TaskSplitModalInner({
     setPicker(null);
     setRepoPickerOpen(false);
     setOrigDescOpen(false);
+    setConfigOpen(false);
     setEngineOpen(false);
     setRulesOpen(false);
     setRepoSearch('');
@@ -876,6 +878,43 @@ function TaskSplitModalInner({
     return parts.join(' · ');
   })();
 
+  const configNeedsRepoWarn = Boolean(hasRepos && inspectCode && !codeInspectReady);
+  const configSummary = (() => {
+    const parts: string[] = [];
+    if (isReqMode) {
+      if (lockedRoles.length > 0) {
+        const names = lockedRoles
+          .slice(0, 2)
+          .map(rk => splitRoleMeta(rk, activeRoleOptions).label);
+        parts.push(
+          `锁定 ${names.join('、')}${lockedRoles.length > 2 ? ` +${lockedRoles.length - 2}` : ''}`,
+        );
+      } else {
+        parts.push(`${activeRoleOptions.length} 端`);
+      }
+    }
+    parts.push(engineSummary);
+    if (hasRepos && inspectCode) {
+      parts.push(
+        codeInspectMode === 'auto'
+          ? '查代码·自动'
+          : selectedRepoNames.length > 0
+            ? `查代码 ${selectedRepoNames.length} 仓`
+            : '查代码·待选仓',
+      );
+    }
+    if (isReqMode && activeMemberProfiles.length > 0) {
+      parts.push(`成员 ${activeMemberProfiles.length}`);
+    }
+    if (projectRulesDraft.trim()) {
+      parts.push('含规则');
+    }
+    if (isReqMode && savedDefaults.length > 0) {
+      parts.push(`默认负责 ${savedDefaults.length}`);
+    }
+    return parts.join(' · ');
+  })();
+
   const handleAttachPhoto = async () => {
     if (files.length >= 12) {
       Alert.alert('数量上限', '拆单最多附加 12 个参考文件或截图');
@@ -1223,6 +1262,7 @@ function TaskSplitModalInner({
     },
   ) => {
     if (useAi && inspectCode && hasRepos && !codeInspectReady) {
+      setConfigOpen(true);
       setRepoPickerOpen(true);
       Alert.alert('请选择查证仓库', '开启「读代码查证」时，请选择「AI 自动识别」或至少勾选 1 个本地代码仓库。');
       return;
@@ -2125,25 +2165,6 @@ function TaskSplitModalInner({
                 </View>
               )}
 
-              {isReqMode && savedDefaults.length > 0 && (
-                <View style={styles.chipWrap}>
-                  <Text style={{ color: theme.text3, fontSize: 11.5, alignSelf: 'center' }}>默认负责人：</Text>
-                  {savedDefaults.map(([rKey, a]) => (
-                    <View
-                      key={rKey}
-                      style={[styles.miniTag, { backgroundColor: theme.sub, borderColor: theme.border }]}
-                    >
-                      <Text style={{ color: theme.text2, fontSize: 11.5 }}>{splitRoleMeta(rKey, activeRoleOptions).label}</Text>
-                      <Ionicons name="arrow-forward" size={11} color={theme.text3} />
-                      <Text style={{ color: theme.text1, fontSize: 11.5, fontWeight: '600' }}>{a.name || a.id}</Text>
-                      <Pressable onPress={() => void handleClearDefaultAssignee(rKey)} hitSlop={6}>
-                        <Ionicons name="close" size={12} color={theme.text3} />
-                      </Pressable>
-                    </View>
-                  ))}
-                </View>
-              )}
-
               {/* Composer Card (collapses once results arrive OR while actively loading so Stop button stays above the fold) */}
               {(hasResults || effectiveLoading) && !composerExpanded ? (
                 <Pressable
@@ -2176,7 +2197,7 @@ function TaskSplitModalInner({
                             setItems([]);
                             setHistory([]);
                             setYxPreviewState({});
-    setFieldMdMode({});
+                            setFieldMdMode({});
                             setProposal(prev => (prev ? { ...prev, items: [], rationale: '', warnings: [], codeInspected: false, inspectedRepos: [] } : prev));
                             if (task) {
                               SPLIT_DRAFTS.delete(task.id);
@@ -2204,372 +2225,565 @@ function TaskSplitModalInner({
                       </View>
                     </View>
                   )}
-                  {/* Role Locks */}
-                  {isReqMode && (
-                    <View style={{ gap: 6 }}>
-                      <View style={styles.rowBetween}>
-                        <Text style={[styles.lbl, { color: theme.text3 }]}>锁定端</Text>
-                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
-                          {lockedRoles.length > 0 && (
-                            <Pressable disabled={effectiveLoading} onPress={() => setLockedRoles([])} hitSlop={6}>
-                              <Text style={{ color: theme.text3, fontSize: 11.5 }}>自动判断</Text>
-                            </Pressable>
-                          )}
-                          <Pressable
-                            disabled={effectiveLoading}
-                            onPress={handleOpenManageRoles}
-                            hitSlop={6}
-                            style={{ flexDirection: 'row', alignItems: 'center', gap: 3 }}
-                          >
-                            <Ionicons name="options-outline" size={13} color={theme.accent} />
-                            <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>管理</Text>
-                          </Pressable>
-                        </View>
-                      </View>
-                      <View style={styles.chipWrap}>
-                        {activeRoleOptions.map(r => {
-                          const active = lockedRoles.includes(r.value);
-                          const dotColor = splitRoleToneColor(r.tone, theme.mode);
-                          return (
-                            <Pressable
-                              key={r.value}
-                              disabled={effectiveLoading}
-                              onPress={() => {
-                                Haptics.selectionAsync().catch(() => {});
-                                setLockedRoles(prev =>
-                                  prev.includes(r.value)
-                                    ? prev.filter(x => x !== r.value)
-                                    : [...prev, r.value],
-                                );
-                              }}
-                              style={[
-                                styles.selChip,
-                                {
-                                  flexDirection: 'row',
-                                  alignItems: 'center',
-                                  gap: 5,
-                                  backgroundColor: active ? `${dotColor}22` : theme.sub,
-                                  borderColor: active ? dotColor : theme.border,
-                                  opacity: effectiveLoading ? 0.45 : 1,
-                                },
-                              ]}
-                            >
-                              <View
-                                style={{
-                                  width: 6,
-                                  height: 6,
-                                  borderRadius: 3,
-                                  backgroundColor: dotColor,
-                                }}
-                              />
-                              <Text
-                                style={{
-                                  color: active ? dotColor : theme.text2,
-                                  fontSize: 12,
-                                  fontWeight: active ? '700' : '500',
-                                }}
-                              >
-                                {r.label}
-                              </Text>
-                            </Pressable>
-                          );
-                        })}
-                      </View>
-                    </View>
-                  )}
 
-                  {/* Engine / Station / Model Collapsible Strip */}
+                  {/* Collapsible 1-line Split Config Summary Bar */}
                   <Pressable
-                    onPress={() => setEngineOpen(v => !v)}
-                    style={[styles.collapseRow, { backgroundColor: theme.sub, borderColor: theme.border }]}
+                    disabled={effectiveLoading}
+                    onPress={() => {
+                      Haptics.selectionAsync().catch(() => {});
+                      setConfigOpen(v => !v);
+                    }}
+                    style={({ pressed }) => [
+                      styles.collapseRow,
+                      {
+                        backgroundColor: configNeedsRepoWarn
+                          ? theme.warnSoft
+                          : configOpen
+                            ? theme.accentSoft
+                            : theme.sub,
+                        borderColor: configNeedsRepoWarn
+                          ? theme.warnBorder
+                          : configOpen
+                            ? theme.accentBorder
+                            : theme.border,
+                        opacity: effectiveLoading ? 0.55 : pressed ? 0.85 : 1,
+                      },
+                    ]}
                   >
-                    <Ionicons name="hardware-chip-outline" size={14} color={theme.accent} />
-                    <Text style={{ flex: 1, color: theme.text2, fontSize: 12 }} numberOfLines={1}>
-                      {engineSummary}
+                    <Ionicons
+                      name="options-outline"
+                      size={14}
+                      color={configNeedsRepoWarn ? theme.warn : theme.accent}
+                    />
+                    <Text
+                      style={{
+                        flex: 1,
+                        color: configNeedsRepoWarn ? theme.warn : theme.text2,
+                        fontSize: 12,
+                        fontWeight: configOpen || configNeedsRepoWarn ? '600' : '500',
+                      }}
+                      numberOfLines={1}
+                    >
+                      拆单配置 · {configSummary}
                     </Text>
-                    <Ionicons name={engineOpen ? 'chevron-up' : 'chevron-down'} size={14} color={theme.text3} />
+                    <Text
+                      style={{
+                        color: configNeedsRepoWarn ? theme.warn : configOpen ? theme.accent : theme.text3,
+                        fontSize: 11.5,
+                        fontWeight: '600',
+                      }}
+                    >
+                      {configOpen ? '收起' : '展开'}
+                    </Text>
+                    <Ionicons
+                      name={configOpen ? 'chevron-up' : 'chevron-down'}
+                      size={13.5}
+                      color={configNeedsRepoWarn ? theme.warn : configOpen ? theme.accent : theme.text3}
+                    />
                   </Pressable>
 
-                  {engineOpen && (
-                    <View style={[styles.subPanel, { backgroundColor: theme.sub, borderColor: theme.border }]}>
-                      <Text style={[styles.lbl, { color: theme.text3 }]}>智能体工位</Text>
-                      <View style={styles.chipWrap}>
-                        <Pressable
-                          onPress={() => {
-                            setStation('');
-                            setSubAgent('');
-                            setModel('');
-                          }}
-                          style={[
-                            styles.selChip,
-                            {
-                              backgroundColor: !station ? theme.accentSoft : theme.card,
-                              borderColor: !station ? theme.accent : theme.border,
-                            },
-                          ]}
-                        >
-                          <Text style={{ color: !station ? theme.accent : theme.text2, fontSize: 12, fontWeight: '600' }}>
-                            自动默认
-                          </Text>
-                        </Pressable>
-                        {readyStations.map(st => {
-                          const active = station === st.id;
-                          return (
-                            <Pressable
-                              key={st.id}
-                              onPress={() => {
-                                setStation(st.id);
-                                setSubAgent('');
-                                setModel(st.defaultModel || '');
-                              }}
-                              style={[
-                                styles.selChip,
-                                {
-                                  backgroundColor: active ? theme.accentSoft : theme.card,
-                                  borderColor: active ? theme.accent : theme.border,
-                                },
-                              ]}
-                            >
-                              <Text style={{ color: active ? theme.accent : theme.text2, fontSize: 12, fontWeight: '600' }}>
-                                {st.name || st.id}
-                              </Text>
-                            </Pressable>
-                          );
-                        })}
-                      </View>
-
-                      {subAgents.length > 0 && (
-                        <>
-                          <Text style={[styles.lbl, { color: theme.text3, marginTop: 4 }]}>子智能体</Text>
+                  {/* Expanded Secondary Split Configuration Drawer */}
+                  {configOpen && (
+                    <View
+                      style={[
+                        styles.configDrawer,
+                        { backgroundColor: theme.sub, borderColor: theme.border },
+                      ]}
+                    >
+                      {/* Role Locks */}
+                      {isReqMode && (
+                        <View style={{ gap: 6 }}>
+                          <View style={styles.rowBetween}>
+                            <Text style={[styles.lbl, { color: theme.text3 }]}>锁定端</Text>
+                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                              {lockedRoles.length > 0 && (
+                                <Pressable disabled={effectiveLoading} onPress={() => setLockedRoles([])} hitSlop={6}>
+                                  <Text style={{ color: theme.text3, fontSize: 11.5 }}>自动判断</Text>
+                                </Pressable>
+                              )}
+                              <Pressable
+                                disabled={effectiveLoading}
+                                onPress={handleOpenManageRoles}
+                                hitSlop={6}
+                                style={{ flexDirection: 'row', alignItems: 'center', gap: 3 }}
+                              >
+                                <Ionicons name="options-outline" size={13} color={theme.accent} />
+                                <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>管理</Text>
+                              </Pressable>
+                            </View>
+                          </View>
                           <View style={styles.chipWrap}>
-                            {subAgents.map(sa => {
-                              const active = subAgent === sa.id;
+                            {activeRoleOptions.map(r => {
+                              const active = lockedRoles.includes(r.value);
+                              const dotColor = splitRoleToneColor(r.tone, theme.mode);
                               return (
                                 <Pressable
-                                  key={sa.id}
+                                  key={r.value}
+                                  disabled={effectiveLoading}
                                   onPress={() => {
-                                    setSubAgent(sa.id);
-                                    if (sa.defaultModel) setModel(sa.defaultModel);
+                                    Haptics.selectionAsync().catch(() => {});
+                                    setLockedRoles(prev =>
+                                      prev.includes(r.value)
+                                        ? prev.filter(x => x !== r.value)
+                                        : [...prev, r.value],
+                                    );
                                   }}
                                   style={[
                                     styles.selChip,
                                     {
-                                      backgroundColor: active ? theme.accentSoft : theme.card,
-                                      borderColor: active ? theme.accent : theme.border,
+                                      flexDirection: 'row',
+                                      alignItems: 'center',
+                                      gap: 5,
+                                      backgroundColor: active ? `${dotColor}22` : theme.card,
+                                      borderColor: active ? dotColor : theme.border,
+                                      opacity: effectiveLoading ? 0.45 : 1,
                                     },
                                   ]}
                                 >
-                                  <Text style={{ color: active ? theme.accent : theme.text2, fontSize: 12 }}>
-                                    {sa.name}
+                                  <View
+                                    style={{
+                                      width: 6,
+                                      height: 6,
+                                      borderRadius: 3,
+                                      backgroundColor: dotColor,
+                                    }}
+                                  />
+                                  <Text
+                                    style={{
+                                      color: active ? dotColor : theme.text2,
+                                      fontSize: 12,
+                                      fontWeight: active ? '700' : '500',
+                                    }}
+                                  >
+                                    {r.label}
                                   </Text>
                                 </Pressable>
                               );
                             })}
                           </View>
-                        </>
-                      )}
-
-                      <Text style={[styles.lbl, { color: theme.text3, marginTop: 4 }]}>模型（留空跟工位默认）</Text>
-                      {modelOptions.length > 0 && (
-                        <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-                          <View style={{ flexDirection: 'row', gap: 6, paddingVertical: 2 }}>
-                            {modelOptions.slice(0, 10).map(m => {
-                              const active = model === m;
-                              return (
-                                <Pressable
-                                  key={m}
-                                  onPress={() => setModel(active ? '' : m)}
-                                  style={[
-                                    styles.selChip,
-                                    {
-                                      backgroundColor: active ? theme.accentSoft : theme.card,
-                                      borderColor: active ? theme.accent : theme.border,
-                                    },
-                                  ]}
-                                >
-                                  <Text style={{ color: active ? theme.accent : theme.text2, fontSize: 11.5 }}>{m}</Text>
-                                </Pressable>
-                              );
-                            })}
-                          </View>
-                        </ScrollView>
-                      )}
-                      <TextInput
-                        style={[styles.smInput, { backgroundColor: theme.card, borderColor: theme.border, color: theme.text1 }]}
-                        value={model}
-                        onChangeText={setModel}
-                        placeholder={modelOptions[0] || '输入模型名（可选）'}
-                        placeholderTextColor={theme.text3}
-                        autoCapitalize="none"
-                      />
-
-                      {showEffort && (
-                        <>
-                          <Text style={[styles.lbl, { color: theme.text3, marginTop: 4 }]}>思考深度</Text>
-                          <View style={styles.chipWrap}>
-                            {(
-                              [
-                                ['', '默认'],
-                                ['low', '低'],
-                                ['medium', '中'],
-                                ['high', '高'],
-                              ] as Array<[string, string]>
-                            ).map(([v, l]) => {
-                              const active = effort === v;
-                              return (
-                                <Pressable
-                                  key={v || 'def'}
-                                  onPress={() => setEffort(v)}
-                                  style={[
-                                    styles.selChip,
-                                    {
-                                      backgroundColor: active ? theme.accentSoft : theme.card,
-                                      borderColor: active ? theme.accent : theme.border,
-                                    },
-                                  ]}
-                                >
-                                  <Text style={{ color: active ? theme.accent : theme.text2, fontSize: 12 }}>{l}</Text>
-                                </Pressable>
-                              );
-                            })}
-                          </View>
-                        </>
-                      )}
-                    </View>
-                  )}
-
-                  {/* Read-only Code Inspection Toggle + Mandatory Repo Picker */}
-                  {hasRepos && (
-                    <View style={{ gap: 6 }}>
-                      <View style={styles.rowBetween}>
-                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                          <Ionicons name="code-slash-outline" size={14} color={theme.accent} />
-                          <Text style={{ color: theme.text1, fontSize: 13, fontWeight: '600' }}>读代码查证</Text>
                         </View>
-                        <GlassSwitch
-                          theme={theme}
-                          value={inspectCode}
-                          disabled={effectiveLoading}
-                          onValueChange={v => {
-                            setInspectCode(v);
-                            if (v && !codeInspectReady) setRepoPickerOpen(true);
-                          }}
-                        />
+                      )}
+
+                      {/* Saved Default Assignees */}
+                      {isReqMode && savedDefaults.length > 0 && (
+                        <View style={{ gap: 6 }}>
+                          <Text style={[styles.lbl, { color: theme.text3 }]}>默认负责人</Text>
+                          <View style={styles.chipWrap}>
+                            {savedDefaults.map(([rKey, a]) => (
+                              <View
+                                key={rKey}
+                                style={[
+                                  styles.miniTag,
+                                  {
+                                    backgroundColor: theme.card,
+                                    borderWidth: StyleSheet.hairlineWidth,
+                                    borderColor: theme.border,
+                                  },
+                                ]}
+                              >
+                                <Text style={{ color: theme.text2, fontSize: 11.5 }}>
+                                  {splitRoleMeta(rKey, activeRoleOptions).label}
+                                </Text>
+                                <Ionicons name="arrow-forward" size={11} color={theme.text3} />
+                                <Text style={{ color: theme.text1, fontSize: 11.5, fontWeight: '600' }}>
+                                  {a.name || a.id}
+                                </Text>
+                                <Pressable onPress={() => void handleClearDefaultAssignee(rKey)} hitSlop={6}>
+                                  <Ionicons name="close" size={12} color={theme.text3} />
+                                </Pressable>
+                              </View>
+                            ))}
+                          </View>
+                        </View>
+                      )}
+
+                      {/* Engine / Station / Model Collapsible Strip */}
+                      <View style={{ gap: 6 }}>
+                        <Pressable
+                          onPress={() => setEngineOpen(v => !v)}
+                          style={[styles.collapseRow, { backgroundColor: theme.card, borderColor: theme.border }]}
+                        >
+                          <Ionicons name="hardware-chip-outline" size={14} color={theme.accent} />
+                          <Text style={{ flex: 1, color: theme.text2, fontSize: 12 }} numberOfLines={1}>
+                            工位 · {engineSummary}
+                          </Text>
+                          <Ionicons name={engineOpen ? 'chevron-up' : 'chevron-down'} size={14} color={theme.text3} />
+                        </Pressable>
+
+                        {engineOpen && (
+                          <View style={[styles.subPanel, { backgroundColor: theme.card, borderColor: theme.border }]}>
+                            <Text style={[styles.lbl, { color: theme.text3 }]}>智能体工位</Text>
+                            <View style={styles.chipWrap}>
+                              <Pressable
+                                onPress={() => {
+                                  setStation('');
+                                  setSubAgent('');
+                                  setModel('');
+                                }}
+                                style={[
+                                  styles.selChip,
+                                  {
+                                    backgroundColor: !station ? theme.accentSoft : theme.sub,
+                                    borderColor: !station ? theme.accent : theme.border,
+                                  },
+                                ]}
+                              >
+                                <Text style={{ color: !station ? theme.accent : theme.text2, fontSize: 12, fontWeight: '600' }}>
+                                  自动默认
+                                </Text>
+                              </Pressable>
+                              {readyStations.map(st => {
+                                const active = station === st.id;
+                                return (
+                                  <Pressable
+                                    key={st.id}
+                                    onPress={() => {
+                                      setStation(st.id);
+                                      setSubAgent('');
+                                      setModel(st.defaultModel || '');
+                                    }}
+                                    style={[
+                                      styles.selChip,
+                                      {
+                                        backgroundColor: active ? theme.accentSoft : theme.sub,
+                                        borderColor: active ? theme.accent : theme.border,
+                                      },
+                                    ]}
+                                  >
+                                    <Text style={{ color: active ? theme.accent : theme.text2, fontSize: 12, fontWeight: '600' }}>
+                                      {st.name || st.id}
+                                    </Text>
+                                  </Pressable>
+                                );
+                              })}
+                            </View>
+
+                            {subAgents.length > 0 && (
+                              <>
+                                <Text style={[styles.lbl, { color: theme.text3, marginTop: 4 }]}>子智能体</Text>
+                                <View style={styles.chipWrap}>
+                                  {subAgents.map(sa => {
+                                    const active = subAgent === sa.id;
+                                    return (
+                                      <Pressable
+                                        key={sa.id}
+                                        onPress={() => {
+                                          setSubAgent(sa.id);
+                                          if (sa.defaultModel) setModel(sa.defaultModel);
+                                        }}
+                                        style={[
+                                          styles.selChip,
+                                          {
+                                            backgroundColor: active ? theme.accentSoft : theme.sub,
+                                            borderColor: active ? theme.accent : theme.border,
+                                          },
+                                        ]}
+                                      >
+                                        <Text style={{ color: active ? theme.accent : theme.text2, fontSize: 12 }}>
+                                          {sa.name}
+                                        </Text>
+                                      </Pressable>
+                                    );
+                                  })}
+                                </View>
+                              </>
+                            )}
+
+                            <Text style={[styles.lbl, { color: theme.text3, marginTop: 4 }]}>模型（留空跟工位默认）</Text>
+                            {modelOptions.length > 0 && (
+                              <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+                                <View style={{ flexDirection: 'row', gap: 6, paddingVertical: 2 }}>
+                                  {modelOptions.slice(0, 10).map(m => {
+                                    const active = model === m;
+                                    return (
+                                      <Pressable
+                                        key={m}
+                                        onPress={() => setModel(active ? '' : m)}
+                                        style={[
+                                          styles.selChip,
+                                          {
+                                            backgroundColor: active ? theme.accentSoft : theme.sub,
+                                            borderColor: active ? theme.accent : theme.border,
+                                          },
+                                        ]}
+                                      >
+                                        <Text style={{ color: active ? theme.accent : theme.text2, fontSize: 11.5 }}>{m}</Text>
+                                      </Pressable>
+                                    );
+                                  })}
+                                </View>
+                              </ScrollView>
+                            )}
+                            <TextInput
+                              style={[styles.smInput, { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 }]}
+                              value={model}
+                              onChangeText={setModel}
+                              placeholder={modelOptions[0] || '输入模型名（可选）'}
+                              placeholderTextColor={theme.text3}
+                              autoCapitalize="none"
+                            />
+
+                            {showEffort && (
+                              <>
+                                <Text style={[styles.lbl, { color: theme.text3, marginTop: 4 }]}>思考深度</Text>
+                                <View style={styles.chipWrap}>
+                                  {(
+                                    [
+                                      ['', '默认'],
+                                      ['low', '低'],
+                                      ['medium', '中'],
+                                      ['high', '高'],
+                                    ] as Array<[string, string]>
+                                  ).map(([v, l]) => {
+                                    const active = effort === v;
+                                    return (
+                                      <Pressable
+                                        key={v || 'def'}
+                                        onPress={() => setEffort(v)}
+                                        style={[
+                                          styles.selChip,
+                                          {
+                                            backgroundColor: active ? theme.accentSoft : theme.sub,
+                                            borderColor: active ? theme.accent : theme.border,
+                                          },
+                                        ]}
+                                      >
+                                        <Text style={{ color: active ? theme.accent : theme.text2, fontSize: 12 }}>{l}</Text>
+                                      </Pressable>
+                                    );
+                                  })}
+                                </View>
+                              </>
+                            )}
+                          </View>
+                        )}
                       </View>
 
-                      {inspectCode && (
-                        <Pressable
-                          onPress={() => setRepoPickerOpen(v => !v)}
-                          style={[
-                            styles.collapseRow,
-                            {
-                              backgroundColor: codeInspectReady ? theme.accentSoft : theme.warnSoft,
-                              borderColor: codeInspectReady ? theme.accentBorder : theme.warnBorder,
-                            },
-                          ]}
-                        >
-                          <Text
-                            style={{
-                              flex: 1,
-                              color: codeInspectReady ? theme.accent : theme.warn,
-                              fontSize: 12,
-                              fontWeight: '600',
-                            }}
-                            numberOfLines={1}
-                          >
-                            {codeInspectMode === 'auto'
-                              ? '✦ AI 自动识别仓库'
-                              : selectedRepoNames.length > 0
-                                ? `已选 ${selectedRepoNames.length} 仓：${selectedRepoNames.slice(0, 2).join('、')}${
-                                    selectedRepoNames.length > 2 ? ' 等' : ''
-                                  }`
-                                : '选择查证仓库或「AI 自动识别」（必选）'}
-                          </Text>
-                          <Ionicons
-                            name={repoPickerOpen ? 'chevron-up' : 'chevron-down'}
-                            size={14}
-                            color={codeInspectReady ? theme.accent : theme.warn}
-                          />
-                        </Pressable>
-                      )}
-
-                      {inspectCode && repoPickerOpen && (
-                        <View style={[styles.subPanel, { backgroundColor: theme.sub, borderColor: theme.border }]}>
-                          <View style={{ flexDirection: 'row', gap: 6, alignItems: 'center' }}>
-                            <Pressable
-                              onPress={() => {
-                                setCodeInspectMode('auto');
-                                setRepoPickerOpen(false);
+                      {/* Read-only Code Inspection Toggle + Mandatory Repo Picker */}
+                      {hasRepos && (
+                        <View style={{ gap: 6 }}>
+                          <View style={styles.rowBetween}>
+                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                              <Ionicons name="code-slash-outline" size={14} color={theme.accent} />
+                              <Text style={{ color: theme.text1, fontSize: 13, fontWeight: '600' }}>读代码查证</Text>
+                            </View>
+                            <GlassSwitch
+                              theme={theme}
+                              value={inspectCode}
+                              disabled={effectiveLoading}
+                              onValueChange={v => {
+                                setInspectCode(v);
+                                if (v && !codeInspectReady) setRepoPickerOpen(true);
                               }}
+                            />
+                          </View>
+
+                          {inspectCode && (
+                            <Pressable
+                              onPress={() => setRepoPickerOpen(v => !v)}
                               style={[
-                                styles.selChip,
+                                styles.collapseRow,
                                 {
-                                  backgroundColor: codeInspectMode === 'auto' ? theme.accent : theme.card,
-                                  borderColor: codeInspectMode === 'auto' ? theme.accent : theme.border,
+                                  backgroundColor: codeInspectReady ? theme.accentSoft : theme.warnSoft,
+                                  borderColor: codeInspectReady ? theme.accentBorder : theme.warnBorder,
                                 },
                               ]}
                             >
                               <Text
                                 style={{
-                                  color: codeInspectMode === 'auto' ? theme.accentFg : theme.text1,
+                                  flex: 1,
+                                  color: codeInspectReady ? theme.accent : theme.warn,
                                   fontSize: 12,
-                                  fontWeight: '700',
+                                  fontWeight: '600',
                                 }}
+                                numberOfLines={1}
                               >
-                                ✦ AI 自动识别
+                                {codeInspectMode === 'auto'
+                                  ? '✦ AI 自动识别仓库'
+                                  : selectedRepoNames.length > 0
+                                    ? `已选 ${selectedRepoNames.length} 仓：${selectedRepoNames.slice(0, 2).join('、')}${
+                                        selectedRepoNames.length > 2 ? ' 等' : ''
+                                      }`
+                                    : '选择查证仓库或「AI 自动识别」（必选）'}
                               </Text>
+                              <Ionicons
+                                name={repoPickerOpen ? 'chevron-up' : 'chevron-down'}
+                                size={14}
+                                color={codeInspectReady ? theme.accent : theme.warn}
+                              />
                             </Pressable>
+                          )}
+
+                          {inspectCode && repoPickerOpen && (
+                            <View style={[styles.subPanel, { backgroundColor: theme.card, borderColor: theme.border }]}>
+                              <View style={{ flexDirection: 'row', gap: 6, alignItems: 'center' }}>
+                                <Pressable
+                                  onPress={() => {
+                                    setCodeInspectMode('auto');
+                                    setRepoPickerOpen(false);
+                                  }}
+                                  style={[
+                                    styles.selChip,
+                                    {
+                                      backgroundColor: codeInspectMode === 'auto' ? theme.accent : theme.sub,
+                                      borderColor: codeInspectMode === 'auto' ? theme.accent : theme.border,
+                                    },
+                                  ]}
+                                >
+                                  <Text
+                                    style={{
+                                      color: codeInspectMode === 'auto' ? theme.accentFg : theme.text1,
+                                      fontSize: 12,
+                                      fontWeight: '700',
+                                    }}
+                                  >
+                                    ✦ AI 自动识别
+                                  </Text>
+                                </Pressable>
+                                <TextInput
+                                  style={[
+                                    styles.smInput,
+                                    { flex: 1, backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 },
+                                  ]}
+                                  value={repoSearch}
+                                  onChangeText={setRepoSearch}
+                                  placeholder="筛选仓库（可多选）"
+                                  placeholderTextColor={theme.text3}
+                                />
+                              </View>
+                              <View style={styles.chipWrap}>
+                                {filteredRepos.map(c => {
+                                  const active =
+                                    codeInspectMode === 'repos' &&
+                                    repoPaths.some(p => p.toLowerCase() === c.path.toLowerCase());
+                                  return (
+                                    <Pressable
+                                      key={c.path}
+                                      onPress={() => {
+                                        const wasRepos = codeInspectMode === 'repos';
+                                        setCodeInspectMode('repos');
+                                        setRepoPaths(prev => {
+                                          const exists = prev.some(p => p.toLowerCase() === c.path.toLowerCase());
+                                          if (!wasRepos) {
+                                            return exists ? prev : [...prev, c.path];
+                                          }
+                                          return exists
+                                            ? prev.filter(p => p.toLowerCase() !== c.path.toLowerCase())
+                                            : [...prev, c.path];
+                                        });
+                                      }}
+                                      style={[
+                                        styles.selChip,
+                                        {
+                                          backgroundColor: active ? theme.accentSoft : theme.sub,
+                                          borderColor: active ? theme.accent : theme.border,
+                                        },
+                                      ]}
+                                    >
+                                      <Text style={{ color: active ? theme.accent : theme.text2, fontSize: 12 }}>
+                                        {active ? '✓ ' : ''}
+                                        {c.label}
+                                        {c.excludeFromSplit ? '（已排除）' : ''}
+                                      </Text>
+                                    </Pressable>
+                                  );
+                                })}
+                              </View>
+                            </View>
+                          )}
+                        </View>
+                      )}
+
+                      {/* Project Rules & Member Profiles Tools */}
+                      <View style={{ gap: 8 }}>
+                        <View style={styles.chipWrap}>
+                          <Pressable
+                            disabled={effectiveLoading}
+                            onPress={() => setRulesOpen(v => !v)}
+                            style={[
+                              styles.smallAction,
+                              {
+                                backgroundColor: rulesOpen ? theme.accentSoft : theme.card,
+                                borderColor: rulesOpen ? theme.accentBorder : theme.border,
+                                opacity: effectiveLoading ? 0.45 : 1,
+                              },
+                            ]}
+                          >
+                            {Boolean(projectRulesDraft.trim()) && (
+                              <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: theme.ok }} />
+                            )}
+                            <Ionicons
+                              name="book-outline"
+                              size={12.5}
+                              color={rulesOpen ? theme.accent : theme.text2}
+                            />
+                            <Text style={{ color: rulesOpen ? theme.accent : theme.text2, fontSize: 11.5, fontWeight: '600' }}>
+                              分工规则
+                            </Text>
+                          </Pressable>
+                          <Pressable
+                            disabled={effectiveLoading}
+                            onPress={handleOpenManageMembers}
+                            style={[
+                              styles.smallAction,
+                              {
+                                backgroundColor: activeMemberProfiles.length > 0 ? theme.accentSoft : theme.card,
+                                borderColor: activeMemberProfiles.length > 0 ? theme.accentBorder : theme.border,
+                                opacity: effectiveLoading ? 0.45 : 1,
+                              },
+                            ]}
+                          >
+                            {activeMemberProfiles.length > 0 && (
+                              <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: theme.ok }} />
+                            )}
+                            <Ionicons
+                              name="people-outline"
+                              size={12.5}
+                              color={activeMemberProfiles.length > 0 ? theme.accent : theme.text2}
+                            />
+                            <Text
+                              style={{
+                                color: activeMemberProfiles.length > 0 ? theme.accent : theme.text2,
+                                fontSize: 11.5,
+                                fontWeight: '600',
+                              }}
+                            >
+                              成员分工{activeMemberProfiles.length > 0 ? ` ${activeMemberProfiles.length}` : ''}
+                            </Text>
+                          </Pressable>
+                        </View>
+
+                        {/* Project Rules Editor Drawer */}
+                        {rulesOpen && (
+                          <View style={[styles.subPanel, { backgroundColor: theme.card, borderColor: theme.border }]}>
+                            <View style={styles.rowBetween}>
+                              <Text style={[styles.lbl, { color: theme.text2 }]}>
+                                项目分工规则（{proposal?.yunxiaoProjectName || task.sourceProject || '全局'}）
+                              </Text>
+                              <Pressable
+                                disabled={savingRules}
+                                onPress={() => void handleSaveRules()}
+                                style={[styles.smallAction, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}
+                              >
+                                <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '700' }}>
+                                  {savingRules ? '保存中…' : '保存规则'}
+                                </Text>
+                              </Pressable>
+                            </View>
                             <TextInput
                               style={[
-                                styles.smInput,
-                                { flex: 1, backgroundColor: theme.card, borderColor: theme.border, color: theme.text1 },
+                                styles.promptInput,
+                                { minHeight: 68, backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 },
                               ]}
-                              value={repoSearch}
-                              onChangeText={setRepoSearch}
-                              placeholder="筛选仓库（可多选）"
+                              value={projectRulesDraft}
+                              onChangeText={setProjectRulesDraft}
+                              multiline
+                              placeholder="例：纯服务端透传不拆 APP；bffoona 归自己"
                               placeholderTextColor={theme.text3}
                             />
                           </View>
-                          <View style={styles.chipWrap}>
-                            {filteredRepos.map(c => {
-                              const active =
-                                codeInspectMode === 'repos' &&
-                                repoPaths.some(p => p.toLowerCase() === c.path.toLowerCase());
-                              return (
-                                <Pressable
-                                  key={c.path}
-                                  onPress={() => {
-                                    const wasRepos = codeInspectMode === 'repos';
-                                    setCodeInspectMode('repos');
-                                    setRepoPaths(prev => {
-                                      const exists = prev.some(p => p.toLowerCase() === c.path.toLowerCase());
-                                      if (!wasRepos) {
-                                        return exists ? prev : [...prev, c.path];
-                                      }
-                                      return exists
-                                        ? prev.filter(p => p.toLowerCase() !== c.path.toLowerCase())
-                                        : [...prev, c.path];
-                                    });
-                                  }}
-                                  style={[
-                                    styles.selChip,
-                                    {
-                                      backgroundColor: active ? theme.accentSoft : theme.card,
-                                      borderColor: active ? theme.accent : theme.border,
-                                    },
-                                  ]}
-                                >
-                                  <Text style={{ color: active ? theme.accent : theme.text2, fontSize: 12 }}>
-                                    {active ? '✓ ' : ''}
-                                    {c.label}
-                                    {c.excludeFromSplit ? '（已排除）' : ''}
-                                  </Text>
-                                </Pressable>
-                              );
-                            })}
-                          </View>
-                        </View>
-                      )}
+                        )}
+                      </View>
                     </View>
                   )}
 
@@ -2672,112 +2886,25 @@ function TaskSplitModalInner({
                     </View>
                   )}
 
-                  {/* Project Rules Editor Drawer */}
-                  {rulesOpen && (
-                    <View style={[styles.subPanel, { backgroundColor: theme.sub, borderColor: theme.border }]}>
-                      <View style={styles.rowBetween}>
-                        <Text style={[styles.lbl, { color: theme.text2 }]}>
-                          项目分工规则（{proposal?.yunxiaoProjectName || task.sourceProject || '全局'}）
-                        </Text>
-                        <Pressable
-                          disabled={savingRules}
-                          onPress={() => void handleSaveRules()}
-                          style={[styles.smallAction, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}
-                        >
-                          <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '700' }}>
-                            {savingRules ? '保存中…' : '保存规则'}
-                          </Text>
-                        </Pressable>
-                      </View>
-                      <TextInput
-                        style={[
-                          styles.promptInput,
-                          { minHeight: 68, backgroundColor: theme.card, borderColor: theme.border, color: theme.text1 },
-                        ]}
-                        value={projectRulesDraft}
-                        onChangeText={setProjectRulesDraft}
-                        multiline
-                        placeholder="例：纯服务端透传不拆 APP；bffoona 归自己"
-                        placeholderTextColor={theme.text3}
-                      />
-                    </View>
-                  )}
-
-                  {/* Utility Tools Row */}
+                  {/* Slim Core Utility Row: Attach Image + More Actions */}
                   <View style={styles.rowBetween}>
-                    <View style={{ flexDirection: 'row', gap: 6, flex: 1, flexWrap: 'wrap' }}>
-                      <Pressable
-                        disabled={effectiveLoading || uploadingImg}
-                        onPress={() => void handleAttachPhoto()}
-                        style={[
-                          styles.smallAction,
-                          {
-                            backgroundColor: theme.sub,
-                            borderColor: theme.border,
-                            opacity: effectiveLoading || uploadingImg ? 0.45 : 1,
-                          },
-                        ]}
-                      >
-                        <Ionicons name="image-outline" size={13} color={theme.text2} />
-                        <Text style={{ color: theme.text2, fontSize: 11.5, fontWeight: '600' }}>
-                          {uploadingImg ? '上传中…' : '附图'}
-                        </Text>
-                      </Pressable>
-                      <Pressable
-                        disabled={effectiveLoading}
-                        onPress={() => setRulesOpen(v => !v)}
-                        style={[
-                          styles.smallAction,
-                          {
-                            backgroundColor: rulesOpen ? theme.accentSoft : theme.sub,
-                            borderColor: rulesOpen ? theme.accentBorder : theme.border,
-                            opacity: effectiveLoading ? 0.45 : 1,
-                          },
-                        ]}
-                      >
-                        {Boolean(projectRulesDraft.trim()) && (
-                          <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: theme.ok }} />
-                        )}
-                        <Ionicons
-                          name="book-outline"
-                          size={12.5}
-                          color={rulesOpen ? theme.accent : theme.text2}
-                        />
-                        <Text style={{ color: rulesOpen ? theme.accent : theme.text2, fontSize: 11.5, fontWeight: '600' }}>
-                          分工规则
-                        </Text>
-                      </Pressable>
-                      <Pressable
-                        disabled={effectiveLoading}
-                        onPress={handleOpenManageMembers}
-                        style={[
-                          styles.smallAction,
-                          {
-                            backgroundColor: activeMemberProfiles.length > 0 ? theme.accentSoft : theme.sub,
-                            borderColor: activeMemberProfiles.length > 0 ? theme.accentBorder : theme.border,
-                            opacity: effectiveLoading ? 0.45 : 1,
-                          },
-                        ]}
-                      >
-                        {activeMemberProfiles.length > 0 && (
-                          <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: theme.ok }} />
-                        )}
-                        <Ionicons
-                          name="people-outline"
-                          size={12.5}
-                          color={activeMemberProfiles.length > 0 ? theme.accent : theme.text2}
-                        />
-                        <Text
-                          style={{
-                            color: activeMemberProfiles.length > 0 ? theme.accent : theme.text2,
-                            fontSize: 11.5,
-                            fontWeight: '600',
-                          }}
-                        >
-                          成员分工{activeMemberProfiles.length > 0 ? ` ${activeMemberProfiles.length}` : ''}
-                        </Text>
-                      </Pressable>
-                    </View>
+                    <Pressable
+                      disabled={effectiveLoading || uploadingImg}
+                      onPress={() => void handleAttachPhoto()}
+                      style={[
+                        styles.smallAction,
+                        {
+                          backgroundColor: theme.sub,
+                          borderColor: theme.border,
+                          opacity: effectiveLoading || uploadingImg ? 0.45 : 1,
+                        },
+                      ]}
+                    >
+                      <Ionicons name="image-outline" size={13} color={theme.text2} />
+                      <Text style={{ color: theme.text2, fontSize: 11.5, fontWeight: '600' }}>
+                        {uploadingImg ? '上传中…' : files.length > 0 ? `附图 (${files.length})` : '附图'}
+                      </Text>
+                    </Pressable>
 
                     <Pressable
                       disabled={effectiveLoading}
@@ -5325,6 +5452,12 @@ const styles = StyleSheet.create({
     borderRadius: RADIUS.md,
     borderWidth: StyleSheet.hairlineWidth,
     gap: 8,
+  },
+  configDrawer: {
+    padding: 11,
+    borderRadius: RADIUS.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    gap: 11,
   },
   smInput: {
     borderWidth: StyleSheet.hairlineWidth,

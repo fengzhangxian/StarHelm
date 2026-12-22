@@ -174,7 +174,7 @@ export function UpdateModal({
             },
           ]}
         >
-          <GlassSurface theme={theme} strong radius={RADIUS.xl} style={{ borderColor: theme.accentBorder }}>
+          <GlassSurface theme={theme} strong opaque radius={RADIUS.xl} style={{ borderColor: theme.accentBorder }}>
             <View style={styles.inner}>
               {/* Header */}
               <View style={styles.headRow}>

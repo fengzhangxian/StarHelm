@@ -162,8 +162,8 @@ export function HostSwitcherSheet({
     const displayName =
       resolvePeerHostName(h.hostId, syncSpace?.peers, h.hostName, syncSpace?.memberAliases) || h.hostName;
     const origHostName = member?.hostName?.trim() || '';
-    const origPrefix =
-      customAlias && origHostName && customAlias !== origHostName ? `原名 ${origHostName} · ` : '';
+    const origLabel =
+      customAlias && origHostName && customAlias !== origHostName ? `原名 ${origHostName}` : '';
     const isRenaming = renamingHostId === h.hostId;
     const canRename = Boolean(inSpace && onRenameMember && conn.state === 'connected');
 
@@ -185,9 +185,6 @@ export function HostSwitcherSheet({
       } else {
         subText = status.mobileConnectEnabled === false ? '离线 · 未开手机互联' : '离线';
       }
-    }
-    if (origPrefix) {
-      subText = `${origPrefix}${subText}`;
     }
 
     const dotBg = status.connectReachable
@@ -289,45 +286,66 @@ export function HostSwitcherSheet({
           <Text style={[styles.name, { color: theme.text1 }]} numberOfLines={1}>
             {displayName}
           </Text>
+          {origLabel ? (
+            <Text style={[styles.origSub, { color: theme.text3 }]} numberOfLines={1}>
+              {origLabel}
+            </Text>
+          ) : null}
           <Text
-            style={[styles.sub, { color: status.syncOnlyOnline ? theme.warn : theme.text3 }]}
+            style={[styles.sub, { color: status.syncOnlyOnline ? theme.warn : theme.text2 }]}
             numberOfLines={1}
           >
             {subText}
           </Text>
         </View>
-        {canRename ? (
-          <Pressable
-            hitSlop={8}
-            accessibilityLabel="改名"
-            onPress={e => {
-              e.stopPropagation?.();
-              Haptics.selectionAsync().catch(() => {});
-              setRenamingHostId(h.hostId);
-              setRenameDraft(customAlias);
-            }}
-            style={[
-              styles.renameTrigger,
-              { backgroundColor: theme.card },
-            ]}
-          >
-            <Text style={{ color: theme.text2, fontSize: 11, fontWeight: '600' }}>改名</Text>
-          </Pressable>
-        ) : null}
-        {isCur ? (
-          <Text style={[styles.tag, { color: theme.accent }]}>当前</Text>
-        ) : status.syncOnlyOnline ? (
-          <View
-            style={[
-              styles.syncOnlyBadge,
-              { backgroundColor: theme.warnSoft },
-            ]}
-          >
-            <Text style={[styles.syncOnlyBadgeText, { color: theme.warn }]}>仅同步</Text>
-          </View>
-        ) : inSpace && status.connectReachable && activeRuns > 0 ? (
-          <Text style={[styles.loadTag, { color: theme.text2 }]}>{activeRuns} 任务</Text>
-        ) : null}
+        <View style={styles.rightCluster}>
+          {canRename ? (
+            <Pressable
+              hitSlop={8}
+              accessibilityLabel="改名"
+              onPress={e => {
+                e.stopPropagation?.();
+                Haptics.selectionAsync().catch(() => {});
+                setRenamingHostId(h.hostId);
+                setRenameDraft(customAlias);
+              }}
+              style={[
+                styles.renameTrigger,
+                { backgroundColor: theme.card, borderColor: theme.border },
+              ]}
+            >
+              <Text style={{ color: theme.text2, fontSize: 11, fontWeight: '600' }}>改名</Text>
+            </Pressable>
+          ) : null}
+          {isCur ? (
+            <View
+              style={[
+                styles.statusBadge,
+                { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder },
+              ]}
+            >
+              <Text style={[styles.statusBadgeText, { color: theme.accent }]}>当前</Text>
+            </View>
+          ) : status.syncOnlyOnline ? (
+            <View
+              style={[
+                styles.statusBadge,
+                { backgroundColor: theme.warnSoft, borderColor: theme.warnBorder },
+              ]}
+            >
+              <Text style={[styles.statusBadgeText, { color: theme.warn }]}>仅同步</Text>
+            </View>
+          ) : inSpace && status.connectReachable && activeRuns > 0 ? (
+            <View
+              style={[
+                styles.statusBadge,
+                { backgroundColor: theme.card, borderColor: theme.border },
+              ]}
+            >
+              <Text style={[styles.statusBadgeText, { color: theme.text2 }]}>{activeRuns} 任务</Text>
+            </View>
+          ) : null}
+        </View>
       </Pressable>
     );
   };
@@ -457,24 +475,32 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
   },
   dot: { width: 8, height: 8, borderRadius: 4 },
-  info: { flex: 1 },
+  info: { flex: 1, minWidth: 0 },
   name: { fontSize: 15, fontWeight: '600' },
+  origSub: { fontSize: 11, marginTop: 1 },
   sub: { fontSize: 12, marginTop: 2 },
-  tag: { fontSize: 12, fontWeight: '600' },
-  loadTag: { fontSize: 11.5, fontWeight: '600' },
-  syncOnlyBadge: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: RADIUS.pill,
-    borderWidth: 0,
+  rightCluster: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
     flexShrink: 0,
   },
-  syncOnlyBadgeText: { fontSize: 10.5, fontWeight: '700' },
-  renameTrigger: {
-    paddingHorizontal: 10,
-    paddingVertical: 5,
+  statusBadge: {
+    minWidth: 48,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
     borderRadius: RADIUS.pill,
-    borderWidth: 0,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  statusBadgeText: { fontSize: 11, fontWeight: '700' },
+  renameTrigger: {
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
     flexShrink: 0,
   },
   renameCard: {

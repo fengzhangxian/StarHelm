@@ -39,6 +39,7 @@ export interface ThemePalette {
   glassBorder: string;
   glassHighlight: string;
   railBg: string;
+  modalBg: string;
   backdropOverlay: string;
   shadowColor: string;
   blurTint: 'dark' | 'light';
@@ -81,7 +82,7 @@ export const DARK_THEME: ThemePalette = {
   orb3: 'rgba(86, 180, 211, 0.13)',
   card: 'rgba(20, 23, 33, 0.66)',
   sub: 'rgba(255, 255, 255, 0.065)',
-  codeBg: 'rgba(138, 168, 255, 0.065)',
+  codeBg: 'rgba(138, 168, 255, 0.052)',
   codeText: '#BBD0FF',
   codeBlockBg: 'rgba(8, 11, 18, 0.78)',
   codeBlockText: '#D6DFEE',
@@ -96,7 +97,8 @@ export const DARK_THEME: ThemePalette = {
   glassBorder: 'rgba(255, 255, 255, 0.085)',
   glassHighlight: 'rgba(255, 255, 255, 0.14)',
   railBg: 'rgba(17, 21, 32, 0.64)',
-  backdropOverlay: 'rgba(4, 7, 15, 0.46)',
+  modalBg: '#151925',
+  backdropOverlay: 'rgba(4, 7, 15, 0.66)',
   shadowColor: '#000000',
   blurTint: 'dark',
   blurIntensity: 28,
@@ -144,7 +146,7 @@ const MIDNIGHT_EMERALD: ThemePalette = {
   orb3: 'rgba(110, 231, 183, 0.13)',
   card: 'rgba(13, 27, 23, 0.66)',
   sub: 'rgba(205, 255, 236, 0.065)',
-  codeBg: 'rgba(110, 231, 183, 0.062)',
+  codeBg: 'rgba(110, 231, 183, 0.05)',
   codeText: '#A4E8CF',
   codeBlockBg: 'rgba(5, 14, 11, 0.80)',
   codeBlockText: '#CDEEE2',
@@ -159,7 +161,8 @@ const MIDNIGHT_EMERALD: ThemePalette = {
   glassBorder: 'rgba(167, 243, 208, 0.09)',
   glassHighlight: 'rgba(167, 243, 208, 0.15)',
   railBg: 'rgba(11, 24, 20, 0.65)',
-  backdropOverlay: 'rgba(3, 10, 8, 0.48)',
+  modalBg: '#0E1E19',
+  backdropOverlay: 'rgba(3, 10, 8, 0.66)',
   shadowColor: '#000000',
   blurTint: 'dark',
   blurIntensity: 28,
@@ -207,7 +210,7 @@ const AMBER_NOIR: ThemePalette = {
   orb3: 'rgba(245, 208, 142, 0.12)',
   card: 'rgba(28, 23, 19, 0.66)',
   sub: 'rgba(255, 236, 209, 0.065)',
-  codeBg: 'rgba(229, 169, 85, 0.068)',
+  codeBg: 'rgba(229, 169, 85, 0.054)',
   codeText: '#F0CFA0',
   codeBlockBg: 'rgba(12, 9, 7, 0.80)',
   codeBlockText: '#EBDEC9',
@@ -222,7 +225,8 @@ const AMBER_NOIR: ThemePalette = {
   glassBorder: 'rgba(255, 226, 184, 0.088)',
   glassHighlight: 'rgba(255, 226, 184, 0.145)',
   railBg: 'rgba(25, 20, 16, 0.66)',
-  backdropOverlay: 'rgba(10, 7, 4, 0.48)',
+  modalBg: '#1E1813',
+  backdropOverlay: 'rgba(10, 7, 4, 0.66)',
   shadowColor: '#000000',
   blurTint: 'dark',
   blurIntensity: 28,
@@ -270,7 +274,7 @@ const TOKYO_DUSK: ThemePalette = {
   orb3: 'rgba(232, 121, 180, 0.14)',
   card: 'rgba(24, 26, 44, 0.66)',
   sub: 'rgba(224, 218, 255, 0.07)',
-  codeBg: 'rgba(182, 164, 255, 0.068)',
+  codeBg: 'rgba(182, 164, 255, 0.054)',
   codeText: '#CFC6FF',
   codeBlockBg: 'rgba(10, 11, 22, 0.80)',
   codeBlockText: '#DDD8F8',
@@ -285,7 +289,8 @@ const TOKYO_DUSK: ThemePalette = {
   glassBorder: 'rgba(202, 192, 255, 0.095)',
   glassHighlight: 'rgba(202, 192, 255, 0.155)',
   railBg: 'rgba(20, 22, 39, 0.65)',
-  backdropOverlay: 'rgba(6, 7, 18, 0.47)',
+  modalBg: '#191B30',
+  backdropOverlay: 'rgba(6, 7, 18, 0.66)',
   shadowColor: '#000000',
   blurTint: 'dark',
   blurIntensity: 28,
@@ -334,7 +339,7 @@ const GRAPHITE_MONO: ThemePalette = {
   orb3: 'rgba(120, 126, 136, 0.09)',
   card: 'rgba(24, 25, 29, 0.68)',
   sub: 'rgba(255, 255, 255, 0.065)',
-  codeBg: 'rgba(255, 255, 255, 0.058)',
+  codeBg: 'rgba(255, 255, 255, 0.048)',
   codeText: '#D7DCE4',
   codeBlockBg: 'rgba(10, 11, 13, 0.82)',
   codeBlockText: '#DFE2E7',
@@ -349,7 +354,8 @@ const GRAPHITE_MONO: ThemePalette = {
   glassBorder: 'rgba(255, 255, 255, 0.082)',
   glassHighlight: 'rgba(255, 255, 255, 0.14)',
   railBg: 'rgba(22, 23, 27, 0.66)',
-  backdropOverlay: 'rgba(0, 0, 0, 0.48)',
+  modalBg: '#1B1D22',
+  backdropOverlay: 'rgba(0, 0, 0, 0.66)',
   shadowColor: '#000000',
   blurTint: 'dark',
   blurIntensity: 28,
@@ -398,7 +404,7 @@ export const LIGHT_THEME: ThemePalette = {
   orb3: 'rgba(56, 189, 248, 0.13)',
   card: 'rgba(255, 255, 255, 0.74)',
   sub: 'rgba(15, 23, 42, 0.05)',
-  codeBg: 'rgba(37, 99, 235, 0.055)',
+  codeBg: 'rgba(37, 99, 235, 0.045)',
   codeText: '#2A4A8A',
   codeBlockBg: 'rgba(15, 23, 42, 0.048)',
   codeBlockText: '#1E293B',
@@ -413,7 +419,8 @@ export const LIGHT_THEME: ThemePalette = {
   glassBorder: 'rgba(15, 23, 42, 0.15)',
   glassHighlight: 'rgba(255, 255, 255, 0.66)',
   railBg: 'rgba(255, 255, 255, 0.74)',
-  backdropOverlay: 'rgba(15, 23, 42, 0.38)',
+  modalBg: '#FFFFFF',
+  backdropOverlay: 'rgba(15, 23, 42, 0.48)',
   shadowColor: '#476499',
   blurTint: 'light',
   blurIntensity: 32,
@@ -462,7 +469,7 @@ const WARM_PAPER: ThemePalette = {
   orb3: 'rgba(166, 130, 96, 0.12)',
   card: 'rgba(253, 250, 244, 0.76)',
   sub: 'rgba(68, 49, 32, 0.058)',
-  codeBg: 'rgba(146, 92, 42, 0.06)',
+  codeBg: 'rgba(146, 92, 42, 0.048)',
   codeText: '#6F441E',
   codeBlockBg: 'rgba(68, 49, 32, 0.055)',
   codeBlockText: '#3A2B1F',
@@ -477,7 +484,8 @@ const WARM_PAPER: ThemePalette = {
   glassBorder: 'rgba(92, 69, 46, 0.16)',
   glassHighlight: 'rgba(255, 253, 248, 0.66)',
   railBg: 'rgba(252, 248, 240, 0.75)',
-  backdropOverlay: 'rgba(38, 28, 18, 0.39)',
+  modalBg: '#FFFDF8',
+  backdropOverlay: 'rgba(38, 28, 18, 0.48)',
   shadowColor: '#7C6248',
   blurTint: 'light',
   blurIntensity: 32,
@@ -526,7 +534,7 @@ const SAGE_MIST: ThemePalette = {
   orb3: 'rgba(110, 194, 174, 0.12)',
   card: 'rgba(249, 253, 251, 0.75)',
   sub: 'rgba(18, 56, 46, 0.055)',
-  codeBg: 'rgba(22, 118, 92, 0.058)',
+  codeBg: 'rgba(22, 118, 92, 0.046)',
   codeText: '#195848',
   codeBlockBg: 'rgba(18, 56, 46, 0.05)',
   codeBlockText: '#193B32',
@@ -541,7 +549,8 @@ const SAGE_MIST: ThemePalette = {
   glassBorder: 'rgba(24, 72, 58, 0.15)',
   glassHighlight: 'rgba(255, 255, 255, 0.66)',
   railBg: 'rgba(248, 252, 250, 0.74)',
-  backdropOverlay: 'rgba(12, 34, 28, 0.39)',
+  modalBg: '#FCFFFD',
+  backdropOverlay: 'rgba(12, 34, 28, 0.48)',
   shadowColor: '#3B6E60',
   blurTint: 'light',
   blurIntensity: 32,
@@ -600,6 +609,18 @@ interface MutedDarkSeed {
   mermaidSecondaryBg: string;
 }
 
+function rgbTripletToHex(rgb: string, fallback: string): string {
+  const parts = rgb.split(',').map(v => Number(v.trim()));
+  if (parts.length !== 3 || parts.some(n => !Number.isFinite(n))) return fallback;
+  return (
+    '#' +
+    parts
+      .map(n => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, '0'))
+      .join('')
+      .toUpperCase()
+  );
+}
+
 function createMutedDarkTheme(s: MutedDarkSeed): ThemePalette {
   return {
     id: s.id,
@@ -614,7 +635,7 @@ function createMutedDarkTheme(s: MutedDarkSeed): ThemePalette {
     orb3: `rgba(${s.orb3Rgb}, 0.08)`,
     card: `rgba(${s.surfaceRgb}, 0.68)`,
     sub: `rgba(${s.tintRgb}, 0.062)`,
-    codeBg: `rgba(${s.accentRgb}, 0.085)`,
+    codeBg: `rgba(${s.accentRgb}, 0.056)`,
     codeText: s.codeText,
     codeBlockBg: `rgba(${s.deepRgb}, 0.80)`,
     codeBlockText: s.text1,
@@ -629,7 +650,8 @@ function createMutedDarkTheme(s: MutedDarkSeed): ThemePalette {
     glassBorder: `rgba(${s.tintRgb}, 0.086)`,
     glassHighlight: `rgba(${s.tintRgb}, 0.14)`,
     railBg: `rgba(${s.surfaceRgb}, 0.66)`,
-    backdropOverlay: `rgba(${s.deepRgb}, 0.48)`,
+    modalBg: rgbTripletToHex(s.surfaceRgb, '#151925'),
+    backdropOverlay: `rgba(${s.deepRgb}, 0.66)`,
     shadowColor: '#000000',
     blurTint: 'dark',
     blurIntensity: 28,
@@ -705,7 +727,7 @@ function createMutedLightTheme(s: MutedLightSeed): ThemePalette {
     orb3: `rgba(${s.orb3Rgb}, 0.07)`,
     card: `rgba(${s.cardRgb}, 0.76)`,
     sub: `rgba(${s.inkRgb}, 0.052)`,
-    codeBg: `rgba(${s.accentRgb}, 0.068)`,
+    codeBg: `rgba(${s.accentRgb}, 0.048)`,
     codeText: s.codeText,
     codeBlockBg: `rgba(${s.inkRgb}, 0.048)`,
     codeBlockText: s.text1,
@@ -720,7 +742,8 @@ function createMutedLightTheme(s: MutedLightSeed): ThemePalette {
     glassBorder: `rgba(${s.inkRgb}, 0.15)`,
     glassHighlight: 'rgba(255, 255, 255, 0.66)',
     railBg: `rgba(${s.cardRgb}, 0.75)`,
-    backdropOverlay: `rgba(${s.inkRgb}, 0.38)`,
+    modalBg: rgbTripletToHex(s.cardRgb, '#FFFFFF'),
+    backdropOverlay: `rgba(${s.inkRgb}, 0.48)`,
     shadowColor: s.shadowColor,
     blurTint: 'light',
     blurIntensity: 32,

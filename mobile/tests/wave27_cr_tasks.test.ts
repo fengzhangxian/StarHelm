@@ -225,11 +225,12 @@ describe('Wave-27 P1 #5: CodeReviewDetailScreen cross-MR draft, dirtyRef & doubl
     assert.match(src, /const submitInFlightRef = useRef\(false\);/);
 
     // Verify item.id change useEffect clears saveTimerRef, increments both seq refs, and clears fileDiffLoading
-    const switchStart = src.indexOf('if (lastItemIdRef.current !== item.id) {');
+    const normSrc = src.replace(/\r\n/g, '\n');
+    const switchStart = normSrc.indexOf('if (lastItemIdRef.current !== item.id) {');
     assert.ok(switchStart >= 0, 'item.id switch branch must exist');
-    const switchEnd = src.indexOf('return;\n    }', switchStart);
+    const switchEnd = normSrc.indexOf('return;\n    }', switchStart);
     assert.ok(switchEnd > switchStart, 'item.id switch branch must be bounded');
-    const switchBody = src.slice(switchStart, switchEnd);
+    const switchBody = normSrc.slice(switchStart, switchEnd);
 
     assert.match(switchBody, /if \(saveTimerRef\.current\)/);
     assert.match(switchBody, /clearTimeout\(saveTimerRef\.current\)/);

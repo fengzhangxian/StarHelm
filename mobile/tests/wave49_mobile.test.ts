@@ -583,6 +583,7 @@ describe('Wave-49 Track 4.4: CodeReviewDetailScreen cross-MR modal reset & stale
     const fileDiffSeqRef = { current: 1 };
     const dirtyRef = { current: true };
     const submitInFlightRef = { current: true };
+    const toastTimerRef = { current: null as ReturnType<typeof setTimeout> | null };
 
     const runResetEffect = compileInContext<() => void>(
       resetCbSrc,
@@ -594,11 +595,14 @@ describe('Wave-49 Track 4.4: CodeReviewDetailScreen cross-MR modal reset & stale
         fileDiffSeqRef,
         dirtyRef,
         submitInFlightRef,
+        toastTimerRef,
         clearTimeout,
         setSummary: () => {},
         setFindings: () => {},
         setRepublishIds: () => {},
         setDescExpanded: () => {},
+        setCompactHeroExpanded: () => {},
+        setToastMsg: () => {},
         setSummaryMode: () => {},
         setSelectedFile: () => {},
         setFileDiffCache: () => {},
@@ -633,6 +637,7 @@ describe('Wave-49 Track 4.4: CodeReviewDetailScreen cross-MR modal reset & stale
       unmountCbSrc,
       {
         saveTimerRef,
+        toastTimerRef,
         draftSaveSeqRef,
         fileDiffSeqRef,
         submitInFlightRef,

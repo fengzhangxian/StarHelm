@@ -10,6 +10,7 @@ import {
   View,
 } from 'react-native';
 import * as Haptics from 'expo-haptics';
+import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons } from '@expo/vector-icons';
 import { BottomSheet } from '../components/BottomSheet';
 import { AutomationEditorModal } from '../components/AutomationEditorModal';
@@ -66,6 +67,12 @@ export interface AutomationsScreenProps {
 }
 
 type AutoTab = 'rules' | 'runs';
+
+function hexWithAlpha0(color: string): string {
+  const m = color.trim().match(/^#([0-9a-f]{6})$/i);
+  if (m) return `#${m[1]}00`;
+  return 'transparent';
+}
 
 const automationRuleKeyExtractor = (r: AutomationRule) => r.id;
 const automationRunKeyExtractor = (r: AutomationRun) => r.id;
@@ -856,71 +863,84 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
           {(() => {
             const clearableRuns = filteredRuns.filter(r => r.status !== 'running');
             if (rules.length === 0 && clearableRuns.length === 0) return null;
+            const hasClearBtn = Boolean(online && onClearRuns && clearableRuns.length > 0);
             return (
-              <View style={[styles.filterBar, { flexDirection: 'row', alignItems: 'center', gap: 8, paddingRight: 16 }]}>
-                <ScrollView
-                  horizontal
-                  showsHorizontalScrollIndicator={false}
-                  contentContainerStyle={styles.filterScroll}
-                  style={{ flex: 1 }}
-                >
-                  <Pressable
-                    hitSlop={6}
-                    onPress={() => {
-                      Haptics.selectionAsync().catch(() => {});
-                      setRunsRuleFilter('all');
-                    }}
-                    style={[
-                      styles.filterChip,
-                      {
-                        backgroundColor: runsRuleFilter === 'all' ? theme.accentSoft : theme.sub,
-                        borderColor: runsRuleFilter === 'all' ? theme.accent : theme.border,
-                      },
+              <View style={[styles.filterBar, { flexDirection: 'row', alignItems: 'center', gap: 6, paddingRight: 16 }]}>
+                <View style={styles.filterScrollWrap}>
+                  <ScrollView
+                    horizontal
+                    showsHorizontalScrollIndicator={false}
+                    contentContainerStyle={[
+                      styles.filterScroll,
+                      hasClearBtn && { paddingRight: 26 },
                     ]}
+                    style={{ flex: 1 }}
                   >
-                    <Text
-                      style={{
-                        color: runsRuleFilter === 'all' ? theme.accent : theme.text2,
-                        fontSize: 12,
-                        fontWeight: runsRuleFilter === 'all' ? '700' : '500',
+                    <Pressable
+                      hitSlop={6}
+                      onPress={() => {
+                        Haptics.selectionAsync().catch(() => {});
+                        setRunsRuleFilter('all');
                       }}
+                      style={[
+                        styles.filterChip,
+                        {
+                          backgroundColor: runsRuleFilter === 'all' ? theme.accentSoft : theme.sub,
+                          borderColor: runsRuleFilter === 'all' ? theme.accent : theme.border,
+                        },
+                      ]}
                     >
-                      全部记录 ({runs.length})
-                    </Text>
-                  </Pressable>
-                  {rules.map(r => {
-                    const active = runsRuleFilter === r.id;
-                    return (
-                      <Pressable
-                        key={r.id}
-                        hitSlop={6}
-                        onPress={() => {
-                          Haptics.selectionAsync().catch(() => {});
-                          setRunsRuleFilter(r.id);
+                      <Text
+                        style={{
+                          color: runsRuleFilter === 'all' ? theme.accent : theme.text2,
+                          fontSize: 12,
+                          fontWeight: runsRuleFilter === 'all' ? '700' : '500',
                         }}
-                        style={[
-                          styles.filterChip,
-                          {
-                            backgroundColor: active ? theme.accentSoft : theme.sub,
-                            borderColor: active ? theme.accent : theme.border,
-                          },
-                        ]}
                       >
-                        <Text
-                          style={{
-                            color: active ? theme.accent : theme.text2,
-                            fontSize: 12,
-                            fontWeight: active ? '700' : '500',
+                        全部记录 ({runs.length})
+                      </Text>
+                    </Pressable>
+                    {rules.map(r => {
+                      const active = runsRuleFilter === r.id;
+                      return (
+                        <Pressable
+                          key={r.id}
+                          hitSlop={6}
+                          onPress={() => {
+                            Haptics.selectionAsync().catch(() => {});
+                            setRunsRuleFilter(r.id);
                           }}
-                          numberOfLines={1}
+                          style={[
+                            styles.filterChip,
+                            {
+                              backgroundColor: active ? theme.accentSoft : theme.sub,
+                              borderColor: active ? theme.accent : theme.border,
+                            },
+                          ]}
                         >
-                          {r.name}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </ScrollView>
-                {online && onClearRuns && clearableRuns.length > 0 && (
+                          <Text
+                            style={{
+                              color: active ? theme.accent : theme.text2,
+                              fontSize: 12,
+                              fontWeight: active ? '700' : '500',
+                            }}
+                            numberOfLines={1}
+                          >
+                            {r.name}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </ScrollView>
+                  <LinearGradient
+                    pointerEvents="none"
+                    colors={[hexWithAlpha0(theme.bg), theme.bg]}
+                    start={{ x: 0, y: 0.5 }}
+                    end={{ x: 1, y: 0.5 }}
+                    style={styles.filterFadeMask}
+                  />
+                </View>
+                {hasClearBtn && (
                   <Pressable
                     hitSlop={6}
                     onPress={() => {
@@ -1192,7 +1212,19 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
   },
   filterBar: { paddingBottom: 8 },
-  filterScroll: { paddingLeft: 16, paddingRight: 8, gap: 6 },
+  filterScrollWrap: {
+    flex: 1,
+    position: 'relative',
+    justifyContent: 'center',
+  },
+  filterScroll: { paddingLeft: 16, paddingRight: 16, gap: 6 },
+  filterFadeMask: {
+    position: 'absolute',
+    top: 0,
+    bottom: 0,
+    right: 0,
+    width: 28,
+  },
   filterChip: {
     paddingHorizontal: 11,
     paddingVertical: 6,

@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  Keyboard,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -10,7 +11,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { OverlayPortal } from '../context/OverlayPortalContext';
-import { GlassBlurLayer, GlassTopSheen, resolveAndroidBlurSurfaceBg } from './LiquidGlass';
+import { GlassBlurLayer, GlassTopSheen, resolveAndroidOpaqueSurfaceBg } from './LiquidGlass';
 import { RADIUS, type ThemePalette } from '../theme';
 
 interface BottomSheetProps {
@@ -35,27 +36,33 @@ export function BottomSheet({ visible, title, theme, onClose, zIndex = 100, chil
 
   const sheetBg =
     Platform.OS === 'android'
-      ? resolveAndroidBlurSurfaceBg(theme.glassBgStrong, theme.mode, true)
+      ? resolveAndroidOpaqueSurfaceBg(theme)
       : theme.glassBgStrong;
 
+  const handleClose = () => {
+    Keyboard.dismiss();
+    onClose();
+  };
+
   return (
-    <OverlayPortal visible={visible} zIndex={zIndex} onRequestClose={onClose}>
+    <OverlayPortal visible={visible} zIndex={zIndex} onRequestClose={handleClose}>
       <KeyboardAvoidingView
         behavior="padding"
         style={styles.wrap}
       >
         <Pressable
           style={[styles.backdrop, { backgroundColor: theme.backdropOverlay }]}
-          onPress={onClose}
+          onPress={handleClose}
         />
         <View
           style={[
             styles.sheet,
             {
               backgroundColor: sheetBg,
-              borderColor: theme.glassBorder,
+              borderTopColor: theme.glassBorder,
               paddingBottom: Math.max(insets.bottom, 14) + 8,
             },
+            Platform.OS === 'android' && styles.sheetAndroid,
             webGlass as never,
           ]}
         >
@@ -65,7 +72,7 @@ export function BottomSheet({ visible, title, theme, onClose, zIndex = 100, chil
           <View style={[styles.hd, { borderBottomColor: theme.border }]}>
             <Text style={[styles.title, { color: theme.text1 }]}>{title}</Text>
             <Pressable
-              onPress={onClose}
+              onPress={handleClose}
               hitSlop={12}
               style={[styles.closeBtn, { backgroundColor: theme.sub }]}
             >
@@ -91,6 +98,9 @@ const styles = StyleSheet.create({
     borderBottomWidth: 0,
     maxHeight: '86%',
     overflow: 'hidden',
+  },
+  sheetAndroid: {
+    elevation: 16,
   },
   handle: {
     width: 38,

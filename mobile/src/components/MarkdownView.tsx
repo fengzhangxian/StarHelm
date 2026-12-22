@@ -12,10 +12,10 @@ import {
   type TextStyle,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { LinearGradient } from 'expo-linear-gradient';
 import { usePreviewActions } from '../context/PreviewContext';
 import { MermaidBlock } from './MermaidBlock';
 import {
-  computeTableColumnWidths,
   parseInlineTokens,
   parseMarkdownBlocks,
   stripMarkdownPreview,
@@ -474,7 +474,8 @@ function renderTokens(
               baseStyle,
               {
                 fontFamily: MONO,
-                fontSize: Math.max(10.5, (baseStyle.fontSize || 14) - 1.5),
+                fontSize: Math.max(11, (baseStyle.fontSize || 14) - 1.5),
+                letterSpacing: -0.15,
                 color: theme.codeText,
                 backgroundColor: theme.codeBg,
               },
@@ -571,8 +572,9 @@ function renderTokens(
                 baseStyle,
                 {
                   fontFamily: MONO,
-                  fontSize: Math.max(11, (baseStyle.fontSize || 14) - 1),
-                  color: theme.text2,
+                  fontSize: Math.max(11, (baseStyle.fontSize || 14) - 1.5),
+                  letterSpacing: -0.15,
+                  color: theme.codeText,
                   backgroundColor: theme.codeBg,
                 },
               ]}
@@ -819,6 +821,232 @@ function renderListItemRow(
   );
 }
 
+function measureVisualUnits(raw: string): number {
+  const plain = stripMarkdownPreview(raw).replace(/\s+/g, ' ').trim();
+  let units = 0;
+  for (let i = 0; i < plain.length; i++) {
+    units += plain.charCodeAt(i) > 0x2e7f ? 1.72 : 1;
+  }
+  return units;
+}
+
+function computeWeightedTableWidths(
+  headers: string[],
+  rows: string[][],
+  fontScale: number,
+  targetViewportWidth: number,
+): number[] {
+  const colCount = headers.length;
+  if (colCount === 0) return [];
+  const scale = Math.max(0.85, Math.min(1.3, (Number(fontScale) || 100) / 100));
+
+  const metrics = headers.map((h, ci) => {
+    const headerUnits = measureVisualUnits(h);
+    const bodyUnitsList: number[] = [];
+    let maxBodyUnits = 0;
+    for (let ri = 0; ri < rows.length; ri++) {
+      const u = measureVisualUnits(rows[ri]?.[ci] || '');
+      bodyUnitsList.push(u);
+      if (u > maxBodyUnits) maxBodyUnits = u;
+    }
+    bodyUnitsList.sort((a, b) => a - b);
+    const p80Units =
+      bodyUnitsList.length > 0
+        ? bodyUnitsList[Math.min(bodyUnitsList.length - 1, Math.floor(bodyUnitsList.length * 0.8))]
+        : 0;
+    const peak = Math.max(headerUnits, maxBodyUnits);
+    const typical = Math.max(headerUnits, p80Units);
+    const isCompact = peak <= 6.2;
+
+    let base: number;
+    if (isCompact) {
+      base = Math.min(76, Math.max(52, Math.round(peak * 8.2 + 20)));
+    } else if (peak <= 14) {
+      base = Math.min(138, Math.max(80, Math.round(peak * 7.6 + 22)));
+    } else if (peak <= 28) {
+      const blended = typical * 0.55 + maxBodyUnits * 0.45;
+      base = Math.min(216, Math.max(142, Math.round(blended * 6.8 + 26)));
+    } else {
+      const blended = typical * 0.5 + maxBodyUnits * 0.5;
+      base = Math.min(258, Math.max(176, Math.round(blended * 5.8 + 30)));
+    }
+    const headerFloor = Math.min(132, Math.max(50, Math.round(headerUnits * 8.0 + 18)));
+    return {
+      width: Math.round(Math.max(base, headerFloor) * scale),
+      peak,
+      isCompact,
+    };
+  });
+
+  const sum = metrics.reduce((acc, m) => acc + m.width, 0);
+  if (sum > 0 && sum < targetViewportWidth) {
+    const extra = targetViewportWidth - sum;
+    const weights = metrics.map(m => (m.isCompact ? 0.25 : Math.max(1, m.peak)));
+    const totalWeight = weights.reduce((a, b) => a + b, 0) || 1;
+    let distributed = 0;
+    return metrics.map((m, i) => {
+      if (i === metrics.length - 1) {
+        return m.width + (extra - distributed);
+      }
+      const add = Math.floor((weights[i] / totalWeight) * extra);
+      distributed += add;
+      return m.width + add;
+    });
+  }
+  return metrics.map(m => m.width);
+}
+
+const MarkdownTableBlock = React.memo(function MarkdownTableBlock({
+  headers,
+  rows,
+  blockIdx,
+  ctx,
+  compact,
+}: {
+  headers: string[];
+  rows: string[][];
+  blockIdx: number;
+  ctx: InlineRenderContext;
+  compact: boolean;
+}) {
+  const { theme, taskId } = ctx;
+  const [viewportWidth, setViewportWidth] = useState(0);
+  const [scrolledToEnd, setScrolledToEnd] = useState(false);
+
+  const fallbackMinWidth = compact ? 304 : 336;
+  const targetWidth = viewportWidth > 0 ? viewportWidth : fallbackMinWidth;
+  const fontScale = getGlobalTypography().fontScale;
+  const colWidths = React.useMemo(
+    () => computeWeightedTableWidths(headers, rows, fontScale, targetWidth),
+    [headers, rows, fontScale, targetWidth],
+  );
+  const totalWidth = colWidths.reduce((a, w) => a + w, 0);
+  const isOverflowing = totalWidth > targetWidth + 2;
+
+  const headCellStyle: TextStyle = { color: theme.text1, fontSize: 12.5, lineHeight: 18, fontWeight: '700' };
+  const bodyCellStyle: TextStyle = { color: theme.text2, fontSize: 12.5, lineHeight: 19 };
+  const fadeBg = theme.modalBg || theme.bg;
+
+  return (
+    <View
+      style={styles.tableOuter}
+      onLayout={e => {
+        const w = Math.floor(e.nativeEvent.layout.width);
+        if (w > 40 && Math.abs(w - viewportWidth) > 2) {
+          setViewportWidth(w);
+        }
+      }}
+    >
+      <View style={[styles.tableBox, { borderColor: theme.border, backgroundColor: theme.codeBlockBg }]}>
+        <ScrollView
+          horizontal
+          nestedScrollEnabled
+          showsHorizontalScrollIndicator={isOverflowing}
+          scrollEventThrottle={32}
+          onScroll={e => {
+            if (!isOverflowing) return;
+            const { contentOffset, layoutMeasurement, contentSize } = e.nativeEvent;
+            const atEnd = contentOffset.x + layoutMeasurement.width >= contentSize.width - 8;
+            if (atEnd !== scrolledToEnd) setScrolledToEnd(atEnd);
+          }}
+          contentContainerStyle={{ flexGrow: 1 }}
+        >
+          <View style={{ width: totalWidth, minWidth: '100%' }}>
+            {/* Header Row — exact synchronized column widths */}
+            <View style={[styles.tableRow, { backgroundColor: theme.sub }]}>
+              {headers.map((h, hi) => (
+                <View
+                  key={hi}
+                  style={[
+                    styles.tableCell,
+                    {
+                      width: colWidths[hi],
+                      borderLeftWidth: hi > 0 ? StyleSheet.hairlineWidth : 0,
+                      borderLeftColor: theme.border,
+                    },
+                  ]}
+                >
+                  <Text style={headCellStyle} selectable>
+                    {renderTokens(parseInlineTokens(h), headCellStyle, ctx, `th_${blockIdx}_${hi}`)}
+                  </Text>
+                </View>
+              ))}
+            </View>
+            {/* Body Rows — exact synchronized column widths + crisp column dividers */}
+            {rows.map((r, ri) => (
+              <View
+                key={ri}
+                style={[
+                  styles.tableRow,
+                  {
+                    borderTopColor: theme.border,
+                    borderTopWidth: StyleSheet.hairlineWidth,
+                    backgroundColor: ri % 2 === 1 ? theme.sub : 'transparent',
+                  },
+                ]}
+              >
+                {headers.map((_, ci) => {
+                  const cellTokens = parseInlineTokens(r[ci] || '');
+                  const cellImgs: Array<{ alt: string; target: string; speculative?: boolean }> = [];
+                  collectImages(cellTokens, cellImgs);
+                  return (
+                    <View
+                      key={ci}
+                      style={[
+                        styles.tableCell,
+                        {
+                          width: colWidths[ci],
+                          borderLeftWidth: ci > 0 ? StyleSheet.hairlineWidth : 0,
+                          borderLeftColor: theme.border,
+                          gap: 6,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={bodyCellStyle}
+                        selectable={!hasInteractiveToken(cellTokens) || Platform.OS === 'ios'}
+                      >
+                        {renderTokens(cellTokens, bodyCellStyle, ctx, `td_${blockIdx}_${ri}_${ci}`)}
+                      </Text>
+                      {cellImgs.map((im, ii) => (
+                        <InlinePreviewImage
+                          key={`${im.target}_${ii}`}
+                          theme={theme}
+                          target={im.target}
+                          alt={im.alt}
+                          taskId={taskId}
+                          baseDir={ctx.baseDir}
+                          compact
+                          speculative={im.speculative}
+                        />
+                      ))}
+                    </View>
+                  );
+                })}
+              </View>
+            ))}
+          </View>
+        </ScrollView>
+        {isOverflowing && !scrolledToEnd && (
+          <LinearGradient
+            pointerEvents="none"
+            colors={['transparent', fadeBg]}
+            start={{ x: 0, y: 0.5 }}
+            end={{ x: 1, y: 0.5 }}
+            style={styles.tableRightFade}
+          />
+        )}
+      </View>
+      {isOverflowing && (
+        <View style={styles.tableHintRow}>
+          <Ionicons name="swap-horizontal-outline" size={12} color={theme.text3} />
+          <Text style={[styles.tableHintTxt, { color: theme.text3 }]}>左右滑动查看完整表格</Text>
+        </View>
+      )}
+    </View>
+  );
+});
+
 function renderBlockList(
   blocks: MarkdownBlock[],
   baseText: TextStyle,
@@ -966,108 +1194,15 @@ function renderBlockList(
     }
 
     if (b.type === 'table') {
-      const headCellStyle: TextStyle = { color: theme.text1, fontSize: 12.5, lineHeight: 18, fontWeight: '700' };
-      const bodyCellStyle: TextStyle = { color: theme.text2, fontSize: 12.5, lineHeight: 19 };
-      const rawColWidths = computeTableColumnWidths(b.headers, b.rows, getGlobalTypography().fontScale);
-      const rawTotal = rawColWidths.reduce((a, w) => a + w, 0);
-      const minTableWidth = compact ? 320 : 352;
-      const colWidths =
-        rawTotal > 0 && rawTotal < minTableWidth
-          ? rawColWidths.map((w, i) =>
-              i === rawColWidths.length - 1
-                ? minTableWidth -
-                  rawColWidths
-                    .slice(0, -1)
-                    .reduce((acc, cw) => acc + Math.floor((cw / rawTotal) * minTableWidth), 0)
-                : Math.floor((w / rawTotal) * minTableWidth),
-            )
-          : rawColWidths;
-      const totalWidth = colWidths.reduce((a, w) => a + w, 0);
       return (
-        <ScrollView
+        <MarkdownTableBlock
           key={idx}
-          horizontal
-          nestedScrollEnabled
-          showsHorizontalScrollIndicator={totalWidth > minTableWidth}
-          contentContainerStyle={{ flexGrow: 1 }}
-          style={[styles.tableScroll, { borderColor: theme.border, backgroundColor: theme.codeBlockBg }]}
-        >
-          <View style={{ width: totalWidth, minWidth: '100%' }}>
-            {/* Header Row — exact synchronized column widths */}
-            <View style={[styles.tableRow, { backgroundColor: theme.sub }]}>
-              {b.headers.map((h, hi) => (
-                <View
-                  key={hi}
-                  style={[
-                    styles.tableCell,
-                    {
-                      width: colWidths[hi],
-                      borderLeftWidth: hi > 0 ? StyleSheet.hairlineWidth : 0,
-                      borderLeftColor: theme.border,
-                    },
-                  ]}
-                >
-                  <Text style={headCellStyle} selectable>
-                    {renderTokens(parseInlineTokens(h), headCellStyle, ctx, `th_${idx}_${hi}`)}
-                  </Text>
-                </View>
-              ))}
-            </View>
-            {/* Body Rows — exact synchronized column widths + crisp column dividers */}
-            {b.rows.map((r, ri) => (
-              <View
-                key={ri}
-                style={[
-                  styles.tableRow,
-                  {
-                    borderTopColor: theme.border,
-                    borderTopWidth: StyleSheet.hairlineWidth,
-                    backgroundColor: ri % 2 === 1 ? theme.sub : 'transparent',
-                  },
-                ]}
-              >
-                {b.headers.map((_, ci) => {
-                  const cellTokens = parseInlineTokens(r[ci] || '');
-                  const cellImgs: Array<{ alt: string; target: string; speculative?: boolean }> = [];
-                  collectImages(cellTokens, cellImgs);
-                  return (
-                    <View
-                      key={ci}
-                      style={[
-                        styles.tableCell,
-                        {
-                          width: colWidths[ci],
-                          borderLeftWidth: ci > 0 ? StyleSheet.hairlineWidth : 0,
-                          borderLeftColor: theme.border,
-                          gap: 6,
-                        },
-                      ]}
-                    >
-                      <Text
-                        style={bodyCellStyle}
-                        selectable={!hasInteractiveToken(cellTokens) || Platform.OS === 'ios'}
-                      >
-                        {renderTokens(cellTokens, bodyCellStyle, ctx, `td_${idx}_${ri}_${ci}`)}
-                      </Text>
-                      {cellImgs.map((im, ii) => (
-                        <InlinePreviewImage
-                          key={`${im.target}_${ii}`}
-                          theme={theme}
-                          target={im.target}
-                          alt={im.alt}
-                          taskId={taskId}
-                          baseDir={ctx.baseDir}
-                          compact
-                          speculative={im.speculative}
-                        />
-                      ))}
-                    </View>
-                  );
-                })}
-              </View>
-            ))}
-          </View>
-        </ScrollView>
+          headers={b.headers}
+          rows={b.rows}
+          blockIdx={idx}
+          ctx={ctx}
+          compact={compact}
+        />
       );
     }
 
@@ -1172,12 +1307,36 @@ const styles = StyleSheet.create({
   bulletDot: { width: 5, height: 5, borderRadius: 2.5, marginTop: 9.5 },
   subBulletDot: { width: 3.5, height: 3.5, borderRadius: 2, marginTop: 10 },
   listNum: { fontSize: 12.5, fontWeight: '700', minWidth: 14, marginTop: 1, fontVariant: ['tabular-nums'] },
-  tableScroll: { borderRadius: RADIUS.md, borderWidth: StyleSheet.hairlineWidth, overflow: 'hidden' },
+  tableOuter: { gap: 4 },
+  tableBox: {
+    position: 'relative',
+    borderRadius: RADIUS.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    overflow: 'hidden',
+  },
+  tableRightFade: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    width: 24,
+  },
+  tableHintRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    gap: 4,
+    paddingHorizontal: 2,
+  },
+  tableHintTxt: {
+    fontSize: 11,
+    fontWeight: '500',
+  },
   tableRow: { flexDirection: 'row', alignItems: 'stretch' },
   tableCell: {
     flexShrink: 0,
     flexGrow: 0,
-    paddingHorizontal: 10,
+    paddingHorizontal: 9,
     paddingVertical: 8,
     justifyContent: 'flex-start',
   },

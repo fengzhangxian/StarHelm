@@ -82,6 +82,7 @@ interface TaskDetailScreenProps {
   spacePeers?: MobileSpacePeer[];
   memberAliases?: Record<string, string> | null;
   onHandoffTask?: () => Promise<MobileHandoffTaskResult | null | void>;
+  onOpenChat?: () => void;
   onBack: () => void;
   onLoadScreen: () => void;
   onOpenDispatch: () => void;
@@ -141,6 +142,7 @@ const TASK_STATUS_LABEL: Record<string, string> = {
   failed: '失败',
   cancelled: '已取消',
   shelved: '已搁置',
+  archived: '已归档',
 };
 
 export function openSafeExternalUrl(raw?: string): boolean {
@@ -166,6 +168,7 @@ export function TaskDetailScreen({
   spacePeers = [],
   memberAliases = null,
   onHandoffTask,
+  onOpenChat,
   onBack,
   onLoadScreen,
   onOpenDispatch,
@@ -411,13 +414,13 @@ export function TaskDetailScreen({
       const y = e.nativeEvent.contentOffset.y;
       const dy = y - lastScrollYRef.current;
       lastScrollYRef.current = y;
-      if (y <= 16) {
+      if (y <= 12) {
         setActionsCollapsed(false);
         return;
       }
-      if (!reworkOpen && dy > 14 && y > 44) {
+      if (!reworkOpen && y > 24 && dy >= 0) {
         setActionsCollapsed(true);
-      } else if (dy < -18) {
+      } else if (dy < -16) {
         setActionsCollapsed(false);
       }
     },
@@ -854,10 +857,28 @@ export function TaskDetailScreen({
             style={[styles.navStatusPill, { backgroundColor: statusTone.bg }]}
           >
             <Text style={{ color: statusTone.fg, fontSize: 11, fontWeight: '700' }}>
-              {TASK_STATUS_LABEL[task.st] || task.st}
+              {task.st === 'archived' && task.handedOffTo
+                ? '已转交'
+                : TASK_STATUS_LABEL[task.st] || task.st}
             </Text>
             <Ionicons name="chevron-down" size={11} color={statusTone.fg} />
           </Pressable>
+          {onOpenChat ? (
+            <Pressable
+              onPress={() => {
+                Haptics.selectionAsync().catch(() => {});
+                onOpenChat();
+              }}
+              hitSlop={8}
+              accessibilityLabel="打开 AI 对话"
+            >
+              <GlassSurface theme={theme} strong blur={false} radius={RADIUS.pill}>
+                <View style={styles.morePill}>
+                  <Ionicons name="sparkles-outline" size={15} color={theme.accent} />
+                </View>
+              </GlassSurface>
+            </Pressable>
+          ) : null}
           <Pressable
             onPress={() => {
               Haptics.selectionAsync().catch(() => {});
@@ -1288,150 +1309,99 @@ export function TaskDetailScreen({
                     style={{ ...styles.title, color: theme.text1 }}
                   />
 
-                  {/* Source provenance + quick actions row */}
-                  <View style={styles.metaRow}>
-                    <View style={[styles.chip, { backgroundColor: theme.sub }]}>
-                      <Ionicons
-                        name={
-                          task.source === 'dingtalk_dida'
-                            ? 'chatbubble-ellipses-outline'
-                            : task.source === 'yunxiao'
-                              ? 'cloud-outline'
-                              : task.source === 'dida365'
-                                ? 'checkbox-outline'
-                                : 'cube-outline'
-                        }
-                        size={11.5}
-                        color={theme.accent}
-                      />
-                      <Text style={{ color: theme.text2, fontSize: 11.5, fontWeight: '600' }}>
-                        {sourcePlatformLabel}
-                        {task.sourceChannel || task.sourceProject
-                          ? ` · ${task.sourceChannel || task.sourceProject}`
-                          : ''}
-                      </Text>
-                    </View>
-                    {task.sourceCategory ? (
-                      <View style={[styles.chip, { backgroundColor: theme.sub }]}>
-                        <Text style={{ color: theme.text2, fontSize: 11.5 }}>{task.sourceCategory}</Text>
-                      </View>
-                    ) : null}
-                    {task.repo ? (
-                      <View style={[styles.chip, { backgroundColor: theme.sub }]}>
-                        <Ionicons name="git-branch-outline" size={11.5} color={theme.text3} />
-                        <Text style={{ color: theme.text2, fontSize: 11.5 }}>{task.repo}</Text>
-                      </View>
-                    ) : null}
-                    {task.bay ? (
-                      <View style={[styles.chip, { backgroundColor: theme.sub }]}>
-                        <Ionicons name="hardware-chip-outline" size={11.5} color={theme.text3} />
-                        <Text style={{ color: theme.text2, fontSize: 11.5 }}>
-                          {task.bay}
-                          {task.model ? ` · ${task.model}` : ''}
-                        </Text>
-                      </View>
-                    ) : null}
-                    {(() => {
-                      const ownerHostLabel =
-                        task.ownerHostId || task.ownerHostName
-                          ? resolvePeerHostName(task.ownerHostId, spacePeers, task.ownerHostName, memberAliases)
-                          : '';
-                      if (ownerHostLabel) {
-                        return (
-                          <View
-                            style={[
-                              styles.chip,
-                              { backgroundColor: handoffAvailable ? theme.warnSoft : theme.sub },
-                            ]}
+                  {/* Clean 2-line typographic metadata strip (replaces pill soup) */}
+                  {(() => {
+                    const line1Parts = [
+                      sourcePlatformLabel,
+                      task.sourceChannel || task.sourceProject || '',
+                      task.sourceCategory || '',
+                    ].filter(Boolean);
+
+                    const ownerHostLabel =
+                      task.ownerHostId || task.ownerHostName
+                        ? resolvePeerHostName(task.ownerHostId, spacePeers, task.ownerHostName, memberAliases)
+                        : '';
+                    const targetHostLabel =
+                      !ownerHostLabel && task.targetHostId
+                        ? resolvePeerHostName(task.targetHostId, spacePeers, undefined, memberAliases)
+                        : '';
+                    const hostMetaTxt = ownerHostLabel
+                      ? handoffAvailable
+                        ? `${ownerHostLabel}（离线）`
+                        : ownerHostLabel
+                      : targetHostLabel
+                        ? task.scheduledDispatchAt
+                          ? `定时派发 → ${targetHostLabel}`
+                          : `目标 ${targetHostLabel}`
+                        : '';
+                    const line2Parts = [
+                      task.repo || '',
+                      task.bay ? `${task.bay}${task.model ? ` / ${task.model}` : ''}` : '',
+                      hostMetaTxt,
+                    ].filter(Boolean);
+
+                    return (
+                      <View style={styles.metaStrip}>
+                        <View style={styles.metaStripRow}>
+                          <Text
+                            style={[styles.metaStripPrimary, { color: theme.text2 }]}
+                            numberOfLines={1}
+                            ellipsizeMode="tail"
                           >
-                            <Ionicons
-                              name="desktop-outline"
-                              size={11.5}
-                              color={handoffAvailable ? theme.warn : theme.text3}
-                            />
-                            <Text
-                              style={{
-                                color: handoffAvailable ? theme.warn : theme.text2,
-                                fontSize: 11.5,
-                                fontWeight: handoffAvailable ? '600' : '400',
-                              }}
-                            >
-                              {handoffAvailable ? `${ownerHostLabel} 离线` : ownerHostLabel}
-                            </Text>
+                            {line1Parts.join(' · ')}
+                          </Text>
+                          <View style={styles.metaStripActions}>
+                            {task.sourceUrl ? (
+                              <Pressable
+                                onPress={() => void openSafeExternalUrl(task.sourceUrl)}
+                                hitSlop={8}
+                              >
+                                <Text style={[styles.metaStripActTxt, { color: theme.accent }]}>
+                                  原单 ↗
+                                </Text>
+                              </Pressable>
+                            ) : null}
+                            {canMutate && onEditTask ? (
+                              <Pressable
+                                onPress={() => setAttrSheetMode('edit')}
+                                hitSlop={8}
+                              >
+                                <Text style={[styles.metaStripActTxt, { color: theme.accent }]}>
+                                  编辑
+                                </Text>
+                              </Pressable>
+                            ) : null}
                           </View>
-                        );
-                      }
-                      if (task.targetHostId) {
-                        const targetHostLabel = resolvePeerHostName(
-                          task.targetHostId,
-                          spacePeers,
-                          undefined,
-                          memberAliases,
-                        );
-                        return (
-                          <View
-                            style={[
-                              styles.chip,
-                              { backgroundColor: task.scheduledDispatchAt ? theme.accentSoft : theme.sub },
-                            ]}
-                          >
-                            <Ionicons
-                              name={task.scheduledDispatchAt ? 'time-outline' : 'desktop-outline'}
-                              size={11.5}
-                              color={task.scheduledDispatchAt ? theme.accent : theme.text3}
-                            />
+                        </View>
+                        {(line2Parts.length > 0 || (handoffAvailable && onHandoffTask)) && (
+                          <View style={styles.metaStripRow}>
                             <Text
-                              style={{
-                                color: task.scheduledDispatchAt ? theme.accent : theme.text2,
-                                fontSize: 11.5,
-                                fontWeight: task.scheduledDispatchAt ? '600' : '400',
-                              }}
+                              style={[
+                                styles.metaStripSecondary,
+                                { color: handoffAvailable ? theme.warn : theme.text3 },
+                              ]}
+                              numberOfLines={1}
+                              ellipsizeMode="tail"
                             >
-                              {task.scheduledDispatchAt
-                                ? `定时派发 → ${targetHostLabel}`
-                                : `目标电脑：${targetHostLabel}`}
+                              {line2Parts.join(' · ')}
                             </Text>
+                            {handoffAvailable && onHandoffTask ? (
+                              <Pressable
+                                disabled={handingOff || busy}
+                                onPress={() => void handleHandoffPress()}
+                                hitSlop={8}
+                                style={{ opacity: handingOff || busy ? 0.55 : 1 }}
+                              >
+                                <Text style={[styles.metaStripActTxt, { color: theme.accent }]}>
+                                  {handingOff ? '接管中…' : '在线接管'}
+                                </Text>
+                              </Pressable>
+                            ) : null}
                           </View>
-                        );
-                      }
-                      return null;
-                    })()}
-                    {handoffAvailable && onHandoffTask ? (
-                      <Pressable
-                        disabled={handingOff || busy}
-                        onPress={() => void handleHandoffPress()}
-                        style={[
-                          styles.chip,
-                          {
-                            backgroundColor: theme.accentSoft,
-                            opacity: handingOff || busy ? 0.6 : 1,
-                          },
-                        ]}
-                      >
-                        <Ionicons name="swap-horizontal-outline" size={11.5} color={theme.accent} />
-                        <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>
-                          {handingOff ? '接管中…' : '交给在线电脑接管'}
-                        </Text>
-                      </Pressable>
-                    ) : null}
-                    {task.sourceUrl ? (
-                      <Pressable
-                        onPress={() => void openSafeExternalUrl(task.sourceUrl)}
-                        style={[styles.chip, { backgroundColor: theme.accentSoft }]}
-                      >
-                        <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>原单 ↗</Text>
-                      </Pressable>
-                    ) : null}
-                    {canMutate && onEditTask ? (
-                      <Pressable
-                        onPress={() => setAttrSheetMode('edit')}
-                        style={[styles.chip, { backgroundColor: theme.sub }]}
-                      >
-                        <Ionicons name="create-outline" size={11.5} color={theme.text2} />
-                        <Text style={{ color: theme.text2, fontSize: 11.5, fontWeight: '600' }}>编辑</Text>
-                      </Pressable>
-                    ) : null}
-                  </View>
+                        )}
+                      </View>
+                    );
+                  })()}
 
                   {(() => {
                     if (!remoteScreenOffline) return null;
@@ -1496,24 +1466,26 @@ export function TaskDetailScreen({
                     </View>
                   ) : null}
 
-                  {/* Interactive Task Attributes Card (aligned with Desktop Provenance Strip) */}
+                  {/* Aligned 2-column Key-Value Attributes Grid Card */}
                   <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
                     <View style={styles.attrPanel}>
-                      <View style={styles.attrGrid}>
+                      <View style={styles.attrKvGrid}>
                         {canAssignee ? (
                           <Pressable
                             disabled={!online || savingAttr}
                             onPress={() => setAttrSheetMode('assignee')}
-                            style={[styles.attrPill, { backgroundColor: theme.sub, borderColor: theme.border }]}
+                            style={[styles.attrKvCell, { backgroundColor: theme.sub }]}
                           >
                             <Text style={[styles.attrKey, { color: theme.text3 }]}>处理人</Text>
-                            <Text style={[styles.attrVal, { color: theme.text1 }]} numberOfLines={1}>
-                              {task.sourceAssignee || '未指定'}
-                            </Text>
-                            <Ionicons name="chevron-down" size={12} color={theme.text3} />
+                            <View style={styles.attrKvValRow}>
+                              <Text style={[styles.attrVal, { color: theme.text1 }]} numberOfLines={1}>
+                                {task.sourceAssignee || '未指定'}
+                              </Text>
+                              <Ionicons name="chevron-down" size={11.5} color={theme.text3} />
+                            </View>
                           </Pressable>
                         ) : task.sourceAssignee ? (
-                          <View style={[styles.attrPill, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+                          <View style={[styles.attrKvCell, { backgroundColor: theme.sub }]}>
                             <Text style={[styles.attrKey, { color: theme.text3 }]}>处理人</Text>
                             <Text style={[styles.attrVal, { color: theme.text1 }]} numberOfLines={1}>
                               {task.sourceAssignee}
@@ -1525,16 +1497,18 @@ export function TaskDetailScreen({
                           <Pressable
                             disabled={!online || savingAttr}
                             onPress={() => setAttrSheetMode('status')}
-                            style={[styles.attrPill, { backgroundColor: theme.sub, borderColor: theme.border }]}
+                            style={[styles.attrKvCell, { backgroundColor: theme.sub }]}
                           >
                             <Text style={[styles.attrKey, { color: theme.text3 }]}>状态</Text>
-                            <Text style={[styles.attrVal, { color: theme.text1 }]} numberOfLines={1}>
-                              {formatSourceStatus(task.sourceStatus, task)}
-                            </Text>
-                            <Ionicons name="chevron-down" size={12} color={theme.text3} />
+                            <View style={styles.attrKvValRow}>
+                              <Text style={[styles.attrVal, { color: theme.text1 }]} numberOfLines={1}>
+                                {formatSourceStatus(task.sourceStatus, task)}
+                              </Text>
+                              <Ionicons name="chevron-down" size={11.5} color={theme.text3} />
+                            </View>
                           </Pressable>
                         ) : task.sourceStatus ? (
-                          <View style={[styles.attrPill, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+                          <View style={[styles.attrKvCell, { backgroundColor: theme.sub }]}>
                             <Text style={[styles.attrKey, { color: theme.text3 }]}>状态</Text>
                             <Text style={[styles.attrVal, { color: theme.text1 }]} numberOfLines={1}>
                               {formatSourceStatus(task.sourceStatus, task)}
@@ -1547,15 +1521,17 @@ export function TaskDetailScreen({
                             disabled={!canMutate || savingAttr}
                             onPress={() => setAttrSheetMode('priority')}
                             style={[
-                              styles.attrPill,
-                              { backgroundColor: prioTone.bg, borderColor: prioTone.border },
+                              styles.attrKvCell,
+                              { backgroundColor: prioKey === 'muted' ? theme.sub : prioTone.bg },
                             ]}
                           >
                             <Text style={[styles.attrKey, { color: theme.text3 }]}>优先级</Text>
-                            <Text style={[styles.attrVal, { color: prioTone.fg }]}>
-                              {priorityLabel(task.priority)}
-                            </Text>
-                            <Ionicons name="chevron-down" size={12} color={prioTone.fg} />
+                            <View style={styles.attrKvValRow}>
+                              <Text style={[styles.attrVal, { color: prioTone.fg }]} numberOfLines={1}>
+                                {priorityLabel(task.priority)}
+                              </Text>
+                              <Ionicons name="chevron-down" size={11.5} color={prioTone.fg} />
+                            </View>
                           </Pressable>
                         )}
 
@@ -1564,7 +1540,7 @@ export function TaskDetailScreen({
                             disabled={!canMutate || savingAttr}
                             onPress={() => setAttrSheetMode('due')}
                             style={[
-                              styles.attrPill,
+                              styles.attrKvCell,
                               {
                                 backgroundColor:
                                   dueBadge?.tone === 'err'
@@ -1572,72 +1548,86 @@ export function TaskDetailScreen({
                                     : dueBadge?.tone === 'warn'
                                       ? theme.warnSoft
                                       : theme.sub,
-                                borderColor:
-                                  dueBadge?.tone === 'err'
-                                    ? theme.errBorder
-                                    : dueBadge?.tone === 'warn'
-                                      ? theme.warnBorder
-                                      : theme.border,
                               },
                             ]}
                           >
-                            <Text style={[styles.attrKey, { color: theme.text3 }]}>
-                              {dateChip?.isMultiDay ? '起止' : '截止'}
-                            </Text>
-                            <Text
-                              style={[
-                                styles.attrVal,
-                                {
-                                  color:
-                                    dueBadge?.tone === 'err'
-                                      ? theme.err
-                                      : dueBadge?.tone === 'warn'
-                                        ? theme.warn
-                                        : dateChip?.isMultiDay
-                                          ? theme.accent
-                                          : theme.text1,
-                                },
-                              ]}
-                              numberOfLines={1}
-                            >
-                              {dateChip?.isMultiDay
-                                ? dateChip.label
-                                : (dueBadge?.label || task.due || '未设置').replace(/^截止\s+/, '').replace(/\s*截止$/, '')}
-                            </Text>
-                            <Ionicons name="chevron-down" size={12} color={theme.text3} />
+                            <View style={styles.attrKvHeadRow}>
+                              <Text style={[styles.attrKey, { color: theme.text3 }]}>
+                                {dateChip?.isMultiDay ? '起止日期' : '截止日期'}
+                              </Text>
+                              {dueBadge?.tone === 'err' && onPostponeTask ? (
+                                <Pressable
+                                  disabled={!canMutate || savingAttr}
+                                  hitSlop={6}
+                                  onPress={e => {
+                                    e.stopPropagation();
+                                    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+                                    void onPostponeTask();
+                                  }}
+                                >
+                                  <Text style={{ color: theme.err, fontSize: 10.5, fontWeight: '700' }}>
+                                    顺延
+                                  </Text>
+                                </Pressable>
+                              ) : null}
+                            </View>
+                            <View style={styles.attrKvValRow}>
+                              <Text
+                                style={[
+                                  styles.attrVal,
+                                  {
+                                    color:
+                                      dueBadge?.tone === 'err'
+                                        ? theme.err
+                                        : dueBadge?.tone === 'warn'
+                                          ? theme.warn
+                                          : dateChip?.isMultiDay
+                                            ? theme.accent
+                                            : theme.text1,
+                                  },
+                                ]}
+                                numberOfLines={1}
+                              >
+                                {dateChip?.isMultiDay
+                                  ? dateChip.label
+                                  : (dueBadge?.label || task.due || '未设置')
+                                      .replace(/^截止\s+/, '')
+                                      .replace(/\s*截止$/, '')}
+                              </Text>
+                              <Ionicons name="chevron-down" size={11.5} color={theme.text3} />
+                            </View>
                           </Pressable>
                         )}
 
-                        {canDue && dueBadge?.tone === 'err' && onPostponeTask && (
+                        {task.startAt && !dateChip?.isMultiDay ? (
                           <Pressable
-                            disabled={!canMutate || savingAttr}
-                            onPress={() => {
-                              Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-                              void onPostponeTask();
-                            }}
-                            style={[
-                              styles.attrPill,
-                              {
-                                backgroundColor: theme.errSoft,
-                                borderColor: theme.errBorder,
-                              },
-                            ]}
+                            disabled={!canDue || !canMutate || savingAttr}
+                            onPress={() => canDue && setAttrSheetMode('due')}
+                            style={[styles.attrKvCell, { backgroundColor: theme.sub }]}
                           >
-                            <Text style={[styles.attrVal, { color: theme.err, fontWeight: '700' }]}>顺延至今日</Text>
+                            <Text style={[styles.attrKey, { color: theme.text3 }]}>开始日期</Text>
+                            <View style={styles.attrKvValRow}>
+                              <Text style={[styles.attrVal, { color: theme.text1 }]} numberOfLines={1}>
+                                {task.startAt}
+                              </Text>
+                              {canDue ? <Ionicons name="chevron-down" size={11.5} color={theme.text3} /> : null}
+                            </View>
                           </Pressable>
-                        )}
+                        ) : null}
 
                         {canProg && (
                           <Pressable
                             disabled={!canMutate || savingAttr}
                             onPress={() => setAttrSheetMode('progress')}
-                            style={[styles.attrPill, { backgroundColor: theme.sub, borderColor: theme.border }]}
+                            style={[styles.attrKvCell, { backgroundColor: theme.sub }]}
                           >
-                            <Text style={[styles.attrKey, { color: theme.text3 }]}>进度</Text>
-                            <Text style={[styles.attrVal, { color: theme.accent }]}>
-                              {Number(task.progress) || 0}%
-                            </Text>
-                            <Ionicons name="chevron-down" size={12} color={theme.text3} />
+                            <Text style={[styles.attrKey, { color: theme.text3 }]}>完成进度</Text>
+                            <View style={styles.attrKvValRow}>
+                              <Text style={[styles.attrVal, { color: theme.accent }]} numberOfLines={1}>
+                                {Number(task.progress) || 0}%
+                              </Text>
+                              <Ionicons name="chevron-down" size={11.5} color={theme.text3} />
+                            </View>
                           </Pressable>
                         )}
                       </View>
@@ -1654,7 +1644,7 @@ export function TaskDetailScreen({
                                 onPress={() => canTags && setAttrSheetMode('tags')}
                                 style={[
                                   styles.tagChip,
-                                  { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder },
+                                  { backgroundColor: theme.accentSoft },
                                 ]}
                               >
                                 <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>
@@ -1666,7 +1656,7 @@ export function TaskDetailScreen({
                               <Pressable
                                 disabled={!canMutate || savingAttr}
                                 onPress={() => setAttrSheetMode('tags')}
-                                style={[styles.tagChip, { backgroundColor: theme.sub, borderColor: theme.border }]}
+                                style={[styles.tagChip, { backgroundColor: theme.sub }]}
                               >
                                 <Ionicons name="add" size={12} color={theme.text2} />
                                 <Text style={{ color: theme.text2, fontSize: 11.5, fontWeight: '600' }}>
@@ -1679,23 +1669,16 @@ export function TaskDetailScreen({
                       )}
 
                       {/* Read-only requester / created time metadata */}
-                      {(task.sourceRequester || task.sourceCreatedAt || task.startAt) && (
+                      {(task.sourceRequester || task.sourceCreatedAt) && (
                         <View style={[styles.subMetaRow, { borderTopColor: theme.border }]}>
-                          {task.sourceRequester ? (
-                            <Text style={{ color: theme.text3, fontSize: 11.5 }}>
-                              提出人：<Text style={{ color: theme.text2 }}>{task.sourceRequester}</Text>
-                            </Text>
-                          ) : null}
-                          {task.sourceCreatedAt ? (
-                            <Text style={{ color: theme.text3, fontSize: 11.5 }}>
-                              提出时间：<Text style={{ color: theme.text2 }}>{task.sourceCreatedAt}</Text>
-                            </Text>
-                          ) : null}
-                          {task.startAt ? (
-                            <Text style={{ color: theme.text3, fontSize: 11.5 }}>
-                              开始：<Text style={{ color: theme.text2 }}>{task.startAt}</Text>
-                            </Text>
-                          ) : null}
+                          <Text style={{ color: theme.text3, fontSize: 11.5 }} numberOfLines={1}>
+                            {[
+                              task.sourceRequester ? `提出人 ${task.sourceRequester}` : '',
+                              task.sourceCreatedAt ? `创建于 ${task.sourceCreatedAt}` : '',
+                            ]
+                              .filter(Boolean)
+                              .join(' · ')}
+                          </Text>
                         </View>
                       )}
                     </View>
@@ -2558,22 +2541,67 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     gap: 9,
   },
-  attrGrid: {
+  attrKvGrid: {
     flexDirection: 'row',
     flexWrap: 'wrap',
     gap: 7,
   },
-  attrPill: {
+  attrKvCell: {
+    width: '48.6%',
+    flexGrow: 1,
+    minWidth: 132,
+    borderRadius: RADIUS.md,
+    paddingHorizontal: 10,
+    paddingVertical: 7.5,
+    gap: 3,
+  },
+  attrKvHeadRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 5,
-    paddingHorizontal: 9,
-    paddingVertical: 5.5,
-    borderRadius: RADIUS.pill,
-    maxWidth: '100%',
+    justifyContent: 'space-between',
+    gap: 6,
   },
-  attrKey: { fontSize: 11, fontWeight: '600' },
-  attrVal: { fontSize: 12, fontWeight: '700', flexShrink: 1 },
+  attrKvValRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 4,
+  },
+  attrKey: { fontSize: 10.5, fontWeight: '600' },
+  attrVal: { fontSize: 12.5, fontWeight: '700', flex: 1, minWidth: 0 },
+  metaStrip: {
+    gap: 3,
+    paddingVertical: 1,
+  },
+  metaStripRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  metaStripPrimary: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: 12.5,
+    fontWeight: '600',
+    lineHeight: 18,
+  },
+  metaStripSecondary: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  metaStripActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    flexShrink: 0,
+  },
+  metaStripActTxt: {
+    fontSize: 12,
+    fontWeight: '600',
+  },
   tagsRow: {
     flexDirection: 'row',
     alignItems: 'center',

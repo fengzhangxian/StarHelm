@@ -1253,11 +1253,9 @@ export function SettingsScreen({
           </Text>
           <View style={styles.subHeaderRight}>
             {activeSubpage === 'theme' ? (
-              <View style={[styles.curThemeBadge, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}>
-                <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }} numberOfLines={1}>
-                  {theme.name}
-                </Text>
-              </View>
+              <Text style={[styles.subHeaderMeta, { color: theme.text3 }]} numberOfLines={1}>
+                {theme.name}
+              </Text>
             ) : activeSubpage === 'typography' ? (
               <View style={[styles.curThemeBadge, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}>
                 <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }} numberOfLines={1}>
@@ -1293,45 +1291,22 @@ export function SettingsScreen({
               <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
                 <View style={styles.cardInner}>
                   {activeHost ? (
-                    <>
-                      <View style={styles.row}>
-                        <View style={{ flex: 1 }}>
-                          <Text style={[styles.itemTitle, { color: theme.text1 }]}>{activeHostDisplayName}</Text>
-                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 4 }}>
-                            <View style={[styles.statusDot, { backgroundColor: statusDotColor }]} />
-                            <Text style={{ color: theme.text3, fontSize: 12.5 }}>
-                              {conn.state === 'connected'
-                                ? `${ROUTE_LABEL[conn.routeKind || 'relay']}${conn.latencyMs ? ` · ${conn.latencyMs}ms` : ''}`
-                                : conn.state === 'connecting'
-                                  ? '正在连接…'
-                                  : '当前离线'}
-                            </Text>
-                          </View>
+                    <View style={styles.row}>
+                      <View style={{ flex: 1 }}>
+                        <Text style={[styles.itemTitle, { color: theme.text1 }]}>{activeHostDisplayName}</Text>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 4 }}>
+                          <View style={[styles.statusDot, { backgroundColor: statusDotColor }]} />
+                          <Text style={{ color: theme.text3, fontSize: 12.5 }}>
+                            {conn.state === 'connected'
+                              ? `${ROUTE_LABEL[conn.routeKind || 'relay']}${conn.latencyMs ? ` · ${conn.latencyMs}ms` : ''}`
+                              : conn.state === 'connecting'
+                                ? '正在连接…'
+                                : '当前离线'}
+                          </Text>
                         </View>
-                        <GlassButton theme={theme} variant="glass" size="sm" label="重连" onPress={onReconnect} />
                       </View>
-
-                      <View style={[styles.dividerLine, { backgroundColor: theme.border }]} />
-
-                      <Text style={[styles.fieldLbl, { color: theme.text3 }]}>自定义中继地址</Text>
-                      <View style={styles.relayRow}>
-                        <TextInput
-                          style={[styles.input, { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 }]}
-                          value={relayDraft}
-                          onChangeText={setRelayDraft}
-                          placeholder="https://www.fengzx.net/starhelm-relay"
-                          placeholderTextColor={theme.text3}
-                          autoCapitalize="none"
-                        />
-                        <GlassButton
-                          theme={theme}
-                          variant="primary"
-                          size="sm"
-                          label="应用"
-                          onPress={handleApplyRelayUrl}
-                        />
-                      </View>
-                    </>
+                      <GlassButton theme={theme} variant="glass" size="sm" label="重连" onPress={onReconnect} />
+                    </View>
                   ) : (
                     <Text style={{ color: theme.text3, fontSize: 13.5 }}>尚未配对任何电脑</Text>
                   )}
@@ -1359,6 +1334,33 @@ export function SettingsScreen({
                   </View>
                 </View>
               </GlassSurface>
+
+              {activeHost && (
+                <>
+                  <Text style={[styles.groupLabel, { color: theme.text3 }]}>自定义中继地址</Text>
+                  <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
+                    <View style={styles.cardInner}>
+                      <View style={styles.relayRow}>
+                        <TextInput
+                          style={[styles.input, { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 }]}
+                          value={relayDraft}
+                          onChangeText={setRelayDraft}
+                          placeholder="https://www.fengzx.net/starhelm-relay"
+                          placeholderTextColor={theme.text3}
+                          autoCapitalize="none"
+                        />
+                        <GlassButton
+                          theme={theme}
+                          variant="primary"
+                          size="sm"
+                          label="应用"
+                          onPress={handleApplyRelayUrl}
+                        />
+                      </View>
+                    </View>
+                  </GlassSurface>
+                </>
+              )}
 
               {syncSpace && syncDesktopMembers.length > 0 && (
                 onSetSyncExecPolicy ? (
@@ -1449,8 +1451,8 @@ export function SettingsScreen({
                                       backgroundColor: isActive ? theme.accentSoft : theme.sub,
                                       borderColor: isActive
                                         ? isTakeover
-                                          ? theme.warn
-                                          : theme.accent
+                                          ? theme.warnBorder
+                                          : theme.accentBorder
                                         : isFirstOffline
                                           ? theme.warnBorder
                                           : theme.border,
@@ -2956,6 +2958,10 @@ const styles = StyleSheet.create({
   },
   subHeaderRight: {
     flexShrink: 0,
+  },
+  subHeaderMeta: {
+    fontSize: 12.5,
+    fontWeight: '500',
   },
   body: { paddingHorizontal: 16, paddingTop: 2, paddingBottom: 132, gap: 14 },
   hostHeroRow: {
