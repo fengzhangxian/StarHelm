@@ -361,6 +361,8 @@ export const CodeReviewScreen = React.memo(function CodeReviewScreen({
   const [submitting, setSubmitting] = useState(false);
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<CRFilterKey>('all');
+  const [selectedRepo, setSelectedRepo] = useState('');
+  const [repoSheetOpen, setRepoSheetOpen] = useState(false);
   const mountedRef = useRef(true);
   const submittingRef = useRef(false);
   const listRef = useRef<FlatList<CodeReviewItem> | null>(null);
@@ -372,20 +374,43 @@ export const CodeReviewScreen = React.memo(function CodeReviewScreen({
     };
   }, []);
 
+  const repoEntries = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const it of items) {
+      const name = String(it.repoName || '').trim();
+      if (!name) continue;
+      map.set(name, (map.get(name) || 0) + 1);
+    }
+    return Array.from(map.entries())
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => (b.count !== a.count ? b.count - a.count : a.name.localeCompare(b.name)));
+  }, [items]);
+
+  useEffect(() => {
+    if (selectedRepo && repoEntries.length > 0 && !repoEntries.some(r => r.name === selectedRepo)) {
+      setSelectedRepo('');
+    }
+  }, [selectedRepo, repoEntries]);
+
+  const repoScopedItems = useMemo(() => {
+    if (!selectedRepo) return items;
+    return items.filter(it => String(it.repoName || '').trim() === selectedRepo);
+  }, [items, selectedRepo]);
+
   const counts = useMemo(
     () => ({
-      all: items.length,
-      pending: items.filter(x => x.status === 'awaiting_confirm' || x.status === 'draft_saved' || x.status === 'failed').length,
-      active: items.filter(x => x.status === 'queued' || x.status === 'reviewing').length,
-      issues: items.filter(x => x.verdict === 'issues' || x.status === 'commented' || x.status === 'rejected').length,
-      passed: items.filter(x => x.status === 'passed').length,
+      all: repoScopedItems.length,
+      pending: repoScopedItems.filter(x => x.status === 'awaiting_confirm' || x.status === 'draft_saved' || x.status === 'failed').length,
+      active: repoScopedItems.filter(x => x.status === 'queued' || x.status === 'reviewing').length,
+      issues: repoScopedItems.filter(x => x.verdict === 'issues' || x.status === 'commented' || x.status === 'rejected').length,
+      passed: repoScopedItems.filter(x => x.status === 'passed').length,
     }),
-    [items],
+    [repoScopedItems],
   );
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return items.filter(it => {
+    return repoScopedItems.filter(it => {
       if (filter === 'pending' && !['awaiting_confirm', 'draft_saved', 'failed'].includes(it.status)) return false;
       if (filter === 'active' && !['queued', 'reviewing'].includes(it.status)) return false;
       if (filter === 'issues' && !(it.verdict === 'issues' || it.status === 'commented' || it.status === 'rejected')) return false;
@@ -396,7 +421,14 @@ export const CodeReviewScreen = React.memo(function CodeReviewScreen({
       }
       return true;
     });
-  }, [items, filter, search]);
+  }, [repoScopedItems, filter, search]);
+
+  const selectRepoFilter = useCallback((repoName: string) => {
+    Haptics.selectionAsync().catch(() => {});
+    setSelectedRepo(repoName);
+    setRepoSheetOpen(false);
+    listRef.current?.scrollToOffset({ offset: 0, animated: false });
+  }, []);
 
   const handleTrigger = async () => {
     const raw = mrInput.trim();
@@ -488,46 +520,90 @@ export const CodeReviewScreen = React.memo(function CodeReviewScreen({
           </View>
         </GlassSurface>
 
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          style={styles.filterScroll}
-          contentContainerStyle={styles.filterRow}
-        >
-          {filterChips.map(([key, lbl]) => {
-            const active = filter === key;
-            const cnt = counts[key];
-            return (
-              <Pressable
-                key={key}
-                hitSlop={6}
-                onPress={() => {
-                  Haptics.selectionAsync().catch(() => {});
-                  setFilter(key);
-                  listRef.current?.scrollToOffset({ offset: 0, animated: false });
-                }}
+        <View style={styles.filterBarRow}>
+          {repoEntries.length >= 2 && (
+            <Pressable
+              hitSlop={6}
+              onPress={() => {
+                Haptics.selectionAsync().catch(() => {});
+                setRepoSheetOpen(true);
+              }}
+              style={({ pressed }) => [
+                styles.repoFilterPill,
+                {
+                  backgroundColor: selectedRepo ? theme.accentSoft : theme.sub,
+                  borderColor: selectedRepo ? theme.accentBorder : theme.border,
+                  opacity: pressed ? 0.8 : 1,
+                },
+              ]}
+            >
+              <Ionicons
+                name="folder-outline"
+                size={12}
+                color={selectedRepo ? theme.accent : theme.text3}
+              />
+              <Text
                 style={[
-                  styles.filterChip,
+                  styles.repoFilterLabel,
                   {
-                    backgroundColor: active ? theme.accentSoft : theme.sub,
-                    borderColor: active ? theme.accentBorder : theme.border,
+                    color: selectedRepo ? theme.accent : theme.text2,
+                    fontWeight: selectedRepo ? '700' : '600',
                   },
                 ]}
+                numberOfLines={1}
+                ellipsizeMode="tail"
               >
-                <Text
-                  style={{
-                    color: active ? theme.accent : theme.text2,
-                    fontSize: 12,
-                    fontWeight: active ? '700' : '500',
+                {selectedRepo || `全部仓库 (${repoEntries.length})`}
+              </Text>
+              <Ionicons
+                name="chevron-down"
+                size={12}
+                color={selectedRepo ? theme.accent : theme.text3}
+              />
+            </Pressable>
+          )}
+
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            style={styles.filterScroll}
+            contentContainerStyle={styles.filterRow}
+          >
+            {filterChips.map(([key, lbl]) => {
+              const active = filter === key;
+              const cnt = counts[key];
+              return (
+                <Pressable
+                  key={key}
+                  hitSlop={6}
+                  onPress={() => {
+                    Haptics.selectionAsync().catch(() => {});
+                    setFilter(key);
+                    listRef.current?.scrollToOffset({ offset: 0, animated: false });
                   }}
+                  style={[
+                    styles.filterChip,
+                    {
+                      backgroundColor: active ? theme.accentSoft : theme.sub,
+                      borderColor: active ? theme.accentBorder : theme.border,
+                    },
+                  ]}
                 >
-                  {lbl}
-                  {cnt > 0 ? ` ${cnt}` : ''}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </ScrollView>
+                  <Text
+                    style={{
+                      color: active ? theme.accent : theme.text2,
+                      fontSize: 12,
+                      fontWeight: active ? '700' : '500',
+                    }}
+                  >
+                    {lbl}
+                    {cnt > 0 ? ` ${cnt}` : ''}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+        </View>
       </View>
 
       <FlatList
@@ -561,6 +637,19 @@ export const CodeReviewScreen = React.memo(function CodeReviewScreen({
               <Text style={{ color: theme.text2, fontSize: 14, fontWeight: '600' }}>
                 {items.length > 0 ? '无匹配 MR' : '暂无代码评审记录'}
               </Text>
+              {items.length > 0 && selectedRepo ? (
+                <Pressable
+                  onPress={() => selectRepoFilter('')}
+                  style={[
+                    styles.filterChip,
+                    { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder },
+                  ]}
+                >
+                  <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '700' }}>
+                    查看全部仓库
+                  </Text>
+                </Pressable>
+              ) : null}
             </View>
           </GlassSurface>
         }
@@ -613,6 +702,132 @@ export const CodeReviewScreen = React.memo(function CodeReviewScreen({
           />
         </View>
       </BottomSheet>
+
+      <BottomSheet
+        visible={repoSheetOpen}
+        title="按仓库筛选"
+        theme={theme}
+        onClose={() => setRepoSheetOpen(false)}
+      >
+        <ScrollView
+          style={styles.repoSheetScroll}
+          showsVerticalScrollIndicator={false}
+          contentContainerStyle={styles.repoSheetList}
+        >
+          <Pressable
+            onPress={() => selectRepoFilter('')}
+            style={({ pressed }) => [
+              styles.repoSheetRow,
+              {
+                backgroundColor: !selectedRepo ? theme.accentSoft : theme.sub,
+                borderColor: !selectedRepo ? theme.accentBorder : theme.border,
+                opacity: pressed ? 0.82 : 1,
+              },
+            ]}
+          >
+            <Ionicons
+              name="layers-outline"
+              size={15}
+              color={!selectedRepo ? theme.accent : theme.text3}
+            />
+            <Text
+              style={[
+                styles.repoSheetName,
+                {
+                  color: !selectedRepo ? theme.accent : theme.text1,
+                  fontWeight: !selectedRepo ? '700' : '600',
+                },
+              ]}
+              numberOfLines={1}
+            >
+              全部仓库
+            </Text>
+            <View
+              style={[
+                styles.repoCountBadge,
+                {
+                  backgroundColor: !selectedRepo ? theme.card : theme.glassBgStrong,
+                  borderColor: !selectedRepo ? theme.accentBorder : theme.border,
+                },
+              ]}
+            >
+              <Text
+                style={{
+                  color: !selectedRepo ? theme.accent : theme.text2,
+                  fontSize: 11.5,
+                  fontWeight: '700',
+                  fontFamily: MONO_FONT,
+                }}
+              >
+                {items.length}
+              </Text>
+            </View>
+            {!selectedRepo && (
+              <Ionicons name="checkmark-circle" size={17} color={theme.accent} />
+            )}
+          </Pressable>
+
+          {repoEntries.map(entry => {
+            const active = selectedRepo === entry.name;
+            return (
+              <Pressable
+                key={entry.name}
+                onPress={() => selectRepoFilter(entry.name)}
+                style={({ pressed }) => [
+                  styles.repoSheetRow,
+                  {
+                    backgroundColor: active ? theme.accentSoft : theme.sub,
+                    borderColor: active ? theme.accentBorder : theme.border,
+                    opacity: pressed ? 0.82 : 1,
+                  },
+                ]}
+              >
+                <Ionicons
+                  name="folder-outline"
+                  size={15}
+                  color={active ? theme.accent : theme.text3}
+                />
+                <Text
+                  style={[
+                    styles.repoSheetName,
+                    {
+                      color: active ? theme.accent : theme.text1,
+                      fontWeight: active ? '700' : '500',
+                    },
+                  ]}
+                  numberOfLines={1}
+                  ellipsizeMode="middle"
+                >
+                  {entry.name}
+                </Text>
+                <View
+                  style={[
+                    styles.repoCountBadge,
+                    {
+                      backgroundColor: active ? theme.card : theme.glassBgStrong,
+                      borderColor: active ? theme.accentBorder : theme.border,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={{
+                      color: active ? theme.accent : theme.text2,
+                      fontSize: 11.5,
+                      fontWeight: '700',
+                      fontFamily: MONO_FONT,
+                    }}
+                  >
+                    {entry.count}
+                  </Text>
+                </View>
+                {active && (
+                  <Ionicons name="checkmark-circle" size={17} color={theme.accent} />
+                )}
+              </Pressable>
+            );
+          })}
+        </ScrollView>
+      </BottomSheet>
     </View>
   );
 });
@@ -646,11 +861,53 @@ const styles = StyleSheet.create({
     textAlignVertical: 'center',
     includeFontPadding: false,
   },
-  filterScroll: { flexGrow: 0 },
+  filterBarRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  repoFilterPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 9.5,
+    paddingVertical: 4.5,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexShrink: 0,
+    maxWidth: 148,
+  },
+  repoFilterLabel: {
+    fontSize: 12,
+    flexShrink: 1,
+  },
+  filterScroll: { flex: 1, flexGrow: 1 },
   filterRow: { flexDirection: 'row', gap: 6, paddingVertical: 1 },
   filterChip: {
     paddingHorizontal: 10.5,
     paddingVertical: 4.5,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  repoSheetScroll: { maxHeight: 360 },
+  repoSheetList: { gap: 7, paddingBottom: 10 },
+  repoSheetRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 9,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: RADIUS.md,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  repoSheetName: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: 13.5,
+  },
+  repoCountBadge: {
+    paddingHorizontal: 7.5,
+    paddingVertical: 2,
     borderRadius: RADIUS.pill,
     borderWidth: StyleSheet.hairlineWidth,
   },

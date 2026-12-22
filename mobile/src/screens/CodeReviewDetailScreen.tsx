@@ -15,6 +15,7 @@ import {
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
 import { BottomSheet } from '../components/BottomSheet';
@@ -28,6 +29,17 @@ import { RADIUS, type ThemePalette } from '../theme';
 import type { CodeReviewFinding, CodeReviewItem, MobileSyncSpaceInfo, MobileTaskSummary, RepoEntry } from '../types';
 
 const MONO_FONT = Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' });
+const CR_REVIEWED_STORAGE_KEY = 'starhelm_cr_reviewed_files_v1';
+
+interface DiffInlineFinding {
+  index: number;
+  severity: string;
+  title: string;
+  detail?: string;
+  suggestion?: string;
+  included?: boolean;
+  line?: number;
+}
 
 type ExtendedCodeReviewItem = CodeReviewItem & {
   submittedAt?: string;
@@ -143,8 +155,20 @@ function formatClockTime(iso?: string): string {
   return `${mo}-${dy} ${hh}:${mm}`;
 }
 
+const LINKED_EMPTY_SECTION_LABEL_SRC =
+  '(?:前置条件|复现步骤|预期结果|实际结果|问题描述|需求背景|背景|修改说明|改动说明|验收标准|影响范围|补充说明|备注)';
+const LINKED_EMPTY_LINE_RE = new RegExp(
+  `^\\s*#{0,6}\\s*(?:\\*{1,2}|_{1,2})?${LINKED_EMPTY_SECTION_LABEL_SRC}(?:\\*{1,2}|_{1,2})?\\s*[：:]?\\s*$`,
+  'gm',
+);
+const LINKED_EMPTY_INLINE_RE = new RegExp(
+  `(^|[\\s。；;，,、|])${LINKED_EMPTY_SECTION_LABEL_SRC}\\s*[：:]\\s*(?:[-—–·、，,；;]\\s*)*(?=(?:${LINKED_EMPTY_SECTION_LABEL_SRC}\\s*[：:]|$))`,
+  'g',
+);
+
 function cleanDescriptionPreview(raw: string): string {
-  return raw
+  const pre = String(raw || '').replace(LINKED_EMPTY_LINE_RE, '');
+  let s = pre
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
@@ -154,6 +178,89 @@ function cleanDescriptionPreview(raw: string): string {
     .replace(/[`*_~>|]/g, '')
     .replace(/\s+/g, ' ')
     .trim();
+  if (!s) return '';
+  for (let i = 0; i < 16; i++) {
+    const next = s.replace(LINKED_EMPTY_INLINE_RE, '$1').replace(/\s+/g, ' ').trim();
+    if (next === s) break;
+    s = next;
+  }
+  s = s.replace(/^[\s\-—–·•:：;；,，、|]+|[\s\-—–·•:：;；,，、|]+$/g, '').trim();
+  const realChars = s.replace(/[\s\-—–·•:：;；,，.。!！?？()（）[\]【】/\\|]+/g, '');
+  if (realChars.length < 4) return '';
+  return s;
+}
+
+function normalizeDiffPath(rawPath?: string): string {
+  return String(rawPath || '')
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^\.\//, '')
+    .replace(/^\/+/, '');
+}
+
+function extractLineNumberFromRef(rawRef: string): number {
+  const clean = String(rawRef || '')
+    .replace(/[\u200B\u2060]/g, '')
+    .trim()
+    .replace(/^['"`]|['"`]$/g, '');
+  if (!clean) return 0;
+  const ref = parseLocalFileRef(clean);
+  if (ref.linePart) {
+    const m = ref.linePart.match(/^(\d+)/);
+    if (m) {
+      const n = Number(m[1]);
+      if (Number.isFinite(n) && n > 0) return n;
+    }
+  }
+  const m2 = clean.match(/:(\d+)(?:-\d+)?$/);
+  if (m2) {
+    const n = Number(m2[1]);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return 0;
+}
+
+function extractDiffNewLineNumbers(diffText: string): Set<number> {
+  const lineSet = new Set<number>();
+  if (!diffText) return lineSet;
+  const rawLines = diffText.split('\n');
+  let newLine = 0;
+  for (const raw of rawLines) {
+    const ln = raw.replace(/\r$/, '');
+    const hunkM = ln.match(/^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@/);
+    if (hunkM) {
+      newLine = Number(hunkM[1]);
+      continue;
+    }
+    const lnumM = ln.match(/^L(\d+):/);
+    if (lnumM) {
+      const n = Number(lnumM[1]);
+      if (Number.isFinite(n) && n > 0) lineSet.add(n);
+      continue;
+    }
+    if (
+      ln.startsWith('diff --git') ||
+      ln.startsWith('=== FILE:') ||
+      ln.startsWith('+++ ') ||
+      ln.startsWith('--- ') ||
+      ln.startsWith('index ') ||
+      ln.startsWith('new file ') ||
+      ln.startsWith('deleted file ') ||
+      ln.startsWith('rename ') ||
+      ln.startsWith('Binary ') ||
+      ln.startsWith('\\ No newline')
+    ) {
+      continue;
+    }
+    if (newLine > 0) {
+      if (ln.startsWith('-')) {
+        continue;
+      }
+      lineSet.add(newLine);
+      newLine += 1;
+    }
+  }
+  return lineSet;
 }
 
 function formatFileLocation(filePath: string, line?: number): {
@@ -563,6 +670,11 @@ export function CodeReviewDetailScreen({
   const [fileDiffCache, setFileDiffCache] = useState<Record<string, string>>({});
   const [fileDiffLoading, setFileDiffLoading] = useState(false);
   const [fileDiffErr, setFileDiffErr] = useState('');
+  const [highlightDiffLine, setHighlightDiffLine] = useState<{ file: string; line: number } | null>(null);
+  const [diffFileFilter, setDiffFileFilter] = useState<'all' | 'unreviewed' | 'findings'>('all');
+  const [diffFileSearch, setDiffFileSearch] = useState('');
+  const [diffFileSearchOpen, setDiffFileSearchOpen] = useState(false);
+  const [reviewedFilesByMr, setReviewedFilesByMr] = useState<Record<string, Record<string, boolean>>>({});
 
   // Dirty draft guard so background refreshes don't overwrite active edits
   const dirtyRef = useRef(false);
@@ -602,21 +714,35 @@ export function CodeReviewDetailScreen({
     showToast(label);
   };
 
+  const mainScrollRef = useRef<ScrollView | null>(null);
+  const diffWrapYRef = useRef(0);
+  const diffCodeYRef = useRef(0);
+  const lastScrolledJumpKeyRef = useRef('');
+
   const matchedRepoPath = useMemo(() => {
     const direct = String(item.repoPath || '').trim();
-    if (direct) return direct;
-    const targetName = String(item.repoName || '').trim().toLowerCase();
-    if (!targetName || !Array.isArray(repos)) return undefined;
-    const exact = repos.find(r => r?.path && String(r.name || '').trim().toLowerCase() === targetName);
-    if (exact?.path) return exact.path;
-    const shortName = targetName.split('/').pop() || targetName;
-    const byShort = repos.find(r => {
-      if (!r?.path) return false;
-      const rn = String(r.name || '').trim().toLowerCase();
-      const base = r.path.replace(/[\\/]+$/, '').split(/[\\/]/).pop()?.toLowerCase() || '';
-      return rn === shortName || base === shortName;
-    });
-    return byShort?.path || undefined;
+    const isLocalPath = /^[A-Za-z]:[\\/]|^\\\\|^\//.test(direct);
+    if (direct && isLocalPath) return direct;
+    if (!Array.isArray(repos) || repos.length === 0) return undefined;
+    const candidates = [
+      String(item.repoName || '').trim(),
+      direct ? direct.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || '' : '',
+    ]
+      .map(s => s.trim().toLowerCase())
+      .filter(Boolean);
+    for (const targetName of candidates) {
+      const exact = repos.find(r => r?.path && String(r.name || '').trim().toLowerCase() === targetName);
+      if (exact?.path) return exact.path;
+      const shortName = targetName.split('/').pop() || targetName;
+      const byShort = repos.find(r => {
+        if (!r?.path) return false;
+        const rn = String(r.name || '').trim().toLowerCase();
+        const base = r.path.replace(/[\\/]+$/, '').split(/[\\/]/).pop()?.toLowerCase() || '';
+        return rn === shortName || base === shortName;
+      });
+      if (byShort?.path) return byShort.path;
+    }
+    return undefined;
   }, [item.repoPath, item.repoName, repos]);
 
   useEffect(() => {
@@ -660,7 +786,27 @@ export function CodeReviewDetailScreen({
   useEffect(() => {
     setLinkSheetOpen(false);
     setHistBriefOpen({});
+    setHighlightDiffLine(null);
+    setDiffFileFilter('all');
+    setDiffFileSearch('');
+    setDiffFileSearchOpen(false);
   }, [item.id]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void AsyncStorage.getItem(CR_REVIEWED_STORAGE_KEY)
+      .then(raw => {
+        if (cancelled || !mountedRef.current || !raw) return;
+        const parsed = JSON.parse(raw) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          setReviewedFilesByMr(parsed as Record<string, Record<string, boolean>>);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -763,6 +909,10 @@ export function CodeReviewDetailScreen({
   const cleanedDescPreview = useMemo(
     () => (item.description ? cleanDescriptionPreview(item.description) : ''),
     [item.description],
+  );
+  const cleanedLinkedSummary = useMemo(
+    () => (item.linkedWorkitemSummary ? cleanDescriptionPreview(item.linkedWorkitemSummary) : ''),
+    [item.linkedWorkitemSummary],
   );
 
   const orderedFindings = useMemo(
@@ -919,6 +1069,15 @@ export function CodeReviewDetailScreen({
     };
   }, [files.length, changedFileLookup]);
 
+  const resolveChangedFileRefWithLine = useMemo(() => {
+    return (rawRef: string): string | null => {
+      const matched = resolveChangedFileRef(rawRef);
+      if (!matched) return null;
+      const ln = extractLineNumberFromRef(rawRef);
+      return ln > 0 ? `${matched}:${ln}` : matched;
+    };
+  }, [resolveChangedFileRef]);
+
   const preparedChangeBrief = useMemo(
     () => prepareChangeBriefForDisplay(item.changeBrief || '', resolveChangedFileRef, fileStatsByPath),
     [item.changeBrief, resolveChangedFileRef, fileStatsByPath],
@@ -928,18 +1087,25 @@ export function CodeReviewDetailScreen({
     return (rawRef: string): string | null => {
       const clean = String(rawRef || '').replace(/[\u200B\u2060]/g, '').trim();
       if (!clean) return null;
+      const ln = extractLineNumberFromRef(clean);
       const changed = resolveChangedFileRef(clean);
-      if (changed) return changed;
-      return preparedChangeBrief.extractedPathMap.get(clean.toLowerCase()) || null;
+      if (changed) return ln > 0 ? `${changed}:${ln}` : changed;
+      const extracted = preparedChangeBrief.extractedPathMap.get(clean.toLowerCase()) || null;
+      if (!extracted) return null;
+      return ln > 0 && !/:\d+(?:-\d+)?$/.test(extracted) ? `${extracted}:${ln}` : extracted;
     };
   }, [resolveChangedFileRef, preparedChangeBrief.extractedPathMap]);
 
   const handleMarkdownFilePress = (fileRef: string): boolean => {
     const matched = resolveChangedFileRef(fileRef);
     if (!matched) return false;
+    const targetLine = extractLineNumberFromRef(fileRef);
     Haptics.selectionAsync().catch(() => {});
     setCompactHeroExpanded(false);
+    setDiffFileFilter('all');
+    setDiffFileSearch('');
     setTab('diff');
+    setHighlightDiffLine(targetLine > 0 ? { file: matched, line: targetLine } : null);
     void loadSingleFile(matched);
     return true;
   };
@@ -1011,17 +1177,50 @@ export function CodeReviewDetailScreen({
       .slice(0, 30);
   }, [tasks, linkTaskQuery]);
 
-  const jumpToFindingFile = (filePath: string) => {
+  const jumpToFindingFile = (filePath: string, line?: number) => {
     if (!filePath) return;
     Haptics.selectionAsync().catch(() => {});
+    const targetLine = line && line > 0 ? line : extractLineNumberFromRef(filePath);
     const matched = resolveChangedFileRef(filePath);
     if (matched) {
+      setCompactHeroExpanded(false);
+      setDiffFileFilter('all');
+      setDiffFileSearch('');
       setTab('diff');
+      setHighlightDiffLine(targetLine > 0 ? { file: matched, line: targetLine } : null);
       void loadSingleFile(matched);
       return;
     }
     const fileName = filePath.split(/[\\/]/).pop() || filePath;
     openFilePreview(filePath, { baseDir: matchedRepoPath, title: fileName });
+  };
+
+  const openFindingEditor = (idx: number) => {
+    const f = findings[idx];
+    if (!f) return;
+    Haptics.selectionAsync().catch(() => {});
+    setFindingEditor({
+      index: idx,
+      severity: f.severity === 'blocker' ? 'blocker' : 'suggestion',
+      filePath: f.filePath || '',
+      line: f.line ? String(f.line) : '',
+      title: f.title || '',
+      detail: f.detail || '',
+      suggestion: f.suggestion || '',
+    });
+  };
+
+  const openNewFindingAtLine = (filePath: string, lineNo: number) => {
+    Haptics.selectionAsync().catch(() => {});
+    setFindingEditor({
+      index: -1,
+      severity: 'suggestion',
+      filePath: filePath || '',
+      line: lineNo > 0 ? String(lineNo) : '',
+      title: '',
+      detail: '',
+      suggestion: '',
+    });
   };
 
   const buildSubmitFindings = (): CodeReviewFinding[] =>
@@ -1300,6 +1499,87 @@ export function CodeReviewDetailScreen({
   const emphasizePassBtn = publishInfo.isPublished ? pendingPublishCnt === 0 : pendingPublishCnt === 0;
   const showDraftAction = publishInfo.isPublished ? unpublishedSelectedCnt > 0 : pendingPublishCnt > 0;
   const activeDiffFile = selectedFile || files[0]?.path || '';
+  const currentMrReviewed = reviewedFilesByMr[item.id] || {};
+  const reviewedFileCount = useMemo(
+    () => files.reduce((acc, f) => acc + (currentMrReviewed[f.path] ? 1 : 0), 0),
+    [files, currentMrReviewed],
+  );
+  const filesWithFindingsCount = useMemo(
+    () => files.filter(f => (findingsByFile.get(f.path)?.length || 0) > 0).length,
+    [files, findingsByFile],
+  );
+  const filteredDiffFiles = useMemo(() => {
+    const q = diffFileSearch.trim().toLowerCase();
+    return files.filter(f => {
+      if (diffFileFilter === 'unreviewed' && currentMrReviewed[f.path]) return false;
+      if (diffFileFilter === 'findings' && !(findingsByFile.get(f.path)?.length)) return false;
+      if (q && !f.path.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [files, diffFileFilter, diffFileSearch, currentMrReviewed, findingsByFile]);
+  const activeFileReviewed = Boolean(activeDiffFile && currentMrReviewed[activeDiffFile]);
+
+  const toggleFileReviewed = (filePath: string) => {
+    if (!filePath) return;
+    Haptics.selectionAsync().catch(() => {});
+    const wasReviewed = Boolean(reviewedFilesByMr[item.id]?.[filePath]);
+    setReviewedFilesByMr(prev => {
+      const mrMap = { ...(prev[item.id] || {}) };
+      if (mrMap[filePath]) {
+        delete mrMap[filePath];
+      } else {
+        mrMap[filePath] = true;
+      }
+      const next = { ...prev, [item.id]: mrMap };
+      const keys = Object.keys(next);
+      const toSave =
+        keys.length > 80
+          ? Object.fromEntries(keys.slice(-80).map(k => [k, next[k]]))
+          : next;
+      void AsyncStorage.setItem(CR_REVIEWED_STORAGE_KEY, JSON.stringify(toSave)).catch(() => {});
+      return next;
+    });
+    if (!wasReviewed && diffFileFilter === 'unreviewed') {
+      const nextUnreviewed = files.find(f => f.path !== filePath && !currentMrReviewed[f.path]);
+      if (nextUnreviewed) {
+        void loadSingleFile(nextUnreviewed.path);
+      }
+    }
+  };
+
+  const { activeFileFindingsByLine, unanchoredActiveFileFindings } = useMemo(() => {
+    const byLine: Record<number, DiffInlineFinding[]> = {};
+    const unanchored: DiffInlineFinding[] = [];
+    if (!activeDiffFile || findings.length === 0) {
+      return { activeFileFindingsByLine: byLine, unanchoredActiveFileFindings: unanchored };
+    }
+    const normSel = normalizeDiffPath(activeDiffFile).toLowerCase();
+    const diffLineSet = extractDiffNewLineNumbers(fileDiffCache[activeDiffFile] || '');
+    findings.forEach((f, idx) => {
+      const fn = normalizeDiffPath(f.filePath).toLowerCase();
+      if (!fn || (fn !== normSel && !fn.endsWith('/' + normSel) && !normSel.endsWith('/' + fn))) {
+        return;
+      }
+      const entry: DiffInlineFinding = {
+        index: idx,
+        severity: f.severity,
+        title: f.title,
+        detail: f.detail,
+        suggestion: f.suggestion,
+        included: f.included,
+        line: f.line,
+      };
+      const ln = Number(f.line || 0);
+      if (ln > 0 && (diffLineSet.size === 0 || diffLineSet.has(ln))) {
+        if (!byLine[ln]) byLine[ln] = [];
+        byLine[ln].push(entry);
+      } else {
+        unanchored.push(entry);
+      }
+    });
+    return { activeFileFindingsByLine: byLine, unanchoredActiveFileFindings: unanchored };
+  }, [activeDiffFile, findings, fileDiffCache]);
+
   const isCompactHeroTab = tab === 'review' || tab === 'diff';
   const showFullHero = !isCompactHeroTab || compactHeroExpanded;
   const branchFlowCopyText = item.sourceBranch && item.targetBranch
@@ -1457,6 +1737,7 @@ export function CodeReviewDetailScreen({
       </View>
 
       <ScrollView
+        ref={mainScrollRef}
         contentContainerStyle={[styles.body, { paddingBottom: canEditOpinion ? 36 : 48 }]}
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
@@ -1854,9 +2135,9 @@ export function CodeReviewDetailScreen({
                         </Text>
                       </Pressable>
                     ) : null}
-                    {item.linkedWorkitemSummary ? (
+                    {cleanedLinkedSummary ? (
                       <Text style={{ color: theme.text3, fontSize: 12, lineHeight: 18 }} numberOfLines={3} selectable>
-                        {cleanDescriptionPreview(item.linkedWorkitemSummary)}
+                        {cleanedLinkedSummary}
                       </Text>
                     ) : null}
                   </>
@@ -2066,7 +2347,7 @@ export function CodeReviewDetailScreen({
                       compact
                       baseDir={matchedRepoPath}
                       onFilePress={handleMarkdownFilePress}
-                      resolveCodeFileRef={resolveChangedFileRef}
+                      resolveCodeFileRef={resolveChangedFileRefWithLine}
                     />
                   </View>
                 )}
@@ -2075,67 +2356,272 @@ export function CodeReviewDetailScreen({
           </>
         ) : tab === 'diff' ? (
           files.length > 0 ? (
-            <View style={{ gap: 10 }}>
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                contentContainerStyle={{ gap: 7, paddingVertical: 2 }}
-              >
-                {files.map(f => {
-                  const active = activeDiffFile === f.path;
-                  const base = f.path.split('/').pop() || f.path;
-                  const fMatches = findingsByFile.get(f.path) || [];
-                  const hasBlocker = fMatches.some(x => x.severity === 'blocker');
-                  return (
-                    <Pressable
-                      key={f.path}
-                      onPress={() => void loadSingleFile(f.path)}
+            <View
+              style={{ gap: 9 }}
+              onLayout={e => {
+                diffWrapYRef.current = e.nativeEvent.layout.y;
+              }}
+            >
+              {files.length > 1 && (
+                <View style={styles.diffToolbarWrap}>
+                  <View style={styles.diffToolbarRow}>
+                    <View
                       style={[
-                        styles.fileChip,
+                        styles.diffProgressPill,
                         {
-                          backgroundColor: active ? theme.accentSoft : theme.sub,
-                          borderColor: active ? theme.accentBorder : theme.border,
+                          backgroundColor:
+                            reviewedFileCount === files.length && files.length > 0
+                              ? theme.okSoft
+                              : theme.sub,
+                          borderColor:
+                            reviewedFileCount === files.length && files.length > 0
+                              ? theme.okBorder
+                              : theme.border,
                         },
                       ]}
                     >
+                      <Ionicons
+                        name={
+                          reviewedFileCount === files.length && files.length > 0
+                            ? 'checkmark-done'
+                            : 'checkmark-circle-outline'
+                        }
+                        size={12}
+                        color={
+                          reviewedFileCount === files.length && files.length > 0
+                            ? theme.ok
+                            : theme.text3
+                        }
+                      />
                       <Text
                         style={{
-                          color: active ? theme.accent : theme.text1,
-                          fontSize: 12,
-                          fontWeight: active ? '700' : '500',
+                          color:
+                            reviewedFileCount === files.length && files.length > 0
+                              ? theme.ok
+                              : theme.text2,
+                          fontSize: 11,
+                          fontWeight: '700',
                           fontFamily: MONO_FONT,
                         }}
                       >
-                        {base}
+                        已审 {reviewedFileCount}/{files.length}
                       </Text>
-                      <Text style={{ color: theme.ok, fontSize: 10.5, fontWeight: '600', fontFamily: MONO_FONT }}>
-                        +{f.added || 0}
-                      </Text>
-                      <Text style={{ color: theme.err, fontSize: 10.5, fontWeight: '600', fontFamily: MONO_FONT }}>
-                        -{f.deletedLines || 0}
-                      </Text>
-                      {fMatches.length > 0 && (
-                        <View
-                          style={[
-                            styles.fileBadge,
-                            { backgroundColor: hasBlocker ? theme.errSoft : theme.warnSoft },
-                          ]}
-                        >
-                          <Text
-                            style={{
-                              color: hasBlocker ? theme.err : theme.warn,
-                              fontSize: 10,
-                              fontWeight: '700',
+                    </View>
+
+                    <View
+                      style={[
+                        styles.diffSegTrack,
+                        { backgroundColor: theme.sub, borderColor: theme.border },
+                      ]}
+                    >
+                      {(
+                        [
+                          ['all', '全部'],
+                          ['unreviewed', '未审'],
+                          ['findings', filesWithFindingsCount > 0 ? `有问题 ${filesWithFindingsCount}` : '有问题'],
+                        ] as const
+                      ).map(([fltKey, fltLbl]) => {
+                        const active = diffFileFilter === fltKey;
+                        return (
+                          <Pressable
+                            key={fltKey}
+                            hitSlop={4}
+                            onPress={() => {
+                              Haptics.selectionAsync().catch(() => {});
+                              setDiffFileFilter(fltKey);
                             }}
+                            style={[
+                              styles.diffSegBtn,
+                              active && {
+                                backgroundColor: theme.accentSoft,
+                                borderColor: theme.accentBorder,
+                                borderWidth: StyleSheet.hairlineWidth,
+                              },
+                            ]}
                           >
-                            {fMatches.length}
-                          </Text>
-                        </View>
+                            <Text
+                              style={{
+                                color: active ? theme.accent : theme.text3,
+                                fontSize: 11,
+                                fontWeight: active ? '700' : '600',
+                              }}
+                              numberOfLines={1}
+                            >
+                              {fltLbl}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+
+                    {files.length > 4 && (
+                      <Pressable
+                        hitSlop={6}
+                        onPress={() => {
+                          Haptics.selectionAsync().catch(() => {});
+                          setDiffFileSearchOpen(prev => {
+                            if (prev) setDiffFileSearch('');
+                            return !prev;
+                          });
+                        }}
+                        style={[
+                          styles.diffSearchIconBtn,
+                          {
+                            backgroundColor:
+                              diffFileSearchOpen || diffFileSearch.trim()
+                                ? theme.accentSoft
+                                : theme.sub,
+                            borderColor:
+                              diffFileSearchOpen || diffFileSearch.trim()
+                                ? theme.accentBorder
+                                : theme.border,
+                          },
+                        ]}
+                      >
+                        <Ionicons
+                          name={diffFileSearchOpen ? 'close' : 'search-outline'}
+                          size={13.5}
+                          color={
+                            diffFileSearchOpen || diffFileSearch.trim()
+                              ? theme.accent
+                              : theme.text2
+                          }
+                        />
+                      </Pressable>
+                    )}
+                  </View>
+
+                  {files.length > 4 && diffFileSearchOpen && (
+                    <View
+                      style={[
+                        styles.diffSearchBar,
+                        { backgroundColor: theme.sub, borderColor: theme.border },
+                      ]}
+                    >
+                      <Ionicons name="search-outline" size={13.5} color={theme.text3} />
+                      <TextInput
+                        style={[styles.diffSearchInput, { color: theme.text1 }]}
+                        value={diffFileSearch}
+                        onChangeText={setDiffFileSearch}
+                        placeholder="按文件名或路径筛选…"
+                        placeholderTextColor={theme.text3}
+                        autoCapitalize="none"
+                        returnKeyType="search"
+                      />
+                      {diffFileSearch.length > 0 && (
+                        <Pressable onPress={() => setDiffFileSearch('')} hitSlop={8}>
+                          <Ionicons name="close-circle" size={14} color={theme.text3} />
+                        </Pressable>
                       )}
-                    </Pressable>
-                  );
-                })}
-              </ScrollView>
+                    </View>
+                  )}
+                </View>
+              )}
+
+              {filteredDiffFiles.length > 0 ? (
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={{ gap: 7, paddingVertical: 2 }}
+                >
+                  {filteredDiffFiles.map(f => {
+                    const active = activeDiffFile === f.path;
+                    const isReviewed = Boolean(currentMrReviewed[f.path]);
+                    const base = f.path.split('/').pop() || f.path;
+                    const fMatches = findingsByFile.get(f.path) || [];
+                    const hasBlocker = fMatches.some(x => x.severity === 'blocker');
+                    return (
+                      <Pressable
+                        key={f.path}
+                        onPress={() => {
+                          if (highlightDiffLine && highlightDiffLine.file !== f.path) {
+                            setHighlightDiffLine(null);
+                          }
+                          void loadSingleFile(f.path);
+                        }}
+                        style={[
+                          styles.fileChip,
+                          {
+                            backgroundColor: active ? theme.accentSoft : theme.sub,
+                            borderColor: active
+                              ? theme.accentBorder
+                              : isReviewed
+                                ? theme.okBorder
+                                : theme.border,
+                          },
+                        ]}
+                      >
+                        {isReviewed && (
+                          <Ionicons name="checkmark-circle" size={12.5} color={theme.ok} />
+                        )}
+                        <Text
+                          style={{
+                            color: active ? theme.accent : theme.text1,
+                            fontSize: 12,
+                            fontWeight: active ? '700' : '500',
+                            fontFamily: MONO_FONT,
+                          }}
+                        >
+                          {base}
+                        </Text>
+                        <Text style={{ color: theme.ok, fontSize: 10.5, fontWeight: '600', fontFamily: MONO_FONT }}>
+                          +{f.added || 0}
+                        </Text>
+                        <Text style={{ color: theme.err, fontSize: 10.5, fontWeight: '600', fontFamily: MONO_FONT }}>
+                          -{f.deletedLines || 0}
+                        </Text>
+                        {fMatches.length > 0 && (
+                          <View
+                            style={[
+                              styles.fileBadge,
+                              { backgroundColor: hasBlocker ? theme.errSoft : theme.warnSoft },
+                            ]}
+                          >
+                            <Text
+                              style={{
+                                color: hasBlocker ? theme.err : theme.warn,
+                                fontSize: 10,
+                                fontWeight: '700',
+                              }}
+                            >
+                              {fMatches.length}
+                            </Text>
+                          </View>
+                        )}
+                      </Pressable>
+                    );
+                  })}
+                </ScrollView>
+              ) : (
+                <View
+                  style={[
+                    styles.diffEmptyFilterRow,
+                    { backgroundColor: theme.sub, borderColor: theme.border },
+                  ]}
+                >
+                  <Ionicons
+                    name={diffFileFilter === 'unreviewed' && !diffFileSearch.trim() ? 'checkmark-done-circle-outline' : 'filter-outline'}
+                    size={14}
+                    color={diffFileFilter === 'unreviewed' && !diffFileSearch.trim() ? theme.ok : theme.text3}
+                  />
+                  <Text style={{ color: theme.text2, fontSize: 12, flex: 1 }}>
+                    {diffFileFilter === 'unreviewed' && !diffFileSearch.trim()
+                      ? '全部改动文件均已标记已审'
+                      : '当前筛选条件下无匹配文件'}
+                  </Text>
+                  <Pressable
+                    onPress={() => {
+                      Haptics.selectionAsync().catch(() => {});
+                      setDiffFileFilter('all');
+                      setDiffFileSearch('');
+                    }}
+                    hitSlop={6}
+                    style={[styles.miniPillBtn, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}
+                  >
+                    <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }}>全部</Text>
+                  </Pressable>
+                </View>
+              )}
 
               {activeDiffFile ? (
                 <View style={[styles.diffPathBar, { backgroundColor: theme.sub, borderColor: theme.border }]}>
@@ -2153,6 +2639,27 @@ export function CodeReviewDetailScreen({
                       {activeDiffFile}
                     </Text>
                     <Ionicons name="copy-outline" size={12} color={theme.text3} />
+                  </Pressable>
+                  <Pressable
+                    onPress={() => toggleFileReviewed(activeDiffFile)}
+                    hitSlop={6}
+                    style={[
+                      styles.miniPillBtn,
+                      {
+                        backgroundColor: activeFileReviewed ? theme.okSoft : theme.card,
+                        borderColor: activeFileReviewed ? theme.okBorder : theme.border,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={{
+                        color: activeFileReviewed ? theme.ok : theme.text2,
+                        fontSize: 10.5,
+                        fontWeight: '700',
+                      }}
+                    >
+                      {activeFileReviewed ? '✓ 已审' : '标记已审'}
+                    </Text>
                   </Pressable>
                   <Pressable
                     onPress={() => {
@@ -2199,7 +2706,113 @@ export function CodeReviewDetailScreen({
                   </View>
                 </GlassSurface>
               ) : fileDiffCache[activeDiffFile] ? (
-                <DiffCodeView theme={theme} diff={fileDiffCache[activeDiffFile]} maxLines={320} />
+                <>
+                  {unanchoredActiveFileFindings.length > 0 && (
+                    <View
+                      style={[
+                        styles.unanchoredWrap,
+                        { backgroundColor: theme.card, borderColor: theme.border },
+                      ]}
+                    >
+                      <View style={styles.unanchoredHeader}>
+                        <Ionicons name="chatbubble-ellipses-outline" size={12} color={theme.text3} />
+                        <Text style={{ color: theme.text3, fontSize: 11, fontWeight: '600' }}>
+                          文件级评审意见 ({unanchoredActiveFileFindings.length})
+                        </Text>
+                      </View>
+                      {unanchoredActiveFileFindings.map(entry => {
+                        const isBlocker = entry.severity === 'blocker';
+                        return (
+                          <Pressable
+                            key={`unanchored_${entry.index}`}
+                            disabled={!canEditOpinion}
+                            onPress={() => canEditOpinion && openFindingEditor(entry.index)}
+                            style={({ pressed }) => [
+                              styles.unanchoredItem,
+                              {
+                                backgroundColor: isBlocker ? theme.errSoft : theme.warnSoft,
+                                borderColor: isBlocker ? theme.errBorder : theme.warnBorder,
+                                opacity: pressed ? 0.78 : entry.included === false ? 0.62 : 1,
+                              },
+                            ]}
+                          >
+                            <View
+                              style={[
+                                styles.unanchoredSevTag,
+                                { backgroundColor: isBlocker ? theme.err : theme.warn },
+                              ]}
+                            >
+                              <Text
+                                style={{
+                                  color: theme.mode === 'dark' ? '#0B1120' : '#FFFFFF',
+                                  fontSize: 10,
+                                  fontWeight: '700',
+                                }}
+                              >
+                                {isBlocker ? '需修改' : '建议'}
+                              </Text>
+                            </View>
+                            {entry.line && entry.line > 0 ? (
+                              <Text
+                                style={{
+                                  color: theme.text3,
+                                  fontSize: 10.5,
+                                  fontWeight: '700',
+                                  fontFamily: MONO_FONT,
+                                }}
+                              >
+                                L{entry.line}
+                              </Text>
+                            ) : null}
+                            <Text
+                              style={{ color: theme.text1, fontSize: 12, fontWeight: '600', flex: 1 }}
+                              numberOfLines={2}
+                            >
+                              {entry.title}
+                            </Text>
+                            {canEditOpinion && (
+                              <Ionicons name="create-outline" size={12.5} color={theme.text3} />
+                            )}
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  )}
+                  <View
+                    onLayout={e => {
+                      diffCodeYRef.current = e.nativeEvent.layout.y;
+                    }}
+                  >
+                    <DiffCodeView
+                      theme={theme}
+                      diff={fileDiffCache[activeDiffFile]}
+                      maxLines={320}
+                      filePath={activeDiffFile}
+                      highlightLine={
+                        highlightDiffLine && highlightDiffLine.file === activeDiffFile
+                          ? highlightDiffLine.line
+                          : undefined
+                      }
+                      findingsByLine={activeFileFindingsByLine}
+                      onPressLine={
+                        canEditOpinion
+                          ? lineNo => openNewFindingAtLine(activeDiffFile, lineNo)
+                          : undefined
+                      }
+                      onPressFinding={canEditOpinion ? openFindingEditor : undefined}
+                      onHighlightLineLayout={lineY => {
+                        if (!highlightDiffLine || highlightDiffLine.file !== activeDiffFile) return;
+                        const jumpKey = `${item.id}|${activeDiffFile}|${highlightDiffLine.line}`;
+                        if (lastScrolledJumpKeyRef.current === jumpKey) return;
+                        lastScrolledJumpKeyRef.current = jumpKey;
+                        const targetY = Math.max(0, diffWrapYRef.current + diffCodeYRef.current + lineY - 96);
+                        requestAnimationFrame(() => {
+                          mainScrollRef.current?.scrollTo({ y: targetY, animated: true });
+                        });
+                      }}
+                    />
+                  </View>
+                </>
               ) : (
                 <GlassSurface theme={theme} strong blur={false} radius={RADIUS.lg}>
                   <View style={styles.stateCard}>
@@ -2227,7 +2840,12 @@ export function CodeReviewDetailScreen({
               </View>
             </GlassSurface>
           ) : diffText ? (
-            <DiffCodeView theme={theme} diff={diffText} maxLines={260} />
+            <DiffCodeView
+              theme={theme}
+              diff={diffText}
+              maxLines={260}
+              filePath={undefined}
+            />
           ) : (
             <GlassSurface theme={theme} strong blur={false} radius={RADIUS.lg}>
               <View style={styles.stateCard}>
@@ -2327,7 +2945,7 @@ export function CodeReviewDetailScreen({
                           compact
                           baseDir={matchedRepoPath}
                           onFilePress={handleMarkdownFilePress}
-                          resolveCodeFileRef={resolveChangedFileRef}
+                          resolveCodeFileRef={resolveChangedFileRefWithLine}
                         />
                       ) : null}
                       {h.changeBrief ? (
@@ -2365,7 +2983,12 @@ export function CodeReviewDetailScreen({
                                   resolveCodeFileRef={raw => {
                                     const clean = String(raw || '').replace(/[\u200B\u2060]/g, '').trim();
                                     if (!clean) return null;
-                                    return resolveChangedFileRef(clean) || prepHist.extractedPathMap.get(clean.toLowerCase()) || null;
+                                    const ln = extractLineNumberFromRef(clean);
+                                    const changed = resolveChangedFileRef(clean);
+                                    if (changed) return ln > 0 ? `${changed}:${ln}` : changed;
+                                    const extracted = prepHist.extractedPathMap.get(clean.toLowerCase()) || null;
+                                    if (!extracted) return null;
+                                    return ln > 0 && !/:\d+(?:-\d+)?$/.test(extracted) ? `${extracted}:${ln}` : extracted;
                                   }}
                                 />
                               </View>
@@ -2418,7 +3041,14 @@ export function CodeReviewDetailScreen({
                 </Pressable>
                 {descExpanded && (
                   <View style={[styles.descBody, { borderTopColor: theme.border }]}>
-                    <MarkdownView theme={theme} content={item.description} compact baseDir={matchedRepoPath} />
+                    <MarkdownView
+                      theme={theme}
+                      content={item.description}
+                      compact
+                      baseDir={matchedRepoPath}
+                      onFilePress={handleMarkdownFilePress}
+                      resolveCodeFileRef={resolveChangedFileRefWithLine}
+                    />
                   </View>
                 )}
               </GlassSurface>
@@ -2492,7 +3122,7 @@ export function CodeReviewDetailScreen({
                       content={summary}
                       baseDir={matchedRepoPath}
                       onFilePress={handleMarkdownFilePress}
-                      resolveCodeFileRef={resolveChangedFileRef}
+                      resolveCodeFileRef={resolveChangedFileRefWithLine}
                     />
                   </View>
                 ) : (
@@ -2606,7 +3236,7 @@ export function CodeReviewDetailScreen({
               </View>
 
               {findings.length === 0 ? (
-                !isWorking && item.status !== 'failed' && item.verdict === 'pass' ? (
+                !isWorking && item.status !== 'failed' && (item.verdict === 'pass' || item.status === 'passed') ? (
                   <GlassSurface theme={theme} blur={false} radius={RADIUS.lg} style={{ borderColor: theme.okBorder }}>
                     <View style={[styles.cardInner, { flexDirection: 'row', alignItems: 'center', gap: 8 }]}>
                       <Ionicons name="checkmark-circle" size={18} color={theme.ok} />
@@ -2742,17 +3372,7 @@ export function CodeReviewDetailScreen({
                                   styles.editBtnPill,
                                   { backgroundColor: theme.sub, borderColor: theme.border },
                                 ]}
-                                onPress={() => {
-                                  setFindingEditor({
-                                    index: idx,
-                                    severity: isBlocker ? 'blocker' : 'suggestion',
-                                    filePath: f.filePath || '',
-                                    line: f.line ? String(f.line) : '',
-                                    title: f.title || '',
-                                    detail: f.detail || '',
-                                    suggestion: f.suggestion || '',
-                                  });
-                                }}
+                                onPress={() => openFindingEditor(idx)}
                               >
                                 <Ionicons name="create-outline" size={12.5} color={theme.text2} />
                                 <Text style={{ color: theme.text2, fontSize: 11.5, fontWeight: '600' }}>编辑</Text>
@@ -2772,7 +3392,7 @@ export function CodeReviewDetailScreen({
                           {loc ? (
                             <Pressable
                               onPress={() => {
-                                jumpToFindingFile(f.filePath);
+                                jumpToFindingFile(f.filePath, f.line);
                               }}
                               onLongPress={() =>
                                 copyWithFeedback(
@@ -2843,7 +3463,7 @@ export function CodeReviewDetailScreen({
                                 compact
                                 baseDir={matchedRepoPath}
                                 onFilePress={handleMarkdownFilePress}
-                                resolveCodeFileRef={resolveChangedFileRef}
+                                resolveCodeFileRef={resolveChangedFileRefWithLine}
                               />
                             </View>
                           ) : null}
@@ -2871,7 +3491,7 @@ export function CodeReviewDetailScreen({
                                 compact
                                 baseDir={matchedRepoPath}
                                 onFilePress={handleMarkdownFilePress}
-                                resolveCodeFileRef={resolveChangedFileRef}
+                                resolveCodeFileRef={resolveChangedFileRefWithLine}
                               />
                             </View>
                           ) : null}
@@ -2991,6 +3611,12 @@ export function CodeReviewDetailScreen({
               </View>
             ) : (
               <View style={styles.footCol}>
+                <View style={styles.footPublishedHint}>
+                  <Ionicons name="checkmark-circle" size={11.5} color={theme.ok} />
+                  <Text style={{ color: theme.ok, fontSize: 11, fontWeight: '600', lineHeight: 14 }} numberOfLines={1}>
+                    已审批通过 · 可按需追加评审意见
+                  </Text>
+                </View>
                 <View style={styles.foot}>
                   <GlassButton
                     theme={theme}
@@ -3754,6 +4380,102 @@ const styles = StyleSheet.create({
   },
 
   // Diff & History Tabs
+  diffToolbarWrap: {
+    gap: 6,
+  },
+  diffToolbarRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  diffProgressPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 4.5,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexShrink: 0,
+  },
+  diffSegTrack: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    padding: 2,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    gap: 2,
+  },
+  diffSegBtn: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 6,
+    paddingVertical: 3.5,
+    borderRadius: RADIUS.pill,
+  },
+  diffSearchIconBtn: {
+    width: 28,
+    height: 28,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  diffSearchBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    paddingHorizontal: 10,
+    minHeight: 33,
+    borderRadius: RADIUS.md,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  diffSearchInput: {
+    flex: 1,
+    fontSize: 12.5,
+    lineHeight: 18,
+    paddingVertical: 0,
+    textAlignVertical: 'center',
+    includeFontPadding: false,
+  },
+  diffEmptyFilterRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: RADIUS.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  unanchoredWrap: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: RADIUS.md,
+    padding: 9,
+    gap: 6,
+  },
+  unanchoredHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  unanchoredItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 8.5,
+    paddingVertical: 6.5,
+    borderRadius: RADIUS.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  unanchoredSevTag: {
+    paddingHorizontal: 5.5,
+    paddingVertical: 1.5,
+    borderRadius: 5,
+    flexShrink: 0,
+  },
   fileChip: {
     flexDirection: 'row',
     alignItems: 'center',

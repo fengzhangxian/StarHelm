@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { FlatList, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
 import { GlassSpinner } from './LiquidGlass';
@@ -17,6 +17,12 @@ import {
   type CleanedStep,
   type ConversationItem,
 } from '../utils/agentSteps';
+import {
+  getSyntaxTokenColor,
+  parseAndHighlightDiff,
+  type ParsedDiffLine,
+  type SyntaxSpan,
+} from '../utils/syntaxHighlight';
 import { useTaskScreen } from '../utils/liveStreamStore';
 import { RADIUS, type ThemePalette } from '../theme';
 import type { TaskStep } from '../types';
@@ -51,7 +57,6 @@ export function sliceTerminalTailForParse(
   return text.slice(start);
 }
 
-const DIFF_LINE_HEIGHT = 18;
 const DIFF_PAGE_STEP = 150;
 const DIFF_EXPAND_ALL_MAX_REMAINING = 300;
 const LIVE_SNIPPET_TAIL_CHARS = 8192;
@@ -59,87 +64,335 @@ const ALL_STEPS_PAGE_SIZE = 40;
 const CONV_INITIAL_LIMIT = 8;
 const CONV_PAGE_STEP = 20;
 const ACCORDION_PAGE_SIZE = 25;
-const diffKeyExtractor = (_: string, idx: number) => String(idx);
-const diffGetItemLayout = (_: ArrayLike<string> | null | undefined, index: number) => ({
-  length: DIFF_LINE_HEIGHT,
-  offset: DIFF_LINE_HEIGHT * index,
-  index,
-});
+
+export interface DiffInlineFinding {
+  index: number;
+  severity: string;
+  title: string;
+  detail?: string;
+  suggestion?: string;
+  included?: boolean;
+  line?: number;
+}
+
+export interface DiffCodeViewProps {
+  theme: ThemePalette;
+  diff: string;
+  maxLines?: number;
+  filePath?: string;
+  highlightLine?: number;
+  findingsByLine?: Record<number, DiffInlineFinding[]>;
+  onPressLine?: (lineNo: number, codeText: string) => void;
+  onPressFinding?: (findingIndex: number) => void;
+  onHighlightLineLayout?: (y: number) => void;
+}
+
+function renderDiffSyntaxSpans(
+  tokens: SyntaxSpan[] | undefined,
+  fallbackText: string,
+  mode: 'dark' | 'light',
+): React.ReactNode {
+  if (!tokens || tokens.length === 0) {
+    return fallbackText || ' ';
+  }
+  return tokens.map((sp, i) => {
+    if (!sp.kind) return sp.text;
+    const tokStyle = getSyntaxTokenColor(sp.kind, mode);
+    return (
+      <Text key={i} style={tokStyle}>
+        {sp.text}
+      </Text>
+    );
+  });
+}
+
+function formatFindingSeverity(severity: string): {
+  label: string;
+  tone: 'err' | 'warn' | 'accent';
+} {
+  const s = String(severity || '').trim().toLowerCase();
+  if (s === 'blocker' || s === 'critical' || s === 'high' || s === 'error' || s === 'p0') {
+    return { label: s === 'blocker' ? '阻塞' : s === 'critical' ? '严重' : '高危', tone: 'err' };
+  }
+  if (s === 'warn' || s === 'warning' || s === 'medium' || s === 'major' || s === 'p1') {
+    return { label: '警告', tone: 'warn' };
+  }
+  if (s === 'suggestion' || s === 'low' || s === 'minor' || s === 'nit' || s === 'p2') {
+    return { label: '建议', tone: 'accent' };
+  }
+  return { label: severity || '建议', tone: 'accent' };
+}
 
 /**
- * Color-coded unified Diff renderer with clean file headers and line highlights.
+ * Syntax-highlighted unified Diff renderer with dual line numbers, file/hunk strips,
+ * highlight jump support, interactive line gutter, and inline review finding cards.
  */
 export const DiffCodeView = React.memo(function DiffCodeView({
   theme,
   diff,
   maxLines = 220,
-}: {
-  theme: ThemePalette;
-  diff: string;
-  maxLines?: number;
-}) {
-  const [visibleLimit, setVisibleLimit] = useState(maxLines);
-  useEffect(() => {
-    setVisibleLimit(maxLines);
-  }, [diff, maxLines]);
+  filePath,
+  highlightLine,
+  findingsByLine,
+  onPressLine,
+  onPressFinding,
+  onHighlightLineLayout,
+}: DiffCodeViewProps) {
+  const parsedLines = useMemo(
+    () => parseAndHighlightDiff(stripAnsi(diff), filePath),
+    [diff, filePath],
+  );
 
-  const lines = useMemo(() => stripAnsi(diff).split('\n'), [diff]);
-  const remaining = Math.max(0, lines.length - visibleLimit);
+  const computeRequiredLimit = useCallback(
+    (base: number) => {
+      if (!highlightLine || highlightLine <= 0) return base;
+      const idx = parsedLines.findIndex(
+        ln => ln.newLine === highlightLine || (ln.kind === 'del' && ln.oldLine === highlightLine),
+      );
+      if (idx >= 0 && idx + 20 > base) {
+        return Math.min(parsedLines.length, idx + 40);
+      }
+      return base;
+    },
+    [highlightLine, parsedLines],
+  );
+
+  const [visibleLimit, setVisibleLimit] = useState(() => computeRequiredLimit(maxLines));
+  useEffect(() => {
+    setVisibleLimit(computeRequiredLimit(maxLines));
+  }, [diff, maxLines, highlightLine, computeRequiredLimit]);
+
+  const remaining = Math.max(0, parsedLines.length - visibleLimit);
   const truncated = remaining > 0;
   const shown = useMemo(
-    () => (truncated ? lines.slice(0, visibleLimit) : lines),
-    [truncated, lines, visibleLimit],
+    () => (truncated ? parsedLines.slice(0, visibleLimit) : parsedLines),
+    [truncated, parsedLines, visibleLimit],
   );
   const nextBatchSize = Math.min(DIFF_PAGE_STEP, remaining);
+  const isDark = theme.mode === 'dark';
 
-  const renderDiffLine = useCallback(
-    (ln: string, idx: number) => {
-      const isFile =
-        ln.startsWith('=== FILE:') ||
-        ln.startsWith('diff --git') ||
-        ln.startsWith('+++ ') ||
-        ln.startsWith('--- ');
-      const isHunk = ln.startsWith('@@');
-      const isAdd = !isFile && (ln.startsWith('+') || /^L\d+:\s*\+/.test(ln));
-      const isDel = !isFile && (ln.startsWith('-') || /^L\d+:\s*-/.test(ln) || /^\s+-/.test(ln));
+  const renderDiffRow = useCallback(
+    (ln: ParsedDiffLine, idx: number) => {
+      if (ln.kind === 'file') {
+        return (
+          <View
+            key={idx}
+            style={[
+              styles.diffFileStrip,
+              {
+                backgroundColor: theme.sub,
+                borderBottomColor: theme.border,
+              },
+            ]}
+          >
+            <Text style={[styles.diffFileLine, { color: theme.text1 }]} selectable>
+              {ln.raw || ' '}
+            </Text>
+          </View>
+        );
+      }
+
+      if (ln.kind === 'hunk') {
+        return (
+          <View
+            key={idx}
+            style={[
+              styles.diffHunkStrip,
+              {
+                backgroundColor: theme.accentSoft,
+              },
+            ]}
+          >
+            <Text style={[styles.diffHunkLine, { color: theme.accent }]} selectable>
+              {ln.raw || ' '}
+            </Text>
+          </View>
+        );
+      }
+
+      const isAdd = ln.kind === 'add';
+      const isDel = ln.kind === 'del';
+      const isHighlighted = Boolean(highlightLine && ln.newLine === highlightLine);
+      const rowBg = isHighlighted
+        ? isDark
+          ? 'rgba(245, 158, 11, 0.22)'
+          : 'rgba(245, 158, 11, 0.16)'
+        : isAdd
+          ? isDark
+            ? 'rgba(34, 197, 94, 0.11)'
+            : 'rgba(22, 163, 74, 0.10)'
+          : isDel
+            ? isDark
+              ? 'rgba(239, 68, 68, 0.11)'
+              : 'rgba(220, 38, 38, 0.09)'
+            : 'transparent';
+
+      const gutterNum = isDel ? ln.oldLine : (ln.newLine ?? ln.oldLine);
+      const gutterStr = typeof gutterNum === 'number' && gutterNum > 0 ? String(gutterNum) : '';
+      const canCommentLine = Boolean(onPressLine && typeof ln.newLine === 'number' && ln.newLine > 0);
+      const signColor = isAdd ? theme.ok : isDel ? theme.err : theme.text3;
+      const lineFindings =
+        findingsByLine && typeof ln.newLine === 'number' && ln.newLine > 0
+          ? findingsByLine[ln.newLine]
+          : undefined;
 
       return (
-        <Text
+        <View
           key={idx}
-          style={[
-            styles.diffLine,
-            {
-              color: isFile
-                ? theme.text1
-                : isHunk
-                  ? theme.accent
-                  : isAdd
-                    ? theme.ok
-                    : isDel
-                      ? theme.err
-                      : theme.text2,
-              fontWeight: isFile ? '700' : '400',
-              backgroundColor: isFile
-                ? theme.sub
-                : isAdd
-                  ? theme.okSoft
-                  : isDel
-                    ? theme.errSoft
-                    : 'transparent',
-            },
-          ]}
-          selectable
+          onLayout={
+            isHighlighted && onHighlightLineLayout
+              ? e => onHighlightLineLayout(e.nativeEvent.layout.y)
+              : undefined
+          }
         >
-          {ln || ' '}
-        </Text>
+          <View
+            style={[
+              styles.diffCodeRow,
+              { backgroundColor: rowBg },
+              isHighlighted && {
+                borderLeftWidth: 2.5,
+                borderLeftColor: theme.warn,
+              },
+            ]}
+          >
+            {canCommentLine ? (
+              <Pressable
+                accessibilityLabel={`第 ${ln.newLine} 行添加评论`}
+                onPress={() => {
+                  Haptics.selectionAsync().catch(() => {});
+                  onPressLine?.(ln.newLine as number, ln.code);
+                }}
+                style={({ pressed }) => [
+                  styles.diffGutter,
+                  styles.diffGutterInteractive,
+                  {
+                    borderRightColor: theme.border,
+                    backgroundColor: pressed ? theme.accentSoft : 'transparent',
+                  },
+                ]}
+              >
+                <Text style={[styles.diffGutterPlus, { color: theme.accent }]}>+</Text>
+                <Text
+                  style={[
+                    styles.diffGutterTxt,
+                    { color: isHighlighted ? theme.warn : theme.text3 },
+                  ]}
+                >
+                  {gutterStr}
+                </Text>
+              </Pressable>
+            ) : (
+              <View
+                style={[
+                  styles.diffGutter,
+                  onPressLine ? styles.diffGutterInteractive : null,
+                  { borderRightColor: theme.border },
+                ]}
+              >
+                {onPressLine ? (
+                  <Text style={[styles.diffGutterPlus, { opacity: 0 }]} aria-hidden>
+                    +
+                  </Text>
+                ) : null}
+                <Text
+                  style={[
+                    styles.diffGutterTxt,
+                    { color: isHighlighted ? theme.warn : theme.text3 },
+                  ]}
+                >
+                  {gutterStr}
+                </Text>
+              </View>
+            )}
+
+            <Text style={[styles.diffSign, { color: signColor }]}>{ln.sign || ' '}</Text>
+
+            <Text
+              style={[
+                styles.diffLine,
+                { color: theme.codeBlockText },
+              ]}
+              selectable
+            >
+              {renderDiffSyntaxSpans(ln.tokens, ln.code, theme.mode)}
+            </Text>
+          </View>
+
+          {lineFindings && lineFindings.length > 0 && (
+            <View style={styles.diffFindingsWrap}>
+              {lineFindings.map((f, fi) => {
+                const sev = formatFindingSeverity(f.severity);
+                const sevColor =
+                  sev.tone === 'err'
+                    ? theme.err
+                    : sev.tone === 'warn'
+                      ? theme.warn
+                      : theme.accent;
+                const sevBg =
+                  sev.tone === 'err'
+                    ? theme.errSoft
+                    : sev.tone === 'warn'
+                      ? theme.warnSoft
+                      : theme.accentSoft;
+                const sevBorder =
+                  sev.tone === 'err'
+                    ? theme.errBorder
+                    : sev.tone === 'warn'
+                      ? theme.warnBorder
+                      : theme.accentBorder;
+                const snippet = (f.detail || f.suggestion || '').trim();
+                const isExcluded = f.included === false;
+                return (
+                  <Pressable
+                    key={`${f.index}_${fi}`}
+                    disabled={!onPressFinding}
+                    onPress={() => {
+                      Haptics.selectionAsync().catch(() => {});
+                      onPressFinding?.(f.index);
+                    }}
+                    style={({ pressed }) => [
+                      styles.diffFindingCard,
+                      {
+                        backgroundColor: theme.card,
+                        borderColor: sevBorder,
+                        borderLeftColor: sevColor,
+                        opacity: isExcluded ? 0.56 : pressed ? 0.8 : 1,
+                      },
+                    ]}
+                  >
+                    <View style={styles.diffFindingHead}>
+                      <View style={[styles.diffFindingPill, { backgroundColor: sevBg }]}>
+                        <Text style={[styles.diffFindingPillTxt, { color: sevColor }]}>
+                          {sev.label}
+                        </Text>
+                      </View>
+                      <Text
+                        style={[styles.diffFindingTitle, { color: theme.text1 }]}
+                        numberOfLines={2}
+                      >
+                        {f.title}
+                      </Text>
+                      {onPressFinding ? (
+                        <Ionicons name="chevron-forward" size={13} color={theme.text3} />
+                      ) : null}
+                    </View>
+                    {snippet ? (
+                      <Text
+                        style={[styles.diffFindingSnippet, { color: theme.text2 }]}
+                        numberOfLines={2}
+                      >
+                        {snippet}
+                      </Text>
+                    ) : null}
+                  </Pressable>
+                );
+              })}
+            </View>
+          )}
+        </View>
       );
     },
-    [theme],
-  );
-
-  const renderFlatItem = useCallback(
-    ({ item, index }: { item: string; index: number }) => renderDiffLine(item, index),
-    [renderDiffLine],
+    [theme, isDark, highlightLine, findingsByLine, onPressLine, onPressFinding, onHighlightLineLayout],
   );
 
   return (
@@ -159,24 +412,9 @@ export const DiffCodeView = React.memo(function DiffCodeView({
         persistentScrollbar
         contentContainerStyle={{ minWidth: '100%' }}
       >
-        {shown.length > 80 ? (
-          <FlatList
-            data={shown}
-            keyExtractor={diffKeyExtractor}
-            renderItem={renderFlatItem}
-            getItemLayout={diffGetItemLayout}
-            initialNumToRender={40}
-            windowSize={5}
-            maxToRenderPerBatch={40}
-            nestedScrollEnabled
-            scrollEnabled={false}
-            contentContainerStyle={styles.diffInner}
-          />
-        ) : (
-          <View style={styles.diffInner}>
-            {shown.map((ln, idx) => renderDiffLine(ln, idx))}
-          </View>
-        )}
+        <View style={styles.diffInner}>
+          {shown.map((ln, idx) => renderDiffRow(ln, idx))}
+        </View>
       </ScrollView>
       {truncated && (
         <View style={[styles.moreBarRow, { borderTopColor: theme.border }]}>
@@ -193,7 +431,7 @@ export const DiffCodeView = React.memo(function DiffCodeView({
           {remaining <= DIFF_EXPAND_ALL_MAX_REMAINING && remaining > DIFF_PAGE_STEP && (
             <Pressable
               style={[styles.moreBarSecondaryBtn, { borderLeftColor: theme.border }]}
-              onPress={() => setVisibleLimit(lines.length)}
+              onPress={() => setVisibleLimit(parsedLines.length)}
             >
               <Text style={{ color: theme.text2, fontSize: 12, fontWeight: '600' }}>
                 展开全部
@@ -1268,12 +1506,114 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     overflow: 'hidden',
   },
-  diffInner: { paddingVertical: 8, minWidth: '100%' },
+  diffInner: { paddingVertical: 6, minWidth: '100%' },
+  diffFileStrip: {
+    paddingHorizontal: 10,
+    paddingVertical: 4.5,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  diffFileLine: {
+    fontFamily: MONO,
+    fontSize: 11.5,
+    lineHeight: 17,
+    fontWeight: '700',
+  },
+  diffHunkStrip: {
+    paddingHorizontal: 10,
+    paddingVertical: 3.5,
+    marginTop: 2,
+  },
+  diffHunkLine: {
+    fontFamily: MONO,
+    fontSize: 11,
+    lineHeight: 16.5,
+    fontWeight: '600',
+  },
+  diffCodeRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    minHeight: 19,
+  },
+  diffGutter: {
+    minWidth: 38,
+    paddingHorizontal: 6,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    gap: 2,
+    borderRightWidth: StyleSheet.hairlineWidth,
+    alignSelf: 'stretch',
+  },
+  diffGutterInteractive: {
+    minWidth: 42,
+  },
+  diffGutterPlus: {
+    fontFamily: MONO,
+    fontSize: 9.5,
+    fontWeight: '700',
+    opacity: 0.62,
+  },
+  diffGutterTxt: {
+    fontFamily: MONO,
+    fontSize: 10.5,
+    lineHeight: 19,
+    textAlign: 'right',
+    fontVariant: ['tabular-nums'],
+    opacity: 0.72,
+  },
+  diffSign: {
+    width: 15,
+    textAlign: 'center',
+    fontFamily: MONO,
+    fontSize: 11.5,
+    lineHeight: 19,
+    fontWeight: '700',
+  },
   diffLine: {
     fontFamily: MONO,
     fontSize: 11.5,
-    lineHeight: 18,
-    paddingHorizontal: 10,
+    lineHeight: 19,
+    paddingRight: 12,
+    paddingLeft: 2,
+  },
+  diffFindingsWrap: {
+    paddingLeft: 44,
+    paddingRight: 10,
+    paddingVertical: 5,
+    gap: 6,
+  },
+  diffFindingCard: {
+    maxWidth: 300,
+    borderRadius: RADIUS.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderLeftWidth: 3,
+    paddingHorizontal: 9,
+    paddingVertical: 7,
+    gap: 4,
+  },
+  diffFindingHead: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  diffFindingPill: {
+    paddingHorizontal: 6,
+    paddingVertical: 1.5,
+    borderRadius: RADIUS.pill,
+  },
+  diffFindingPillTxt: {
+    fontSize: 10,
+    fontWeight: '700',
+  },
+  diffFindingTitle: {
+    flex: 1,
+    fontSize: 12,
+    fontWeight: '600',
+    lineHeight: 16.5,
+  },
+  diffFindingSnippet: {
+    fontSize: 11.5,
+    lineHeight: 16,
   },
   moreBar: {
     alignItems: 'center',

@@ -3,6 +3,7 @@ import {
   ActivityIndicator,
   Alert,
   Animated,
+  Clipboard,
   FlatList,
   type GestureResponderEvent,
   Image,
@@ -25,6 +26,12 @@ import { MermaidBlock } from './MermaidBlock';
 import { DiffCodeView } from './AgentOutputView';
 import { formatFileSize, getParentDir } from '../utils/fileRef';
 import { savePreviewPayloadLocally, sharePreviewPayload } from '../utils/exportFile';
+import {
+  createCodeHighlighter,
+  detectCodeLangFromPath,
+  getSyntaxTokenColor,
+  type SyntaxSpan,
+} from '../utils/syntaxHighlight';
 import {
   clampImagePan,
   computeDoubleTapTransform,
@@ -525,7 +532,9 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
   const [imgDirty, setImgDirty] = useState(false);
   const [exportBusy, setExportBusy] = useState(false);
   const [toastMsg, setToastMsg] = useState('');
+  const [sourceCopied, setSourceCopied] = useState(false);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const exportSeqRef = useRef(0);
   const activeExportIdRef = useRef(0);
   const mountedRef = useRef(true);
@@ -541,6 +550,10 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
         clearTimeout(toastTimerRef.current);
         toastTimerRef.current = null;
       }
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -555,9 +568,14 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
     setImgDirty(false);
     setExportBusy(false);
     setToastMsg('');
+    setSourceCopied(false);
     if (toastTimerRef.current) {
       clearTimeout(toastTimerRef.current);
       toastTimerRef.current = null;
+    }
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
     }
   }, [
     activePreview,
@@ -579,24 +597,91 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
   };
 
   const payloadContent = activePreview?.payload?.content || '';
+  const sourceFileHint =
+    activePreview?.payload?.localPath ||
+    activePreview?.payload?.name ||
+    activePreview?.title ||
+    '';
+  const sourceLang = useMemo(() => {
+    const byPath =
+      typeof detectCodeLangFromPath === 'function' ? detectCodeLangFromPath(sourceFileHint) : '';
+    if (byPath) return byPath;
+    if (activePreview?.payload?.kind === 'html') return 'markup';
+    if (activePreview?.payload?.kind === 'markdown') return 'markdown';
+    return '';
+  }, [sourceFileHint, activePreview?.payload?.kind]);
+
   const codeLinesInfo = useMemo(() => {
     const allLines = payloadContent.split('\n');
     const lineTruncated = allLines.length > 1200;
-    const visibleLines = lineTruncated ? allLines.slice(0, 1200) : allLines;
-    return { total: allLines.length, lineTruncated, visibleLines };
-  }, [payloadContent]);
+    const cappedLines = lineTruncated ? allLines.slice(0, 1200) : allLines;
+    const hl =
+      typeof createCodeHighlighter === 'function' ? createCodeHighlighter(sourceLang) : null;
+    const tokenizedLines: Array<{ lineNo: number; raw: string; spans?: SyntaxSpan[] }> =
+      cappedLines.map((raw, idx) => ({
+        lineNo: idx + 1,
+        raw,
+        spans: hl && hl.lang ? hl.tokenizeLine(raw) : undefined,
+      }));
+    return {
+      total: allLines.length,
+      lineTruncated,
+      tokenizedLines,
+      detectedLang: hl?.lang || '',
+    };
+  }, [payloadContent, sourceLang]);
+
+  const gutterWidth = codeLinesInfo.total >= 1000 ? 44 : 36;
+  const colorMode: 'dark' | 'light' = theme.mode === 'light' ? 'light' : 'dark';
 
   const renderCodeLine = useCallback(
-    ({ item, index }: { item: string; index: number }) => (
+    ({ item }: { item: { lineNo: number; raw: string; spans?: SyntaxSpan[] } }) => (
       <View style={styles.codeRow}>
-        <Text style={[styles.lnNum, { color: theme.text3 }]}>{index + 1}</Text>
+        <Text
+          style={[
+            styles.lnNum,
+            {
+              width: gutterWidth,
+              color: theme.text3,
+              borderRightColor: theme.border,
+            },
+          ]}
+        >
+          {item.lineNo}
+        </Text>
         <Text style={[styles.codeTxt, { color: theme.codeBlockText }]} selectable>
-          {item || ' '}
+          {item.spans && item.spans.length > 0 && typeof getSyntaxTokenColor === 'function'
+            ? item.spans.map((sp, si) =>
+                sp.kind ? (
+                  <Text key={si} style={getSyntaxTokenColor(sp.kind, colorMode)}>
+                    {sp.text}
+                  </Text>
+                ) : (
+                  sp.text
+                ),
+              )
+            : item.raw || ' '}
         </Text>
       </View>
     ),
-    [theme.text3, theme.codeBlockText],
+    [gutterWidth, theme.text3, theme.border, theme.codeBlockText, colorMode],
   );
+
+  const handleCopySource = useCallback(() => {
+    if (!payloadContent) return;
+    if (typeof Clipboard !== 'undefined' && typeof Clipboard.setString === 'function') {
+      Clipboard.setString(payloadContent);
+    }
+    if (typeof Haptics?.selectionAsync === 'function') {
+      Haptics.selectionAsync().catch(() => {});
+    }
+    setSourceCopied(true);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => {
+      copyTimerRef.current = null;
+      if (mountedRef.current) setSourceCopied(false);
+    }, 1500);
+  }, [payloadContent]);
 
   if (!activePreview) return null;
 
@@ -861,7 +946,12 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
             </ScrollView>
           ) : payload.kind === 'diff' ? (
             <ScrollView contentContainerStyle={styles.padBody} showsVerticalScrollIndicator={false}>
-              <DiffCodeView theme={theme} diff={payload.content || ''} maxLines={500} />
+              <DiffCodeView
+                theme={theme}
+                diff={payload.content || ''}
+                filePath={payload.localPath || payload.name}
+                maxLines={500}
+              />
             </ScrollView>
           ) : payload.kind === 'binary' ? (
             <View style={styles.center}>
@@ -882,7 +972,9 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
               </Text>
             </View>
           ) : (() => {
-            const { total, lineTruncated, visibleLines } = codeLinesInfo;
+            const { total, lineTruncated, tokenizedLines, detectedLang } = codeLinesInfo;
+            const extMatch = (payload.name || '').match(/\.([A-Za-z0-9]+)$/);
+            const langLabel = extMatch?.[1]?.toLowerCase() || detectedLang || 'text';
             const headerEl =
               payload.truncated || lineTruncated ? (
                 <View>
@@ -900,39 +992,134 @@ export function FilePreviewModal({ theme }: { theme: ThemePalette }) {
                   )}
                 </View>
               ) : null;
-            if (visibleLines.length > 80) {
-              return (
-                <FlatList
-                  style={[styles.flex1, { backgroundColor: theme.codeBlockBg }]}
-                  data={visibleLines}
-                  keyExtractor={(_, idx) => String(idx)}
-                  renderItem={renderCodeLine}
-                  initialNumToRender={40}
-                  windowSize={5}
-                  maxToRenderPerBatch={40}
-                  showsVerticalScrollIndicator
-                  ListHeaderComponent={headerEl}
-                  contentContainerStyle={styles.codeWrap}
-                />
-              );
-            }
+
             return (
-              <ScrollView
-                style={[styles.flex1, { backgroundColor: theme.codeBlockBg }]}
-                showsVerticalScrollIndicator
-              >
-                {headerEl}
-                <View style={styles.codeWrap}>
-                  {visibleLines.map((ln, idx) => (
-                    <View key={idx} style={styles.codeRow}>
-                      <Text style={[styles.lnNum, { color: theme.text3 }]}>{idx + 1}</Text>
-                      <Text style={[styles.codeTxt, { color: theme.codeBlockText }]} selectable>
-                        {ln || ' '}
-                      </Text>
-                    </View>
-                  ))}
+              <View style={[styles.flex1, { backgroundColor: theme.codeBlockBg }]}>
+                {/* Compact code viewer bar: language badge + line count + copy */}
+                <View
+                  style={[
+                    styles.sourceBar,
+                    { backgroundColor: theme.sub, borderBottomColor: theme.border },
+                  ]}
+                >
+                  <View style={styles.sourceBarLeft}>
+                    <Text style={[styles.sourceLangBadge, { color: theme.accent }]}>
+                      {langLabel}
+                    </Text>
+                    <Text style={[styles.sourceMetaTxt, { color: theme.text3 }]}>
+                      {`${total} 行`}
+                    </Text>
+                  </View>
+                  <Pressable
+                    accessibilityLabel="复制源码"
+                    onPress={handleCopySource}
+                    style={({ pressed }) => [
+                      styles.sourceCopyBtn,
+                      {
+                        backgroundColor: sourceCopied ? theme.okSoft : theme.card,
+                        borderColor: sourceCopied ? theme.okBorder : theme.border,
+                        opacity: pressed ? 0.72 : 1,
+                      },
+                    ]}
+                    hitSlop={6}
+                  >
+                    <Ionicons
+                      name={sourceCopied ? 'checkmark-outline' : 'copy-outline'}
+                      size={12.5}
+                      color={sourceCopied ? theme.ok : theme.text2}
+                    />
+                    <Text
+                      style={{
+                        color: sourceCopied ? theme.ok : theme.text2,
+                        fontSize: 11.5,
+                        fontWeight: '600',
+                      }}
+                    >
+                      {sourceCopied ? '已复制' : '复制'}
+                    </Text>
+                  </Pressable>
                 </View>
-              </ScrollView>
+
+                {headerEl}
+
+                {tokenizedLines.length > 80 ? (
+                  <ScrollView
+                    horizontal
+                    nestedScrollEnabled
+                    showsHorizontalScrollIndicator
+                    persistentScrollbar
+                    style={styles.flex1}
+                    contentContainerStyle={{ minWidth: '100%' }}
+                  >
+                    <FlatList
+                      style={styles.flex1}
+                      data={tokenizedLines}
+                      keyExtractor={item => String(item.lineNo)}
+                      renderItem={renderCodeLine}
+                      initialNumToRender={40}
+                      windowSize={5}
+                      maxToRenderPerBatch={40}
+                      nestedScrollEnabled
+                      showsVerticalScrollIndicator
+                      contentContainerStyle={styles.codeWrap}
+                    />
+                  </ScrollView>
+                ) : (
+                  <ScrollView
+                    style={styles.flex1}
+                    showsVerticalScrollIndicator
+                    nestedScrollEnabled
+                  >
+                    <ScrollView
+                      horizontal
+                      nestedScrollEnabled
+                      showsHorizontalScrollIndicator
+                      persistentScrollbar
+                      contentContainerStyle={{ minWidth: '100%' }}
+                    >
+                      <View style={styles.codeWrap}>
+                        {tokenizedLines.map(item => (
+                          <View key={item.lineNo} style={styles.codeRow}>
+                            <Text
+                              style={[
+                                styles.lnNum,
+                                {
+                                  width: gutterWidth,
+                                  color: theme.text3,
+                                  borderRightColor: theme.border,
+                                },
+                              ]}
+                            >
+                              {item.lineNo}
+                            </Text>
+                            <Text
+                              style={[styles.codeTxt, { color: theme.codeBlockText }]}
+                              selectable
+                            >
+                              {item.spans &&
+                              item.spans.length > 0 &&
+                              typeof getSyntaxTokenColor === 'function'
+                                ? item.spans.map((sp, si) =>
+                                    sp.kind ? (
+                                      <Text
+                                        key={si}
+                                        style={getSyntaxTokenColor(sp.kind, colorMode)}
+                                      >
+                                        {sp.text}
+                                      </Text>
+                                    ) : (
+                                      sp.text
+                                    ),
+                                  )
+                                : item.raw || ' '}
+                            </Text>
+                          </View>
+                        ))}
+                      </View>
+                    </ScrollView>
+                  </ScrollView>
+                )}
+              </View>
             );
           })()}
 
@@ -1126,20 +1313,63 @@ const styles = StyleSheet.create({
   webview: { flex: 1, backgroundColor: '#FFFFFF' },
   padBody: { padding: 16, paddingBottom: 40 },
   truncBar: { paddingHorizontal: 14, paddingVertical: 7 },
-  codeWrap: { paddingVertical: 12, paddingLeft: 6, paddingRight: 16 },
+  sourceBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  sourceBarLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  sourceLangBadge: {
+    fontFamily: MONO,
+    fontSize: 11.5,
+    fontWeight: '700',
+    textTransform: 'lowercase',
+  },
+  sourceMetaTxt: {
+    fontSize: 11,
+    fontVariant: ['tabular-nums'],
+  },
+  sourceCopyBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 9,
+    paddingVertical: 3.5,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  sourceMoreBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    paddingVertical: 11,
+    paddingHorizontal: 14,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  codeWrap: { paddingVertical: 10, paddingRight: 18, minWidth: '100%' },
   codeRow: { flexDirection: 'row', alignItems: 'flex-start' },
   lnNum: {
     width: 36,
     textAlign: 'right',
-    paddingRight: 10,
+    paddingRight: 8,
+    paddingLeft: 4,
+    marginRight: 10,
+    borderRightWidth: StyleSheet.hairlineWidth,
     fontFamily: MONO,
-    fontSize: 11.5,
+    fontSize: 11,
     lineHeight: 19,
-    opacity: 0.6,
+    fontVariant: ['tabular-nums'],
+    opacity: 0.65,
   },
   codeTxt: {
-    flex: 1,
-    flexShrink: 1,
     fontFamily: MONO,
     fontSize: 12,
     lineHeight: 19,

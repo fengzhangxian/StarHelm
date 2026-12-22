@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Clipboard,
   Image,
   Linking,
   Platform,
@@ -11,6 +12,7 @@ import {
   View,
   type TextStyle,
 } from 'react-native';
+import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { usePreviewActions } from '../context/PreviewContext';
@@ -23,6 +25,13 @@ import {
   type MarkdownBlock,
   type MarkdownListItem,
 } from '../utils/markdownParser';
+import {
+  createCodeHighlighter,
+  detectCodeLangFromPath,
+  getSyntaxTokenColor,
+  parseAndHighlightDiff,
+  type SyntaxSpan,
+} from '../utils/syntaxHighlight';
 import { RADIUS, type ThemePalette } from '../theme';
 import { getGlobalTypography } from '../typography';
 
@@ -30,6 +39,24 @@ export { stripMarkdownPreview };
 
 export const DIFF_INITIAL_LINE_CAP = 160;
 export const DIFF_PAGE_STEP = 150;
+const CODE_BLOCK_INITIAL_LINES = 220;
+const CODE_BLOCK_PAGE_STEP = 200;
+
+function renderCodeSpans(
+  spans: SyntaxSpan[] | undefined,
+  fallbackText: string,
+  mode: 'dark' | 'light',
+): React.ReactNode {
+  if (!spans || spans.length === 0) return fallbackText || ' ';
+  return spans.map((sp, i) => {
+    if (!sp.kind) return sp.text;
+    return (
+      <Text key={i} style={getSyntaxTokenColor(sp.kind, mode)}>
+        {sp.text}
+      </Text>
+    );
+  });
+}
 
 const DiffCodeBlock = React.memo(function DiffCodeBlock({
   code,
@@ -42,41 +69,66 @@ const DiffCodeBlock = React.memo(function DiffCodeBlock({
   useEffect(() => {
     setVisibleCount(DIFF_INITIAL_LINE_CAP);
   }, [code]);
-  const lines = React.useMemo(() => code.split('\n'), [code]);
-  const hiddenCount = Math.max(0, lines.length - visibleCount);
-  const visibleLines = hiddenCount > 0 ? lines.slice(0, visibleCount) : lines;
+  const parsedLines = React.useMemo(() => parseAndHighlightDiff(code), [code]);
+  const hiddenCount = Math.max(0, parsedLines.length - visibleCount);
+  const visibleLines = hiddenCount > 0 ? parsedLines.slice(0, visibleCount) : parsedLines;
+  const isDark = theme.mode === 'dark';
 
   return (
     <>
       <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-        <View style={styles.codeBody}>
+        <View style={[styles.codeBody, { minWidth: '100%' }]}>
           {visibleLines.map((ln, li) => {
-            const isAdd = ln.startsWith('+') && !ln.startsWith('+++');
-            const isDel = ln.startsWith('-') && !ln.startsWith('---');
-            const isHunk = ln.startsWith('@@');
+            const isAdd = ln.kind === 'add';
+            const isDel = ln.kind === 'del';
+            const isHunk = ln.kind === 'hunk';
+            const isFile = ln.kind === 'file';
+            const rowBg = isFile
+              ? theme.sub
+              : isHunk
+                ? theme.accentSoft
+                : isAdd
+                  ? isDark
+                    ? 'rgba(34, 197, 94, 0.11)'
+                    : 'rgba(22, 163, 74, 0.10)'
+                  : isDel
+                    ? isDark
+                      ? 'rgba(239, 68, 68, 0.11)'
+                      : 'rgba(220, 38, 38, 0.09)'
+                    : 'transparent';
+
             return (
               <Text
                 key={li}
                 style={[
                   styles.codeTxt,
                   {
-                    color: isAdd
-                      ? theme.ok
-                      : isDel
-                        ? theme.err
-                        : isHunk
-                          ? theme.accent
-                          : theme.text2,
-                    backgroundColor: isAdd
-                      ? theme.okSoft
-                      : isDel
-                        ? theme.errSoft
-                        : 'transparent',
+                    color: isFile
+                      ? theme.text1
+                      : isHunk
+                        ? theme.accent
+                        : theme.codeBlockText,
+                    fontWeight: isFile ? '700' : '400',
+                    backgroundColor: rowBg,
                   },
                 ]}
                 selectable
               >
-                {ln || ' '}
+                {isFile || isHunk ? (
+                  ln.raw || ' '
+                ) : (
+                  <>
+                    <Text
+                      style={{
+                        color: isAdd ? theme.ok : isDel ? theme.err : theme.text3,
+                        fontWeight: isAdd || isDel ? '700' : '400',
+                      }}
+                    >
+                      {ln.sign}
+                    </Text>
+                    {renderCodeSpans(ln.tokens, ln.code, theme.mode)}
+                  </>
+                )}
               </Text>
             );
           })}
@@ -105,6 +157,175 @@ const DiffCodeBlock = React.memo(function DiffCodeBlock({
         </Pressable>
       )}
     </>
+  );
+});
+
+const HighlightedCodeBody = React.memo(function HighlightedCodeBody({
+  code,
+  lang,
+  theme,
+}: {
+  code: string;
+  lang: string;
+  theme: ThemePalette;
+}) {
+  const [visibleCount, setVisibleCount] = useState(CODE_BLOCK_INITIAL_LINES);
+  useEffect(() => {
+    setVisibleCount(CODE_BLOCK_INITIAL_LINES);
+  }, [code, lang]);
+
+  const { detectedLang, lines } = React.useMemo(() => {
+    const hl = createCodeHighlighter(lang);
+    const rawLines = String(code || '').split('\n');
+    if (!hl.lang) {
+      return {
+        detectedLang: '',
+        lines: rawLines.map(raw => ({ raw, spans: undefined as SyntaxSpan[] | undefined })),
+      };
+    }
+    return {
+      detectedLang: hl.lang,
+      lines: rawLines.map(raw => ({ raw, spans: hl.tokenizeLine(raw) })),
+    };
+  }, [code, lang]);
+
+  const hiddenCount = Math.max(0, lines.length - visibleCount);
+  const visibleLines = hiddenCount > 0 ? lines.slice(0, visibleCount) : lines;
+
+  return (
+    <>
+      <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+        <View style={styles.codeBody}>
+          <Text style={[styles.codeTxt, { color: theme.codeBlockText }]} selectable>
+            {!detectedLang
+              ? visibleLines.map(l => l.raw).join('\n')
+              : visibleLines.map((ln, li) => (
+                  <React.Fragment key={li}>
+                    {li > 0 ? '\n' : null}
+                    {ln.spans && ln.spans.length > 0
+                      ? ln.spans.map((sp, si) =>
+                          sp.kind ? (
+                            <Text key={si} style={getSyntaxTokenColor(sp.kind, theme.mode)}>
+                              {sp.text}
+                            </Text>
+                          ) : (
+                            sp.text
+                          ),
+                        )
+                      : ln.raw}
+                  </React.Fragment>
+                ))}
+          </Text>
+        </View>
+      </ScrollView>
+      {hiddenCount > 0 && (
+        <Pressable
+          onPress={() => setVisibleCount(prev => prev + CODE_BLOCK_PAGE_STEP)}
+          style={({ pressed }) => [
+            styles.diffExpandBtn,
+            {
+              borderTopColor: theme.border,
+              backgroundColor: theme.sub,
+              opacity: pressed ? 0.72 : 1,
+            },
+          ]}
+        >
+          <Ionicons name="chevron-down-outline" size={13} color={theme.accent} />
+          <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>
+            {hiddenCount <= CODE_BLOCK_PAGE_STEP
+              ? `展开剩余 ${hiddenCount} 行`
+              : `展开更多 ${Math.min(CODE_BLOCK_PAGE_STEP, hiddenCount)} 行（剩余 ${hiddenCount} 行）`}
+          </Text>
+        </Pressable>
+      )}
+    </>
+  );
+});
+
+const CodeBlockHeader = React.memo(function CodeBlockHeader({
+  lang,
+  code,
+  theme,
+  isHtmlCode,
+  lowLang,
+  openHtmlPreview,
+}: {
+  lang: string;
+  code: string;
+  theme: ThemePalette;
+  isHtmlCode: boolean;
+  lowLang: string;
+  openHtmlPreview: (html: string, title?: string) => void;
+}) {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, []);
+
+  const label = (lang || '').trim().toLowerCase() || detectCodeLangFromPath(lang) || 'code';
+
+  const handleCopy = () => {
+    Clipboard.setString(code);
+    Haptics.selectionAsync().catch(() => {});
+    setCopied(true);
+    if (timerRef.current) clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null;
+      setCopied(false);
+    }, 1500);
+  };
+
+  return (
+    <View style={[styles.codeHead, { borderBottomColor: theme.border, backgroundColor: theme.sub }]}>
+      <Text style={[styles.codeLang, { color: theme.text3 }]}>{label}</Text>
+      <View style={styles.codeHeadActions}>
+        {isHtmlCode && (
+          <Pressable
+            onPress={() => openHtmlPreview(code, lowLang === 'svg' ? 'SVG 预览' : 'HTML 预览')}
+            style={[styles.previewHtmlPill, { backgroundColor: theme.okSoft }]}
+            hitSlop={6}
+          >
+            <Ionicons name="globe-outline" size={12} color={theme.ok} />
+            <Text style={{ color: theme.ok, fontSize: 11, fontWeight: '700' }}>预览网页</Text>
+          </Pressable>
+        )}
+        <Pressable
+          accessibilityLabel="复制代码"
+          onPress={handleCopy}
+          style={({ pressed }) => [
+            styles.copyCodePill,
+            {
+              backgroundColor: copied ? theme.okSoft : theme.card,
+              borderColor: copied ? theme.okBorder : theme.border,
+              opacity: pressed ? 0.72 : 1,
+            },
+          ]}
+          hitSlop={6}
+        >
+          <Ionicons
+            name={copied ? 'checkmark-outline' : 'copy-outline'}
+            size={12}
+            color={copied ? theme.ok : theme.text2}
+          />
+          <Text
+            style={{
+              color: copied ? theme.ok : theme.text2,
+              fontSize: 11,
+              fontWeight: '600',
+            }}
+          >
+            {copied ? '已复制' : '复制'}
+          </Text>
+        </Pressable>
+      </View>
+    </View>
   );
 });
 
@@ -1111,7 +1332,7 @@ function renderBlockList(
       if (lowLang === 'mermaid') {
         return <MermaidBlock key={idx} theme={theme} code={b.code} compact={compact} />;
       }
-      const isDiff = lowLang === 'diff';
+      const isDiff = lowLang === 'diff' || lowLang === 'patch';
       const isHtmlCode = lowLang === 'html' || lowLang === 'htm' || lowLang === 'svg';
       return (
         <View
@@ -1124,37 +1345,18 @@ function renderBlockList(
             },
           ]}
         >
-          {(b.lang || isHtmlCode) && (
-            <View style={[styles.codeHead, { borderBottomColor: theme.border }]}>
-              <Text style={[styles.codeLang, { color: theme.text3 }]}>{b.lang || 'code'}</Text>
-              {isHtmlCode && (
-                <Pressable
-                  onPress={() => openHtmlPreview(b.code, lowLang === 'svg' ? 'SVG 预览' : 'HTML 预览')}
-                  style={[styles.previewHtmlPill, { backgroundColor: theme.okSoft }]}
-                  hitSlop={6}
-                >
-                  <Ionicons name="globe-outline" size={12} color={theme.ok} />
-                  <Text style={{ color: theme.ok, fontSize: 11, fontWeight: '700' }}>预览网页</Text>
-                </Pressable>
-              )}
-            </View>
-          )}
+          <CodeBlockHeader
+            lang={b.lang}
+            code={b.code}
+            theme={theme}
+            isHtmlCode={isHtmlCode}
+            lowLang={lowLang}
+            openHtmlPreview={openHtmlPreview}
+          />
           {isDiff ? (
             <DiffCodeBlock code={b.code} theme={theme} />
           ) : (
-            <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-              <View style={styles.codeBody}>
-                <Text
-                  style={[
-                    styles.codeTxt,
-                    { color: theme.codeBlockText },
-                  ]}
-                  selectable
-                >
-                  {b.code}
-                </Text>
-              </View>
-            </ScrollView>
+            <HighlightedCodeBody code={b.code} lang={b.lang} theme={theme} />
           )}
         </View>
       );
@@ -1261,9 +1463,14 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 12,
+    paddingHorizontal: 11,
     paddingVertical: 5,
     borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  codeHeadActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
   },
   codeLang: {
     fontSize: 11,
@@ -1278,6 +1485,15 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
     paddingVertical: 3,
     borderRadius: RADIUS.pill,
+  },
+  copyCodePill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   codeBody: { padding: 12 },
   codeTxt: {
