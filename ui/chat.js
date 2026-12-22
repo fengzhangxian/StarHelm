@@ -723,18 +723,16 @@
         <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
           <button type="button" class="sb-mini-act" data-chat-expand="1" title="切换到完整对话视图">展开全屏</button>
           <button type="button" class="sb-mini-act" data-chat-close-drawer="1" title="关闭 (Esc)">✕</button>
-        </div>
-        <div style="width:100%;padding-top:4px">${buildCapsulesHTML(sess)}</div>`;
+        </div>`;
     }
     return `
       <div class="chat-main-hd-l">
         <button type="button" class="chat-sidebar-toggle" data-chat-toggle-sidebar="1" title="展开/收起会话列表">${ICONS.panelLeft}</button>
         ${S.renamingId && S.renamingId === sess.id
-          ? `<input class="native-input" data-chat-rename-input="${esc(sess.id)}" value="${esc(sess.title || '')}" style="height:26px;font-size:13px;max-width:280px" />`
+          ? `<input class="native-input" data-chat-rename-input="${esc(sess.id)}" value="${esc(sess.title || '')}" style="height:26px;font-size:13px;max-width:320px" />`
           : `<span class="chat-title-txt" data-chat-start-rename="${esc(sess.id)}" title="${sess.id ? '点击重命名对话' : ''}">${esc(sess.title || '新对话')}</span>`}
         ${remoteBadge}
-      </div>
-      ${buildCapsulesHTML(sess)}`;
+      </div>`;
   }
 
   function buildUserAttachmentsHTML(atts) {
@@ -791,7 +789,8 @@
       const isCopied = S.copiedMsgId === m.id;
 
       if (isUser) {
-        const refsHtml = (m.refs || []).length ? `<div class="chat-msg-refs">${m.refs.map(r =>
+        const hasRefs = Array.isArray(m.refs) && m.refs.length > 0;
+        const refsHtml = hasRefs ? `<div class="chat-msg-refs">${m.refs.map(r =>
           `<button type="button" class="chat-ref-pill is-clickable" data-chat-jump-ref="${esc(r.kind + ':' + r.id)}" title="点击跳转到该${r.kind === 'codereview' ? '代码评审' : '任务'}"><span>${r.kind === 'codereview' ? 'MR' : '任务'} · ${esc(r.label)}</span>${ICONS.arrowUpRight}</button>`).join('')}</div>` : '';
         const attsHtml = buildUserAttachmentsHTML(m.attachments);
 
@@ -809,10 +808,15 @@
             </div>`;
         }
 
+        const bubbleInner = hasRefs
+          ? `<div class="chat-bubble-refs">${m.refs.map(r =>
+              `<button type="button" class="chat-bubble-ref-link" data-chat-jump-ref="${esc(r.kind + ':' + r.id)}" title="点击跳转到该${r.kind === 'codereview' ? '代码评审' : '任务'}"><span class="chat-bubble-ref-kind">${r.kind === 'codereview' ? 'MR' : '任务'}</span><span class="chat-bubble-ref-lbl">${esc(r.label)}</span>${ICONS.arrowUpRight}</button>`).join('')}</div><div class="chat-bubble-body">${esc(m.content || '（已发送附件）')}</div>`
+          : esc(m.content || '（已发送附件）');
+
         return `
           <div class="chat-msg is-user" data-chat-msg-id="${esc(m.id)}">
-            ${refsHtml}${attsHtml}
-            <div class="chat-bubble">${esc(m.content || '（已发送附件）')}</div>
+            ${attsHtml}
+            <div class="chat-bubble${hasRefs ? ' has-refs' : ''}">${bubbleInner}</div>
             <div class="chat-msg-foot is-user-foot">
               <div class="chat-msg-acts">
                 ${m.content ? `<button type="button" class="chat-act-btn${isCopied ? ' is-copied' : ''}" data-chat-copy="${esc(m.id)}" title="复制内容">${isCopied ? ICONS.check : ICONS.copy}<span>${isCopied ? '已复制' : '复制'}</span></button>` : ''}
@@ -1080,6 +1084,13 @@
           : (hasRemoteTarget
             ? (window.StarHelmSync?.renderHostBadgeById?.(s.targetHostId, C()?.ui?.snap, { compact: true, prefix: '→ ', kind: 'target' }) || '')
             : '');
+        const repoLabel = s.repoPath ? s.repoPath.split(/[\\/]/).pop() : '';
+        const queueCnt = (s.queuedMessages || []).length;
+        const subText = plainPreview || (repoLabel || (s.includeWorkspaceCtx ? '含工作概览' : '纯对话'));
+        const metaChips = [
+          repoLabel && plainPreview ? `<span class="chat-sess-tag">${esc(repoLabel)}</span>` : '',
+          queueCnt ? `<span class="chat-sess-tag is-queue">队列 ${queueCnt}</span>` : '',
+        ].filter(Boolean).join('');
         parts.push(`
           <div class="chat-sess-card${isAct ? ' active' : ''}" data-chat-select="${esc(s.id)}">
             <div class="chat-sess-top">
@@ -1088,16 +1099,18 @@
                 <span class="chat-sess-title-txt">${esc(s.title || '新对话')}</span>
                 ${sessRemoteBadge}
               </span>
-              <span class="chat-sess-acts">
-                <button type="button" class="chat-sess-act" data-chat-pin="${esc(s.id)}" title="${s.pinned ? '取消置顶' : '置顶'}">${s.pinned ? '★' : '☆'}</button>
-                <button type="button" class="chat-sess-act" data-chat-rename="${esc(s.id)}" title="重命名">✎</button>
-                <button type="button" class="chat-sess-act is-danger" data-chat-del="${esc(s.id)}" title="删除">✕</button>
+              <span class="chat-sess-right">
+                <span class="chat-sess-time">${esc(fmtRelTime(s.updatedAt))}</span>
+                <span class="chat-sess-acts">
+                  <button type="button" class="chat-sess-act" data-chat-pin="${esc(s.id)}" title="${s.pinned ? '取消置顶' : '置顶'}">${s.pinned ? '★' : '☆'}</button>
+                  <button type="button" class="chat-sess-act" data-chat-rename="${esc(s.id)}" title="重命名">✎</button>
+                  <button type="button" class="chat-sess-act is-danger" data-chat-del="${esc(s.id)}" title="删除">✕</button>
+                </span>
               </span>
             </div>
-            ${plainPreview ? `<div class="chat-sess-preview">${esc(plainPreview)}</div>` : ''}
-            <div class="chat-sess-foot">
-              <span>${s.repoPath ? esc(s.repoPath.split(/[\\/]/).pop()) : (s.includeWorkspaceCtx ? '含工作概览' : '纯对话')}${(s.queuedMessages || []).length ? ` · 队列 ${s.queuedMessages.length}` : ''}</span>
-              <span>${esc(fmtRelTime(s.updatedAt))}</span>
+            <div class="chat-sess-sub">
+              <span class="chat-sess-preview">${esc(subText)}</span>
+              ${metaChips}
             </div>
           </div>`);
       }
@@ -1133,6 +1146,10 @@
                   <input type="file" data-chat-file-input="1" multiple style="display:none" />
                 </div>
                 <div class="chat-composer-right">
+                  <div class="chat-composer-ctx" data-chat-ctx-slot="1">
+                    ${buildCapsulesHTML(currentSessionMeta())}
+                  </div>
+                  <span class="chat-composer-sep" aria-hidden="true"></span>
                   <span class="chat-shortcut-hint"${isRunningForActive() || getActiveQueuedMessages().length > 0 ? '' : ' hidden'}>${isRunningForActive() ? 'Enter 排队 · Esc 停止' : (getActiveQueuedMessages().length > 0 ? 'Enter 排队 · Ctrl+Enter 立即发' : '')}</span>
                   <div data-chat-send-slot="1">
                     ${buildSendButtonHTML()}
@@ -1177,15 +1194,61 @@
   }
 
   function updateHeaderInPlace() {
+    const sess = currentSessionMeta();
+    const ctxHtml = buildCapsulesHTML(sess);
     for (const { root, mode } of getVisibleSurfaces()) {
       const hd = root.querySelector('[data-chat-hd-slot]');
-      if (!hd) continue;
-      if (document.activeElement && hd.contains(document.activeElement)) {
-        if (S.renamingId && document.activeElement.matches('[data-chat-rename-input]')) continue;
-        if (document.activeElement.tagName === 'SELECT') continue;
+      if (hd) {
+        const keepHd = document.activeElement && hd.contains(document.activeElement)
+          && ((S.renamingId && document.activeElement.matches('[data-chat-rename-input]')) || document.activeElement.tagName === 'SELECT');
+        if (!keepHd) hd.innerHTML = buildHeaderInnerHTML(mode);
       }
-      hd.innerHTML = buildHeaderInnerHTML(mode);
+      const ctxSlot = root.querySelector('[data-chat-ctx-slot]');
+      if (ctxSlot) {
+        const keepCtx = document.activeElement && ctxSlot.contains(document.activeElement) && document.activeElement.tagName === 'SELECT';
+        if (!keepCtx) ctxSlot.innerHTML = ctxHtml;
+      }
     }
+  }
+
+  function visualTextUnits(str) {
+    let n = 0;
+    const s = String(str || '').trim();
+    for (let i = 0; i < s.length; i++) {
+      n += s.charCodeAt(i) > 255 ? 2 : 1;
+    }
+    return n;
+  }
+
+  function fitChatTables(container) {
+    if (!container) return;
+    container.querySelectorAll('table.md-table').forEach(tbl => {
+      const rows = Array.from(tbl.querySelectorAll('tr'));
+      if (!rows.length) return;
+      const colMax = [];
+      for (const tr of rows) {
+        const cells = Array.from(tr.children);
+        cells.forEach((cell, ci) => {
+          const u = visualTextUnits(cell.textContent || '');
+          if (u > (colMax[ci] || 0)) colMax[ci] = u;
+        });
+      }
+      const hasWideCol = colMax.some(u => u > 34);
+      const wrap = tbl.closest('.md-table-wrap');
+      if (!hasWideCol) {
+        tbl.classList.add('is-compact-table');
+        if (wrap) wrap.classList.add('is-compact-wrap');
+        return;
+      }
+      tbl.classList.remove('is-compact-table');
+      if (wrap) wrap.classList.remove('is-compact-wrap');
+      for (const tr of rows) {
+        const cells = Array.from(tr.children);
+        cells.forEach((cell, ci) => {
+          cell.classList.toggle('is-col-tight', (colMax[ci] || 0) <= 30);
+        });
+      }
+    });
   }
 
   let _streamRaf = 0;
@@ -1254,6 +1317,7 @@
         ms.scrollTop = prevScroll;
       }
       syncScrollBottomBtn(ms);
+      fitChatTables(ms);
       C()?.hydrateInlineImages?.(ms);
     }
     if (consumedScroll) S.pendingScrollBottom = false;
@@ -1303,10 +1367,12 @@
             prevBlocks.push(finalizedBlocks[i]);
           }
           bubble.insertBefore(frag, tailEl);
+          fitChatTables(bubble);
         }
         if (tailEl._lastRaw !== tail) {
           tailEl._lastRaw = tail;
           tailEl.innerHTML = tail ? renderMdSafe(tail) : '';
+          fitChatTables(tailEl);
         }
       }
       if (status) {
@@ -1416,7 +1482,7 @@
           <aside class="chat-list-col">
             <div class="chat-list-hd">
               <h3>对话 (${S.sessions.length})</h3>
-              <button type="button" class="btn primary" data-chat-new="1" style="height:26px;font-size:11.5px;padding:0 10px">+ 新建</button>
+              <button type="button" class="chat-new-btn" data-chat-new="1">+ 新建</button>
             </div>
             <div class="chat-search-wrap">
               <input type="text" class="native-input" data-chat-search="1" value="${esc(S.search)}" placeholder="搜索对话…" />
@@ -1433,6 +1499,7 @@
         bindScrollListener(ms);
         ms.scrollTop = ms.scrollHeight;
         syncScrollBottomBtn(ms);
+        fitChatTables(ms);
         C()?.hydrateInlineImages?.(ms);
       }
       return;

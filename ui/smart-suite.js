@@ -12302,7 +12302,7 @@
     return out;
   }
 
-  function relRenderItemCard(it, isReleased) {
+  function relRenderItemCard(it, isReleased, opts = {}) {
     const rel = it.release || {};
     const repos = rel.repos || [];
     const configs = rel.configs || [];
@@ -12316,6 +12316,7 @@
     const checked = !blocked && S.relSelected.has(it.taskId);
     const newerOverlaps = overlaps.filter(o => o.newerThanSelf);
     const isExpanded = S.relExpanded.has(it.taskId);
+    const focusRepoKey = String(opts?.focusRepoKey || '').trim().toLowerCase();
 
     // Inline ticket / sub-task badge right beside title (Suggestion 3: eliminate redundant duplicate title row)
     const icoExt = '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>';
@@ -12349,7 +12350,7 @@
     if (!isReleased && rel.refining) {
       statusPills.push(`<span class="sm-rel-pill is-accent" title="AI 正在后台精炼核对发布清单…">AI 提炼中</span>`);
     } else if (!isReleased && !rel.verifiedByUser && Array.isArray(rel.extractWarnings) && rel.extractWarnings.length > 0) {
-      statusPills.push(`<button type="button" class="sm-rel-pill is-warn is-clickable" data-sm-rel-context="${esc(it.taskId)}" title="${esc(rel.extractWarnings.map(mdPlain).join('\n'))}">待核对</button>`);
+      statusPills.push(`<button type="button" class="sm-rel-pill is-verify-quiet is-clickable" data-sm-rel-context="${esc(it.taskId)}" title="${esc(rel.extractWarnings.map(mdPlain).join('\n'))}"><i class="sm-rel-vdot" aria-hidden="true"></i><span>待核对</span></button>`);
     } else if (!isReleased && rel.verifiedByUser && !rel.manualEntry) {
       statusPills.push(`<span class="sm-rel-pill is-ok" title="已人工确认清单无误">已核对</span>`);
     }
@@ -12378,8 +12379,9 @@
       ? (window.StarHelmSync?.resolveCustomHostName?.(hostTaskObj.ownerHostId, C()?.ui?.snap, hostTaskObj.ownerHostName) || hostTaskObj.ownerHostName || '')
       : (hostTaskObj?.ownerHostName || '');
 
-    // Repo chips (concise engineering coordinates)
-    const repoRows = repos.map(r => {
+    // Repo chips (concise engineering coordinates; deduplicate siblings in group-by-repo view)
+    const icoRemote = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>';
+    const renderRepoChip = r => {
       const staleTag = r.aheadCommits > 0 ? `<span class="sm-rel-inline-warn">+${r.aheadCommits}</span>` : '';
       const behindTag = r.behindOrigin > 0 ? `<span class="sm-rel-inline-warn">落后 ${r.behindOrigin}</span>` : '';
       const isRemoteUnmapped = Boolean(r.remoteUnmapped || it.remoteUnmapped);
@@ -12387,14 +12389,36 @@
         ? `该仓库位于远端主机「${remoteHostLbl}」，本机未映射目录（非代码漂移）`
         : '该仓库位于其他主机，本机未映射目录（非代码漂移）';
       const driftTag = isRemoteUnmapped
-        ? `<span class="sm-rel-inline-remote" title="${esc(remoteUnmappedTip)}">远端未映射</span>`
+        ? `<span class="sm-rel-inline-remote" title="${esc(remoteUnmappedTip)}" aria-label="${esc(remoteUnmappedTip)}">${icoRemote}</span>`
         : (r.driftWarning ? `<span class="sm-rel-inline-warn" title="${esc(r.driftWarning)}">漂移</span>` : '');
       const mrLabel = r.mrId ? `MR #${r.mrId}` : 'MR';
       const mrLink = safeHttpUrl(r.mrUrl) ? `<a href="javascript:void(0)" class="sm-rel-link" data-sm-rel-url="${esc(r.mrUrl)}">${esc(mrLabel)} ↗</a>` : '';
       return `<span class="sm-rel-repo-chip"><strong>${esc(r.name || '仓库')}</strong>${r.branch ? `<code>${esc(r.branch)}</code>` : ''}${r.commit ? `<span class="sm-rel-sha">${esc(r.commit)}</span>` : ''}${staleTag}${behindTag}${driftTag}${mrLink}</span>`;
-    }).join('');
+    };
+    let displayRepos = repos;
+    let siblingRepos = [];
+    if (focusRepoKey && repos.length > 1) {
+      const matched = repos.filter(r => String(r.name || '未命名工程').trim().toLowerCase() === focusRepoKey);
+      const others = repos.filter(r => String(r.name || '未命名工程').trim().toLowerCase() !== focusRepoKey);
+      if (matched.length > 0 && others.length > 0) {
+        displayRepos = matched;
+        siblingRepos = others;
+      }
+    }
+    const siblingChipHTML = siblingRepos.length > 0
+      ? (() => {
+          const sibTip = `联动工程（点击展开查看全部）：\n` + siblingRepos.map(r => {
+            const parts = [r.name || '仓库'];
+            if (r.branch) parts.push(`(${r.branch})`);
+            if (r.commit) parts.push(r.commit);
+            return parts.join(' ');
+          }).join('\n');
+          return `<button type="button" class="sm-rel-sibling-chip" data-sm-rel-toggle-expand="${esc(it.taskId)}" title="${esc(sibTip)}">+${siblingRepos.length} 联动工程</button>`;
+        })()
+      : '';
+    const repoRows = displayRepos.map(renderRepoChip).join('') + siblingChipHTML;
 
-    // Compact change-factor pills for Row 2 (Suggestion 1 & 2: glanceable indicators instead of walls of text)
+    // Production risk micro-tags (SQL / 配置 / 扩展变更 / 重叠) + calm borderless inline metadata (顺序 / 验证 / 备注)
     const factorPills = [];
     if (migrations.length) {
       factorPills.push(`<button type="button" class="sm-rel-factor is-sql" data-sm-rel-toggle-expand="${esc(it.taskId)}" title="SQL / 数据迁移（点击展开）">SQL ×${migrations.length}</button>`);
@@ -12412,12 +12436,6 @@
         factorPills.push(`<button type="button" class="sm-rel-factor is-custom" data-sm-rel-toggle-expand="${esc(it.taskId)}" title="${esc(cat)} 变更（点击展开）">${esc(cat)} ×${cnt}</button>`);
       }
     }
-    if (deps.length) {
-      factorPills.push(`<button type="button" class="sm-rel-factor" data-sm-rel-toggle-expand="${esc(it.taskId)}" title="发布顺序与依赖（点击展开）">顺序 ×${deps.length}</button>`);
-    }
-    if (verifies.length) {
-      factorPills.push(`<button type="button" class="sm-rel-factor" data-sm-rel-toggle-expand="${esc(it.taskId)}" title="线上验证要点（点击展开）">验证 ×${verifies.length}</button>`);
-    }
     if (!isReleased && overlaps.length) {
       const tip = overlaps.map(o => {
         const names = [
@@ -12428,12 +12446,21 @@
       }).join('\n');
       factorPills.push(`<button type="button" class="sm-rel-factor ${newerOverlaps.length ? 'is-danger' : 'is-warn'}" data-sm-rel-toggle-expand="${esc(it.taskId)}" title="${esc(tip)}">重叠 ×${overlaps.length}</button>`);
     }
+
+    const auxItems = [];
+    if (deps.length) {
+      auxItems.push(`<button type="button" class="sm-rel-aux-item" data-sm-rel-toggle-expand="${esc(it.taskId)}" title="发布顺序与依赖（点击展开）">顺序 ×${deps.length}</button>`);
+    }
+    if (verifies.length) {
+      auxItems.push(`<button type="button" class="sm-rel-aux-item" data-sm-rel-toggle-expand="${esc(it.taskId)}" title="线上验证要点（点击展开）">验证 ×${verifies.length}</button>`);
+    }
     if (rel.notes) {
-      factorPills.push(`<button type="button" class="sm-rel-factor" data-sm-rel-toggle-expand="${esc(it.taskId)}" title="包含发布备注（点击展开）">备注</button>`);
+      auxItems.push(`<button type="button" class="sm-rel-aux-item" data-sm-rel-toggle-expand="${esc(it.taskId)}" title="包含发布备注（点击展开）">备注</button>`);
     }
 
     const hasDetails = Boolean(
       (!isReleased && blocked)
+      || siblingRepos.length > 0
       || configs.length || migrations.length || customChanges.length || deps.length || verifies.length
       || rel.notes || (!isReleased && overlaps.length) || it.summary || origins.length > 1
     );
@@ -12444,6 +12471,9 @@
       const specRows = [];
       if (it.summary && String(it.summary).trim() !== String(it.title || '').trim()) {
         specRows.push(`<div class="sm-rel-spec-row"><span class="sm-rel-spec-k">摘要</span><span class="sm-rel-spec-v"><span class="sm-rel-spec-item">${relRenderInlineMd(it.summary)}</span></span></div>`);
+      }
+      if (siblingRepos.length > 0) {
+        specRows.push(`<div class="sm-rel-spec-row"><span class="sm-rel-spec-k">全部工程</span><span class="sm-rel-spec-v sm-rel-spec-repos">${repos.map(renderRepoChip).join('')}</span></div>`);
       }
       if (origins.length > 1) {
         const chips = origins.slice(0, 6).map(o => {
@@ -12528,7 +12558,7 @@
             <input type="checkbox" class="sm-rel-cb" data-sm-rel-check="${esc(it.taskId)}" ${checked ? 'checked' : ''} ${!isReleased && blocked ? `disabled title="${esc(blockedReasonText)}"` : ''} />
             ${hasDetails
               ? `<button type="button" class="sm-rel-exp-btn${isExpanded ? ' is-open' : ''}" data-sm-rel-toggle-expand="${esc(it.taskId)}" title="${isExpanded ? '收起详情' : '展开详情'}" aria-label="${isExpanded ? '收起详情' : '展开详情'}">${icoChev}</button>`
-              : `<span class="sm-rel-exp-dot" aria-hidden="true"></span>`}
+              : `<span class="sm-rel-exp-slot" aria-hidden="true"></span>`}
           </div>
           <div class="sm-rel-card-main">
             <div class="sm-rel-card-top">
@@ -12548,10 +12578,11 @@
                 </div>
               </div>
             </div>
-            ${(repoRows || factorPills.length) ? `
+            ${(repoRows || factorPills.length || auxItems.length) ? `
               <div class="sm-rel-card-meta">
                 ${repoRows ? `<div class="sm-rel-repos">${repoRows}</div>` : ''}
                 ${factorPills.length ? `<div class="sm-rel-factors">${factorPills.join('')}</div>` : ''}
+                ${auxItems.length ? `<div class="sm-rel-aux-meta">${auxItems.join('<span class="sm-rel-aux-sep" aria-hidden="true">·</span>')}</div>` : ''}
               </div>` : ''}
             ${detailsHTML}
           </div>
@@ -12714,7 +12745,7 @@
             ${rollups.length ? `<div class="sm-rel-section-rollups">${rollups.join('')}</div>` : ''}
           </div>
           ${!collapsed && arch ? relRenderVersionArchiveCardHTML(arch) : ''}
-          ${collapsed ? '' : `<div class="sm-rel-card-list">${g.items.map(it => relRenderItemCard(it, isReleased)).join('')}</div>`}
+          ${collapsed ? '' : `<div class="sm-rel-card-list">${g.items.map(it => relRenderItemCard(it, isReleased, mode === 'repo' && g.key !== 'r:__infra' ? { focusRepoKey: g.key.slice(2) } : {})).join('')}</div>`}
         </section>`;
     }).join('');
   }
@@ -12846,10 +12877,10 @@
     const filterPills = [];
     if (isPendingTab && basePending.length > 0) {
       filterPills.push(`<button type="button" class="sm-rel-fpill${S.relFilter === 'all' ? ' active' : ''}" data-sm-rel-filter="all">全部 <span>${basePending.length}</span></button>`);
-      if (blockedCnt > 0) filterPills.push(`<button type="button" class="sm-rel-fpill is-danger${S.relFilter === 'blocked' ? ' active' : ''}" data-sm-rel-filter="blocked">阻塞 <span>${blockedCnt}</span></button>`);
-      if (unverifiedCnt > 0) filterPills.push(`<button type="button" class="sm-rel-fpill is-warn${S.relFilter === 'unverified' ? ' active' : ''}" data-sm-rel-filter="unverified">待核对 <span>${unverifiedCnt}</span></button>`);
-      if (infraCnt > 0) filterPills.push(`<button type="button" class="sm-rel-fpill is-accent${S.relFilter === 'infra' ? ' active' : ''}" data-sm-rel-filter="infra">含配置/SQL <span>${infraCnt}</span></button>`);
-      if (overlapCnt > 0) filterPills.push(`<button type="button" class="sm-rel-fpill is-warn${S.relFilter === 'overlap' ? ' active' : ''}" data-sm-rel-filter="overlap">有重叠 <span>${overlapCnt}</span></button>`);
+      if (blockedCnt > 0) filterPills.push(`<button type="button" class="sm-rel-fpill is-danger${S.relFilter === 'blocked' ? ' active' : ''}" data-sm-rel-filter="blocked"><i class="sm-rel-fdot" aria-hidden="true"></i>阻塞 <span>${blockedCnt}</span></button>`);
+      if (unverifiedCnt > 0) filterPills.push(`<button type="button" class="sm-rel-fpill is-warn${S.relFilter === 'unverified' ? ' active' : ''}" data-sm-rel-filter="unverified"><i class="sm-rel-fdot" aria-hidden="true"></i>待核对 <span>${unverifiedCnt}</span></button>`);
+      if (infraCnt > 0) filterPills.push(`<button type="button" class="sm-rel-fpill is-accent${S.relFilter === 'infra' ? ' active' : ''}" data-sm-rel-filter="infra"><i class="sm-rel-fdot" aria-hidden="true"></i>含配置/SQL <span>${infraCnt}</span></button>`);
+      if (overlapCnt > 0) filterPills.push(`<button type="button" class="sm-rel-fpill is-warn${S.relFilter === 'overlap' ? ' active' : ''}" data-sm-rel-filter="overlap"><i class="sm-rel-fdot" aria-hidden="true"></i>有重叠 <span>${overlapCnt}</span></button>`);
     }
 
     const icoCollab = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>';
@@ -12868,41 +12899,51 @@
         </select>` : ''}
       <button type="button" class="sm-rel-icon-btn is-lg" data-sm-rel-refresh="1" title="${S.relRefreshingGit ? '正在刷新 Git 实况…' : '刷新 Git 实况'}" aria-label="刷新 Git 实况" ${S.relRefreshingGit ? 'disabled' : ''}>${icoRefresh}</button>
       ${isPendingTab && totalInTab > 0 ? `<button type="button" class="btn sm-rel-btn-ico sm-rel-collab-btn${collabVisibleCands.length ? ' has-hits' : ''}${S.relCollabOpen ? ' is-open' : ''}" data-sm-rel-collab-scan="1" title="自动识别同事在 Git 分支或云效中已完成但不在清单里的协同变更" ${S.relCollabLoading ? 'disabled' : ''}>${icoCollab}<span>${S.relCollabLoading ? '扫描中…' : '协同扫描'}</span>${collabVisibleCands.length ? `<span class="sm-rel-collab-cnt">${collabVisibleCands.length}</span>` : ''}</button>` : ''}
-      ${isPendingTab && totalInTab > 0 ? `<button type="button" class="btn primary sm-rel-btn-ico sm-rel-add-btn" data-sm-rel-manual="1">${icoPlus}<span>手动登记</span></button>` : ''}`;
+      ${isPendingTab && totalInTab > 0 ? `<button type="button" class="btn sm-rel-btn-ico sm-rel-add-btn" data-sm-rel-manual="1">${icoPlus}<span>手动登记</span></button>` : ''}`;
 
+    const batchStateCls = isSelective ? 'is-batch-active' : 'is-batch-idle';
     const actionBarHTML = totalInTab === 0 ? '' : `
       <div class="sm-rel-bar-l">
-        ${selectablePool.length > 0 ? `
-          <label class="sm-rel-sel-all" title="${allVisibleSelected ? '取消全选当前列表' : '全选当前列表可勾选项'}">
-            <input type="checkbox" class="sm-rel-cb" data-sm-rel-select-all="${esc(selectableIdsAttr)}" ${allVisibleSelected ? 'checked' : ''} />
-            <span>全选</span>
-          </label>` : ''}
-        <div class="sm-rel-view-seg" role="group" aria-label="视图维度">
-          <button type="button" class="sm-rel-seg-btn${S.relView === 'repo' ? ' active' : ''}" data-sm-rel-view="repo">按工程</button>
-          <button type="button" class="sm-rel-seg-btn${S.relView === 'version' ? ' active' : ''}" data-sm-rel-view="version">按版本</button>
-          <button type="button" class="sm-rel-seg-btn${S.relView === 'list' ? ' active' : ''}" data-sm-rel-view="list">按任务</button>
-          <button type="button" class="sm-rel-seg-btn${S.relView === 'branch' ? ' active' : ''}" data-sm-rel-view="branch">按分支</button>
-          <button type="button" class="sm-rel-seg-btn${S.relView === 'category' ? ' active' : ''}" data-sm-rel-view="category">按变更</button>
+        <div class="sm-rel-bar-grp">
+          ${selectablePool.length > 0 ? `
+            <label class="sm-rel-sel-all" title="${allVisibleSelected ? '取消全选当前列表' : '全选当前列表可勾选项'}">
+              <input type="checkbox" class="sm-rel-cb" data-sm-rel-select-all="${esc(selectableIdsAttr)}" ${allVisibleSelected ? 'checked' : ''} />
+              <span>全选</span>
+            </label>` : ''}
+          <div class="sm-rel-view-seg" role="group" aria-label="视图维度">
+            <button type="button" class="sm-rel-seg-btn${S.relView === 'repo' ? ' active' : ''}" data-sm-rel-view="repo">按工程</button>
+            <button type="button" class="sm-rel-seg-btn${S.relView === 'version' ? ' active' : ''}" data-sm-rel-view="version">按版本</button>
+            <button type="button" class="sm-rel-seg-btn${S.relView === 'list' ? ' active' : ''}" data-sm-rel-view="list">按任务</button>
+            <button type="button" class="sm-rel-seg-btn${S.relView === 'branch' ? ' active' : ''}" data-sm-rel-view="branch">按分支</button>
+            <button type="button" class="sm-rel-seg-btn${S.relView === 'category' ? ' active' : ''}" data-sm-rel-view="category">按变更</button>
+          </div>
+          ${activeGroups.length > 1 ? `<button type="button" class="sm-rel-text-btn sm-rel-collapse-all-btn" data-sm-rel-toggle-all-groups="${allGroupsCollapsed ? 'expand' : 'collapse'}">${allGroupsCollapsed ? '展开分组' : '收起分组'}</button>` : ''}
         </div>
-        ${activeGroups.length > 1 ? `<button type="button" class="sm-rel-text-btn sm-rel-collapse-all-btn" data-sm-rel-toggle-all-groups="${allGroupsCollapsed ? 'expand' : 'collapse'}">${allGroupsCollapsed ? '展开分组' : '收起分组'}</button>` : ''}
-        ${filterPills.length ? `<div class="sm-rel-filter-pills">${filterPills.join('')}</div>` : ''}
+        ${filterPills.length ? `<span class="sm-rel-bar-sep" aria-hidden="true"></span><div class="sm-rel-filter-pills">${filterPills.join('')}</div>` : ''}
         ${isSelective ? `
+          <span class="sm-rel-bar-sep" aria-hidden="true"></span>
           <div class="sm-rel-scope">
             <span class="sm-rel-scope-badge">已选 ${selectedActive.length}/${selectablePool.length} 项</span>
             <button type="button" class="sm-rel-text-btn" data-sm-rel-clear-sel="1">取消勾选</button>
           </div>` : ''}
       </div>
       ${isPendingTab && readyPending.length > 0 ? `
-        <div class="sm-rel-action-btns">
-          <button type="button" class="btn sm-rel-btn-ico" data-sm-rel-batch-ver="1" title="批量设置或修改版本号">${icoTag}<span>改版本${isSelective ? ` (${selectedActive.length})` : ''}</span></button>
-          <button type="button" class="btn sm-rel-btn-ico is-ai-soft" data-sm-rel-analyze="ai" title="调用 AI 归并分析风险、覆盖与执行顺序">${icoSpark}<span>AI 分析</span></button>
-          <button type="button" class="btn sm-rel-btn-ico" data-sm-rel-analyze="fast" title="本地快速生成技术发版单与群通告">${icoDoc}<span>发版单</span></button>
-          <button type="button" class="btn sm-rel-btn-ico" data-sm-rel-exec-menu="1" title="派发发版核对或执行生产发布任务">${icoSend}<span>执行 ▾</span></button>
-          <button type="button" class="btn primary is-cta-ok" data-sm-rel-mark-scope="1">标记已发${isSelective ? ` (${targetCount})` : ''}</button>
+        <div class="sm-rel-bar-r">
+          <span class="sm-rel-bar-sep is-right-sep" aria-hidden="true"></span>
+          <div class="sm-rel-action-btns ${batchStateCls}">
+            <button type="button" class="btn sm-rel-btn-ico is-batch-scoped" data-sm-rel-batch-ver="1" title="批量设置或修改版本号">${icoTag}<span>改版本${isSelective ? ` (${selectedActive.length})` : ''}</span></button>
+            <button type="button" class="btn sm-rel-btn-ico is-ai-soft" data-sm-rel-analyze="ai" title="调用 AI 归并分析风险、覆盖与执行顺序">${icoSpark}<span>AI 分析</span></button>
+            <button type="button" class="btn sm-rel-btn-ico" data-sm-rel-analyze="fast" title="本地快速生成技术发版单与群通告">${icoDoc}<span>发版单</span></button>
+            <button type="button" class="btn sm-rel-btn-ico is-batch-scoped" data-sm-rel-exec-menu="1" title="派发发版核对或执行生产发布任务">${icoSend}<span>执行 ▾</span></button>
+            <button type="button" class="btn sm-rel-mark-btn${isSelective ? ' primary is-cta-ok' : ' is-idle'}" data-sm-rel-mark-scope="1" title="${isSelective ? `标记已勾选的 ${targetCount} 项已发生产` : '勾选待发项后批量标记，或直接点击标记当前全部就绪项'}"><span>标记已发</span>${isSelective ? `<span class="sm-rel-btn-cnt">${targetCount}</span>` : ''}</button>
+          </div>
         </div>` : (!isPendingTab && activeList.length > 0 ? `
-        <div class="sm-rel-action-btns">
-          <button type="button" class="btn sm-rel-btn-ico" data-sm-rel-batch-ver="1" title="批量设置或修改已发项的版本号">${icoTag}<span>改版本${isSelective ? ` (${selectedActive.length})` : ''}</span></button>
-          <button type="button" class="btn sm-rel-btn-ico" data-sm-rel-edit-archive="${esc(S.relBatch !== 'all' ? S.relBatch : (batches[0] || ''))}" title="记录或编辑版本发布结论归档">${icoDoc}<span>归档结论</span></button>
+        <div class="sm-rel-bar-r">
+          <span class="sm-rel-bar-sep is-right-sep" aria-hidden="true"></span>
+          <div class="sm-rel-action-btns ${batchStateCls}">
+            <button type="button" class="btn sm-rel-btn-ico is-batch-scoped" data-sm-rel-batch-ver="1" title="批量设置或修改已发项的版本号">${icoTag}<span>改版本${isSelective ? ` (${selectedActive.length})` : ''}</span></button>
+            <button type="button" class="btn sm-rel-btn-ico" data-sm-rel-edit-archive="${esc(S.relBatch !== 'all' ? S.relBatch : (batches[0] || ''))}" title="记录或编辑版本发布结论归档">${icoDoc}<span>归档结论</span></button>
+          </div>
         </div>` : '')}`;
 
     // Preserve the live search <input> DOM node across re-renders so Chinese IME composition is never aborted!

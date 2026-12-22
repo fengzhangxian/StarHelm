@@ -39983,9 +39983,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const pill = $('#autoUnsavedPill');
     const saveBtn = $('#btnAutoSave');
     const dirty = isAutomationDraftDirty();
+    const hasAIDraft = Boolean(ui.autoAI?.rounds > 0);
     if (pill) pill.style.display = dirty ? 'inline-flex' : 'none';
     if (saveBtn && !saveBtn.disabled) {
-      saveBtn.classList.toggle('is-dirty', dirty);
+      saveBtn.classList.toggle('is-dirty', dirty || hasAIDraft);
     }
   }
 
@@ -40052,6 +40053,44 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   function updateAutoAdvSummaryInDOM() {
     const el = $('#autoAdvSummary');
     if (el && ui.autoDraft) el.textContent = buildAutoAdvSummary(ui.autoDraft);
+  }
+
+  function buildAutoPoliciesSummary(d) {
+    const cbs = Array.isArray(d?.callbacks) ? d.callbacks : [];
+    const cbPart = (() => {
+      if (!cbs.length) return '暂无回调';
+      const enCnt = cbs.filter(c => c.enabled !== false).length;
+      return enCnt === cbs.length
+        ? `已配 ${cbs.length} 个回调`
+        : `已配 ${cbs.length} 个回调（${enCnt} 启用）`;
+    })();
+    const runs = Math.max(0, Math.floor(Number(d?.maxRetainRuns) || 0));
+    const days = Math.max(0, Math.floor(Number(d?.maxRetainDays) || 0));
+    const retParts = [];
+    if (runs > 0) retParts.push(`最多 ${runs} 条`);
+    if (days > 0) retParts.push(`${days} 天`);
+    const retPart = retParts.length ? retParts.join(' / ') : '保留不限';
+    return `${cbPart} · ${retPart}`;
+  }
+
+  function updateAutoPoliciesSummaryInDOM() {
+    const el = $('#autoPoliciesSummary');
+    if (el && ui.autoDraft) el.textContent = buildAutoPoliciesSummary(ui.autoDraft);
+  }
+
+  function renderAutoPromptPreviewHTML(rawPrompt) {
+    const trimmed = String(rawPrompt || '').trim();
+    if (!trimmed) {
+      return '<span class="auto-prompt-empty-hint">暂无提示词内容，点击右上角「编辑」或双击此处输入…</span>';
+    }
+    const m = trimmed.match(/^(\/[A-Za-z0-9][A-Za-z0-9._:-]*)(?:([ \t\r\n]+)([\s\S]*))?$/);
+    if (m) {
+      const cmd = m[1];
+      const rest = String(m[3] || '').trim();
+      const chipHtml = `<div class="auto-prompt-skill-bar"><span class="auto-prompt-skill-chip" title="调用技能 / 斜杠指令">${esc(cmd)}</span></div>`;
+      return rest ? `${chipHtml}${renderMarkdown(rest, '')}` : chipHtml;
+    }
+    return renderMarkdown(trimmed, '');
   }
 
   function updateAutoPromptStatsInDOM() {
@@ -40347,6 +40386,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     updateAutoDirtyIndicatorInDOM();
     updateAutoAdvSummaryInDOM();
+    updateAutoPoliciesSummaryInDOM();
     updateAutoPromptStatsInDOM();
   }
 
@@ -40370,14 +40410,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const isRun = r.lastStatus === 'running';
       const isFail = r.lastStatus === 'failed';
       const isPaused = !r.enabled && !isRun;
-      const dot = isRun ? 'run pulse' : isFail ? 'err' : (r.enabled ? 'ok' : 'muted');
       const schedPv = computeAutoSchedulePreview(r.trigger || {});
       const humanTrig = (schedPv && schedPv.human) ? schedPv.human : formatAutoTriggerSummary(r.trigger);
       const rawTrigTip = formatAutoTriggerSummary(r.trigger);
       return `
         <div class="auto-rule-card${isAct ? ' active' : ''}${isPaused ? ' is-paused' : ''}${isRun ? ' is-running' : ''}${isFail ? ' is-failed' : ''}" data-auto-select="${esc(r.id)}">
           <div class="auto-rule-top">
-            <span class="auto-rule-name"><i class="s-dot ${dot}" style="margin-right:6px"></i>${esc(r.name)}</span>
+            <span class="auto-rule-name" title="${esc(r.name)}">${esc(r.name)}</span>
             <button type="button" class="sw ${r.enabled ? 'on' : ''}" data-auto-toggle="${esc(r.id)}" title="${r.enabled ? '停用' : '启用'}"></button>
           </div>
           <div class="auto-rule-meta">
@@ -40387,8 +40426,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             ${isRun ? `<span class="st-pill-tag is-run">运行中</span>` : (isFail ? `<span class="st-pill-tag is-err">上次失败</span>` : (isPaused ? `<span class="st-pill-tag">已停用</span>` : ''))}
           </div>
           <div class="auto-rule-foot">
-            <span>${r.nextRunAt && r.enabled ? '下次：' + esc(formatAutoTime(r.nextRunAt)) : (r.runCount ? `已运行 ${r.runCount} 次` : '未计划')}</span>
-            <button type="button" class="sb-mini-act" data-auto-run="${esc(r.id)}">▶ 运行</button>
+            <span class="auto-rule-next">${r.nextRunAt && r.enabled ? '下次：' + esc(formatAutoTime(r.nextRunAt)) : (r.runCount ? `已运行 ${r.runCount} 次` : '未计划')}</span>
+            <button type="button" class="sb-mini-act auto-rule-run-btn" data-auto-run="${esc(r.id)}">▶ 运行</button>
           </div>
         </div>`;
     }).join('') : `<div class="smart-rec-empty" style="margin-top:20px">${list.length ? '没有匹配的自动化规则' : '暂无自动化规则'}</div>`;
@@ -40493,9 +40532,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         const curT = String(tr.timeOfDay ?? '09:00').trim();
         const isInv = !normalizeAutoTimeOfDay(curT);
         return `
-          <div class="s-field">
+          <div class="s-field auto-time-field">
             <label><span>每天执行时间（24 小时制 HH:MM）</span></label>
-            <input id="autoTimeOfDay" type="text" data-sh-list="autoTimeSlotsList" class="native-input sh-combo-inp auto-time-inp${isInv ? ' is-invalid' : ''}" role="combobox" aria-autocomplete="list" aria-expanded="false" autocomplete="off" inputmode="numeric" maxlength="5" placeholder="HH:MM" style="width:160px" value="${esc(curT)}" />
+            <input id="autoTimeOfDay" type="text" data-sh-list="autoTimeSlotsList" class="native-input sh-combo-inp auto-time-inp${isInv ? ' is-invalid' : ''}" role="combobox" aria-autocomplete="list" aria-expanded="false" autocomplete="off" inputmode="numeric" maxlength="5" placeholder="HH:MM" value="${esc(curT)}" />
             <datalist id="autoTimeSlotsList">${AUTO_TIME_SLOTS_HTML}</datalist>
           </div>`;
       }
@@ -40504,13 +40543,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         const isInv = !normalizeAutoTimeOfDay(curT);
         const labels = [['1', '周一'], ['2', '周二'], ['3', '周三'], ['4', '周四'], ['5', '周五'], ['6', '周六'], ['0', '周日']];
         return `
-          <div class="auto-grid-2">
-            <div class="s-field">
+          <div class="auto-weekly-row">
+            <div class="s-field auto-time-field">
               <label><span>执行时间</span></label>
               <input id="autoTimeOfDay" type="text" data-sh-list="autoTimeSlotsList" class="native-input sh-combo-inp auto-time-inp${isInv ? ' is-invalid' : ''}" role="combobox" aria-autocomplete="list" aria-expanded="false" autocomplete="off" inputmode="numeric" maxlength="5" placeholder="HH:MM" value="${esc(curT)}" />
               <datalist id="autoTimeSlotsList">${AUTO_TIME_SLOTS_HTML}</datalist>
             </div>
-            <div class="s-field">
+            <div class="s-field auto-wdays-field">
               <label><span>每周重复日期</span></label>
               <div class="chip-row">
                 ${labels.map(([num, lbl]) => `<button type="button" class="chip-toggle${wDays.has(Number(num)) ? ' active' : ''}" data-auto-wday="${num}">${lbl}</button>`).join('')}
@@ -40520,7 +40559,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
       if (trKind === 'event') {
         return `
-          <div class="s-field">
+          <div class="s-field auto-event-field">
             <label><span>监听星舵内部事件</span></label>
             <select id="autoEventKind" class="native-sel">
               <option value="task_completed"${tr.eventKind !== 'task_failed' ? ' selected' : ''}>任意任务执行完成时（task_completed）</option>
@@ -40538,6 +40577,67 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const quickTpls = getQuickBarPromptTemplates(6);
     const promptVal = d.prompt || '';
     const promptStatText = promptVal ? `${promptVal.length} 字 · ${promptVal.split('\n').length} 行` : '输入 / 调出指令模板与技能';
+    const retainRunsVal = Math.max(0, Math.floor(Number(d.maxRetainRuns) || 0));
+    const retainDaysVal = Math.max(0, Math.floor(Number(d.maxRetainDays) || 0));
+    ui.autoPoliciesExpanded = ui.autoPoliciesExpanded || Object.create(null);
+    const policiesKey = d.id || '__new__';
+    const hasConfiguredPolicies = cbs.length > 0 || retainRunsVal > 0 || retainDaysVal > 0;
+    const policiesOpen = (policiesKey in ui.autoPoliciesExpanded)
+      ? Boolean(ui.autoPoliciesExpanded[policiesKey])
+      : hasConfiguredPolicies;
+
+    const execHostFieldHtml = (() => {
+      const autoHosts = window.StarHelmSync?.getDispatchTargetHosts?.(ui.snap) || [];
+      const curRunHost = String(d.runOnHostId || '').trim();
+      const selfHId = String(ui.snap?.syncStatus?.hostId || '').trim();
+      const selfHName = window.StarHelmSync?.resolveCustomHostName?.(selfHId, ui.snap, ui.snap?.syncStatus?.hostName || '本机') || String(ui.snap?.syncStatus?.hostName || '本机').trim() || '本机';
+      const showHostField = autoHosts.length >= 2 || Boolean(curRunHost) || Boolean(ui.snap?.syncStatus?.enabled && selfHId);
+      if (!showHostField) return '';
+      const peerOpts = autoHosts.length >= 2
+        ? autoHosts.filter(h => !h.isSelf)
+        : (Array.isArray(ui.snap?.syncStatus?.peers) ? ui.snap.syncStatus.peers.filter(p => {
+            if (!p?.hostId) return false;
+            const role = String(p.role || '').trim().toLowerCase();
+            if (role === 'mobile' || role === 'mobile_client') return false;
+            return !selfHId || p.hostId.toLowerCase() !== selfHId.toLowerCase();
+          }).map(p => ({ hostId: p.hostId, hostName: window.StarHelmSync?.resolveCustomHostName?.(p.hostId, ui.snap, p.hostName) || p.hostName || p.hostId, loadText: p.online ? (p.connectEnabled !== false ? '在线' : '未开直连') : '离线' })) : []);
+      const policy = window.StarHelmSync?.getExecPolicyInfo?.(ui.snap?.syncStatus);
+      const autoLabel = policy?.autoLabel || '自动（任意在线主机）';
+      const policyMode = policy?.mode || 'auto';
+      const activeIdLower = String(policy?.activeHostId || '').trim().toLowerCase();
+      const orderLower = Array.isArray(policy?.order) ? policy.order.map(id => String(id || '').trim().toLowerCase()) : [];
+      const autoPolicyTag = hid => {
+        const low = String(hid || '').trim().toLowerCase();
+        if (!low) return '';
+        const rank = orderLower.indexOf(low) + 1;
+        const isAct = Boolean(activeIdLower && low === activeIdLower);
+        if (policyMode === 'ordered') {
+          if (rank === 1 && isAct) return ' · #1 ★ 优先';
+          if (rank === 1) return ' · #1';
+          if (isAct) return ` · ${rank > 0 ? `#${rank} ` : ''}接管`;
+          if (rank > 0) return ` · #${rank}`;
+        } else if (policyMode === 'round_robin' && rank > 0) {
+          return ` · #${rank}`;
+        } else if (policyMode === 'least_busy' && isAct) {
+          return ' · 最闲';
+        }
+        return '';
+      };
+      const knownIds = new Set([selfHId.toLowerCase(), ...peerOpts.map(p => String(p.hostId || '').toLowerCase())].filter(Boolean));
+      const orphanOpt = curRunHost && !knownIds.has(curRunHost.toLowerCase())
+        ? `<option value="${esc(curRunHost)}" selected>${esc(window.StarHelmSync?.resolveHostNameById?.(curRunHost, ui.snap) || curRunHost)}（历史主机）${esc(autoPolicyTag(curRunHost))}</option>`
+        : '';
+      return `
+        <div class="s-field">
+          <label for="autoRunOnHost"><span>执行主机</span></label>
+          <select id="autoRunOnHost" class="native-sel">
+            <option value=""${!curRunHost ? ' selected' : ''}>${esc(autoLabel)}</option>
+            ${selfHId ? `<option value="${esc(selfHId)}"${curRunHost && curRunHost.toLowerCase() === selfHId.toLowerCase() ? ' selected' : ''}>本机 (${esc(selfHName)})${esc(autoPolicyTag(selfHId))}</option>` : ''}
+            ${peerOpts.map(p => `<option value="${esc(p.hostId)}"${curRunHost && curRunHost.toLowerCase() === String(p.hostId).toLowerCase() ? ' selected' : ''}>${esc(p.hostName)}（${esc(p.loadText)}）${esc(autoPolicyTag(p.hostId))}</option>`).join('')}
+            ${orphanOpt}
+          </select>
+        </div>`;
+    })();
 
     const editorHtml = `
       <div class="auto-sec-card">
@@ -40577,7 +40677,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <span>执行与提示词</span>
           <label class="auto-inline-chk"><input type="checkbox" id="autoAccept"${d.autoAccept ? ' checked' : ''} /> <span>完成后自动归档验收</span></label>
         </div>
-        <div class="auto-grid-2">
+        <div class="auto-exec-grid${execHostFieldHtml ? ' is-cols-3' : ' is-cols-2'}">
           <div class="s-field">
             <label><span>执行工位 / 智能体</span></label>
             <select id="autoStation" class="native-sel">
@@ -40593,59 +40693,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               ${d.repoPath && !repos.some(r => r.path === d.repoPath) ? `<option value="${esc(d.repoPath)}" selected>${esc(d.repoPath)}</option>` : ''}
             </select>
           </div>
+          ${execHostFieldHtml}
         </div>
-        ${(() => {
-          const autoHosts = window.StarHelmSync?.getDispatchTargetHosts?.(ui.snap) || [];
-          const curRunHost = String(d.runOnHostId || '').trim();
-          const selfHId = String(ui.snap?.syncStatus?.hostId || '').trim();
-          const selfHName = window.StarHelmSync?.resolveCustomHostName?.(selfHId, ui.snap, ui.snap?.syncStatus?.hostName || '本机') || String(ui.snap?.syncStatus?.hostName || '本机').trim() || '本机';
-          const showHostField = autoHosts.length >= 2 || Boolean(curRunHost) || Boolean(ui.snap?.syncStatus?.enabled && selfHId);
-          if (!showHostField) return '';
-          const peerOpts = autoHosts.length >= 2
-            ? autoHosts.filter(h => !h.isSelf)
-            : (Array.isArray(ui.snap?.syncStatus?.peers) ? ui.snap.syncStatus.peers.filter(p => {
-                if (!p?.hostId) return false;
-                const role = String(p.role || '').trim().toLowerCase();
-                if (role === 'mobile' || role === 'mobile_client') return false;
-                return !selfHId || p.hostId.toLowerCase() !== selfHId.toLowerCase();
-              }).map(p => ({ hostId: p.hostId, hostName: window.StarHelmSync?.resolveCustomHostName?.(p.hostId, ui.snap, p.hostName) || p.hostName || p.hostId, loadText: p.online ? (p.connectEnabled !== false ? '在线' : '未开直连') : '离线' })) : []);
-          const policy = window.StarHelmSync?.getExecPolicyInfo?.(ui.snap?.syncStatus);
-          const autoLabel = policy?.autoLabel || '自动（任意在线主机）';
-          const policyMode = policy?.mode || 'auto';
-          const activeIdLower = String(policy?.activeHostId || '').trim().toLowerCase();
-          const orderLower = Array.isArray(policy?.order) ? policy.order.map(id => String(id || '').trim().toLowerCase()) : [];
-          const autoPolicyTag = hid => {
-            const low = String(hid || '').trim().toLowerCase();
-            if (!low) return '';
-            const rank = orderLower.indexOf(low) + 1;
-            const isAct = Boolean(activeIdLower && low === activeIdLower);
-            if (policyMode === 'ordered') {
-              if (rank === 1 && isAct) return ' · #1 ★ 优先';
-              if (rank === 1) return ' · #1';
-              if (isAct) return ` · ${rank > 0 ? `#${rank} ` : ''}接管`;
-              if (rank > 0) return ` · #${rank}`;
-            } else if (policyMode === 'round_robin' && rank > 0) {
-              return ` · #${rank}`;
-            } else if (policyMode === 'least_busy' && isAct) {
-              return ' · 最闲';
-            }
-            return '';
-          };
-          const knownIds = new Set([selfHId.toLowerCase(), ...peerOpts.map(p => String(p.hostId || '').toLowerCase())].filter(Boolean));
-          const orphanOpt = curRunHost && !knownIds.has(curRunHost.toLowerCase())
-            ? `<option value="${esc(curRunHost)}" selected>${esc(window.StarHelmSync?.resolveHostNameById?.(curRunHost, ui.snap) || curRunHost)}（历史主机）${esc(autoPolicyTag(curRunHost))}</option>`
-            : '';
-          return `
-        <div class="s-field">
-          <label for="autoRunOnHost"><span>执行主机</span></label>
-          <select id="autoRunOnHost" class="native-sel">
-            <option value=""${!curRunHost ? ' selected' : ''}>${esc(autoLabel)}</option>
-            ${selfHId ? `<option value="${esc(selfHId)}"${curRunHost && curRunHost.toLowerCase() === selfHId.toLowerCase() ? ' selected' : ''}>本机 (${esc(selfHName)})${esc(autoPolicyTag(selfHId))}</option>` : ''}
-            ${peerOpts.map(p => `<option value="${esc(p.hostId)}"${curRunHost && curRunHost.toLowerCase() === String(p.hostId).toLowerCase() ? ' selected' : ''}>${esc(p.hostName)}（${esc(p.loadText)}）${esc(autoPolicyTag(p.hostId))}</option>`).join('')}
-            ${orphanOpt}
-          </select>
-        </div>`;
-        })()}
 
         <div class="auto-adv-wrap${advOpen ? ' open' : ''}">
           <button type="button" class="auto-adv-toggle" id="btnAutoToggleAdv" aria-expanded="${advOpen ? 'true' : 'false'}">
@@ -40709,7 +40758,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           </div>
           ${promptMode === 'preview' ? `
             <div class="auto-prompt-preview md-prose${promptVal.trim() ? '' : ' is-empty'}" id="autoPromptPreview" title="双击切换到编辑模式">
-              ${promptVal.trim() ? renderMarkdown(promptVal, '') : '<span class="auto-prompt-empty-hint">暂无提示词内容，点击右上角「编辑」或双击此处输入…</span>'}
+              ${renderAutoPromptPreviewHTML(promptVal)}
             </div>` : `
             <div class="auto-prompt-bar">
               <div class="auto-prompt-row" id="autoPromptTplRow">
@@ -40734,81 +40783,91 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         </div>
       </div>
 
-      <div class="auto-sec-card">
-        <div class="auto-sec-title">
-          <span>执行完成回调</span>
-          <button type="button" class="btn" id="btnAutoAddCallback" style="height:26px;font-size:11.5px">+ 添加回调</button>
-        </div>
-        <datalist id="autoDtTargetSuggestList">${dtTargetSuggests.map(t => `<option value="${esc(t)}"></option>`).join('')}</datalist>
-        <div id="autoCallbacksList" style="display:flex;flex-direction:column;gap:8px">
-          ${cbs.length ? cbs.map((cb, idx) => `
-            <div class="auto-cb-item" data-cb-idx="${idx}" data-cb-id="${esc(cb.id || ('cb_' + (idx + 1)))}">
-              <div class="auto-cb-hd">
-                <input type="checkbox" data-cb-field="enabled"${cb.enabled !== false ? ' checked' : ''} title="启用该回调" />
-                <select class="native-sel" data-cb-field="kind" style="height:28px;min-width:192px;width:auto;font-size:12px">
-                  <option value="webhook"${cb.kind === 'webhook' ? ' selected' : ''}>Webhook (HTTP POST)</option>
-                  <option value="dingtalk"${cb.kind === 'dingtalk' ? ' selected' : ''}>钉钉群 / 单聊通知</option>
-                  <option value="notify"${cb.kind === 'notify' ? ' selected' : ''}>桌面系统通知</option>
-                  <option value="create_task"${cb.kind === 'create_task' ? ' selected' : ''}>创建后续待办任务</option>
-                </select>
-                <select class="native-sel" data-cb-field="onStatus" style="height:28px;min-width:152px;width:auto;font-size:12px">
-                  <option value="all"${(!cb.onStatus || cb.onStatus === 'all') ? ' selected' : ''}>成功和失败均触发</option>
-                  <option value="completed"${cb.onStatus === 'completed' ? ' selected' : ''}>仅成功时触发</option>
-                  <option value="failed"${cb.onStatus === 'failed' ? ' selected' : ''}>仅失败时触发</option>
-                </select>
-                <div style="margin-left:auto;display:flex;gap:12px;align-items:center">
-                  <button type="button" class="btn" data-auto-test-cb="${idx}" style="height:24px;padding:0 9px;font-size:11px">测试回调</button>
-                  <button type="button" class="sb-mini-act" data-auto-del-cb="${idx}" style="color:var(--danger)">删除</button>
+      <details class="auto-adv-details" id="autoPoliciesDetails" data-auto-rule-key="${esc(policiesKey)}"${policiesOpen ? ' open' : ''}>
+        <summary class="auto-adv-details-summary">
+          <svg class="auto-adv-details-chev" width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M6 3.5L10.5 8L6 12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span class="auto-adv-details-lbl">回调与记录保留策略</span>
+          <span class="auto-adv-details-val" id="autoPoliciesSummary">${esc(buildAutoPoliciesSummary(d))}</span>
+        </summary>
+        <div class="auto-adv-details-body">
+          <div class="auto-subsec">
+            <div class="auto-sec-title">
+              <span>执行完成回调</span>
+              <button type="button" class="btn" id="btnAutoAddCallback" style="height:25px;font-size:11.5px;padding:0 9px">+ 添加回调</button>
+            </div>
+            <datalist id="autoDtTargetSuggestList">${dtTargetSuggests.map(t => `<option value="${esc(t)}"></option>`).join('')}</datalist>
+            <div id="autoCallbacksList" style="display:flex;flex-direction:column;gap:8px">
+              ${cbs.length ? cbs.map((cb, idx) => `
+                <div class="auto-cb-item" data-cb-idx="${idx}" data-cb-id="${esc(cb.id || ('cb_' + (idx + 1)))}">
+                  <div class="auto-cb-hd">
+                    <input type="checkbox" data-cb-field="enabled"${cb.enabled !== false ? ' checked' : ''} title="启用该回调" />
+                    <select class="native-sel" data-cb-field="kind" style="height:28px;min-width:192px;width:auto;font-size:12px">
+                      <option value="webhook"${cb.kind === 'webhook' ? ' selected' : ''}>Webhook (HTTP POST)</option>
+                      <option value="dingtalk"${cb.kind === 'dingtalk' ? ' selected' : ''}>钉钉群 / 单聊通知</option>
+                      <option value="notify"${cb.kind === 'notify' ? ' selected' : ''}>桌面系统通知</option>
+                      <option value="create_task"${cb.kind === 'create_task' ? ' selected' : ''}>创建后续待办任务</option>
+                    </select>
+                    <select class="native-sel" data-cb-field="onStatus" style="height:28px;min-width:152px;width:auto;font-size:12px">
+                      <option value="all"${(!cb.onStatus || cb.onStatus === 'all') ? ' selected' : ''}>成功和失败均触发</option>
+                      <option value="completed"${cb.onStatus === 'completed' ? ' selected' : ''}>仅成功时触发</option>
+                      <option value="failed"${cb.onStatus === 'failed' ? ' selected' : ''}>仅失败时触发</option>
+                    </select>
+                    <div style="margin-left:auto;display:flex;gap:12px;align-items:center">
+                      <button type="button" class="btn" data-auto-test-cb="${idx}" style="height:24px;padding:0 9px;font-size:11px">测试回调</button>
+                      <button type="button" class="sb-mini-act" data-auto-del-cb="${idx}" style="color:var(--danger)">删除</button>
+                    </div>
+                  </div>
+                  ${cb.kind === 'webhook' ? `
+                    <div class="auto-grid-2">
+                      <input class="native-input" data-cb-field="url" value="${esc(cb.url || '')}" placeholder="Webhook URL (https://...)" />
+                      <input class="native-input" data-cb-field="secret" value="${esc(cb.secret || '')}" placeholder="可选：HMAC-SHA256 签名密钥" />
+                    </div>` : cb.kind === 'dingtalk' ? `
+                    <div class="auto-grid-2">
+                      <select class="native-sel" data-cb-field="dingTalkMode">
+                        <option value="group"${cb.dingTalkMode !== 'dm' ? ' selected' : ''}>发送到钉钉群聊</option>
+                        <option value="dm"${cb.dingTalkMode === 'dm' ? ' selected' : ''}>单聊发送给个人</option>
+                      </select>
+                      <input class="native-input" data-cb-field="dingTalkTarget" list="autoDtTargetSuggestList" value="${esc(cb.dingTalkTarget || '')}" placeholder="下拉选择已配置群名或输入目标" />
+                    </div>` : cb.kind === 'create_task' ? `
+                    <div class="auto-grid-2">
+                      <input class="native-input" data-cb-field="followUpTitle" value="${esc(cb.followUpTitle || '')}" placeholder="后续待办标题" />
+                      <input class="native-input" data-cb-field="followUpPrompt" value="${esc(cb.followUpPrompt || '')}" placeholder="附加给后续待办的处理说明" />
+                    </div>` : ''}
+                </div>`).join('') : `<div style="font-size:12px;color:var(--text-3)">暂无回调，点击右上角「+ 添加回调」可推送结果至 Webhook、钉钉或创建后续任务。</div>`}
+            </div>
+          </div>
+
+          <div class="auto-subsec-sep"></div>
+
+          <div class="auto-subsec">
+            <div class="auto-sec-title">
+              <span>执行记录保留策略</span>
+            </div>
+            <div class="auto-grid-2">
+              <div class="s-field">
+                <label><span>最多保留条数</span></label>
+                <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                  <input id="autoMaxRetainRuns" type="number" min="0" max="1000" class="native-input auto-retain-inp${retainRunsVal === 0 ? ' is-unlimited' : ''}" placeholder="不限" value="${retainRunsVal > 0 ? esc(retainRunsVal) : ''}" />
+                  <div class="chip-row">
+                    ${[[0, '不限'], [10, '10 条'], [30, '30 条'], [50, '50 条'], [100, '100 条']].map(([n, lbl]) =>
+                      `<button type="button" class="chip-toggle${retainRunsVal === n ? ' active' : ''}" data-auto-retain-runs="${n}">${lbl}</button>`).join('')}
+                  </div>
                 </div>
               </div>
-              ${cb.kind === 'webhook' ? `
-                <div class="auto-grid-2">
-                  <input class="native-input" data-cb-field="url" value="${esc(cb.url || '')}" placeholder="Webhook URL (https://...)" />
-                  <input class="native-input" data-cb-field="secret" value="${esc(cb.secret || '')}" placeholder="可选：HMAC-SHA256 签名密钥" />
-                </div>` : cb.kind === 'dingtalk' ? `
-                <div class="auto-grid-2">
-                  <select class="native-sel" data-cb-field="dingTalkMode">
-                    <option value="group"${cb.dingTalkMode !== 'dm' ? ' selected' : ''}>发送到钉钉群聊</option>
-                    <option value="dm"${cb.dingTalkMode === 'dm' ? ' selected' : ''}>单聊发送给个人</option>
-                  </select>
-                  <input class="native-input" data-cb-field="dingTalkTarget" list="autoDtTargetSuggestList" value="${esc(cb.dingTalkTarget || '')}" placeholder="下拉选择已配置群名或输入目标" />
-                </div>` : cb.kind === 'create_task' ? `
-                <div class="auto-grid-2">
-                  <input class="native-input" data-cb-field="followUpTitle" value="${esc(cb.followUpTitle || '')}" placeholder="后续待办标题" />
-                  <input class="native-input" data-cb-field="followUpPrompt" value="${esc(cb.followUpPrompt || '')}" placeholder="附加给后续待办的处理说明" />
-                </div>` : ''}
-            </div>`).join('') : `<div style="font-size:12px;color:var(--text-3)">暂无回调</div>`}
-        </div>
-      </div>
-
-      <div class="auto-sec-card">
-        <div class="auto-sec-title">
-          <span>执行记录保留策略</span>
-          <small style="color:var(--text-3);font-weight:400">0 = 不限</small>
-        </div>
-        <div class="auto-grid-2">
-          <div class="s-field">
-            <label><span>最多保留条数</span></label>
-            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-              <input id="autoMaxRetainRuns" type="number" min="0" max="1000" class="native-input" style="width:92px" value="${esc(Math.max(0, Number(d.maxRetainRuns) || 0))}" />
-              <div class="chip-row">
-                ${[[0, '不限'], [10, '10 条'], [30, '30 条'], [50, '50 条'], [100, '100 条']].map(([n, lbl]) =>
-                  `<button type="button" class="chip-toggle${(Number(d.maxRetainRuns) || 0) === n ? ' active' : ''}" data-auto-retain-runs="${n}">${lbl}</button>`).join('')}
-              </div>
-            </div>
-          </div>
-          <div class="s-field">
-            <label><span>保留时间范围（天）</span></label>
-            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-              <input id="autoMaxRetainDays" type="number" min="0" max="3650" class="native-input" style="width:92px" value="${esc(Math.max(0, Number(d.maxRetainDays) || 0))}" />
-              <div class="chip-row">
-                ${[[0, '不限'], [1, '1 天'], [3, '3 天'], [7, '7 天'], [30, '30 天']].map(([n, lbl]) =>
-                  `<button type="button" class="chip-toggle${(Number(d.maxRetainDays) || 0) === n ? ' active' : ''}" data-auto-retain-days="${n}">${lbl}</button>`).join('')}
+              <div class="s-field">
+                <label><span>保留时间范围（天）</span></label>
+                <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                  <input id="autoMaxRetainDays" type="number" min="0" max="3650" class="native-input auto-retain-inp${retainDaysVal === 0 ? ' is-unlimited' : ''}" placeholder="不限" value="${retainDaysVal > 0 ? esc(retainDaysVal) : ''}" />
+                  <div class="chip-row">
+                    ${[[0, '不限'], [1, '1 天'], [3, '3 天'], [7, '7 天'], [30, '30 天']].map(([n, lbl]) =>
+                      `<button type="button" class="chip-toggle${retainDaysVal === n ? ' active' : ''}" data-auto-retain-days="${n}">${lbl}</button>`).join('')}
+                  </div>
+                </div>
               </div>
             </div>
           </div>
         </div>
-      </div>`;
+      </details>`;
 
     ui.autoRunExpanded = ui.autoRunExpanded || Object.create(null);
     const clearableRunsCnt = shownRuns.filter(r => r.status !== 'running').length;
@@ -40894,7 +40953,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             <h3>自动化 (${rules.length})</h3>
             <div style="display:flex;gap:5px">
               <button type="button" class="btn" id="btnAutoRefresh" style="height:26px;font-size:11.5px;padding:0 8px">刷新</button>
-              <button type="button" class="btn${d.id ? ' primary' : ''}" id="btnAutoNew" style="height:26px;font-size:11.5px;padding:0 9px"${d.id ? '' : ' disabled'}>+ 新建</button>
+              <button type="button" class="btn auto-new-btn" id="btnAutoNew" style="height:26px;font-size:11.5px;padding:0 9px"${d.id ? '' : ' disabled'}>+ 新建</button>
             </div>
           </div>
           ${rules.length > 0 ? `
@@ -40938,12 +40997,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             <div class="auto-detail-foot">
               <div class="auto-foot-l">
                 ${aiHasDraft ? `<button type="button" class="btn" id="btnAutoAIDiscardFoot" style="color:var(--danger)">放弃 AI 草稿</button>` : ''}
-                ${d.id ? `<button type="button" class="btn danger" id="btnAutoDelete">删除规则</button>` : ''}
+                ${d.id ? `<button type="button" class="btn auto-del-btn" id="btnAutoDelete">删除规则</button>` : ''}
                 ${d.id ? `<button type="button" class="btn" id="btnAutoDuplicate">复制规则</button>` : ''}
               </div>
               <div class="auto-foot-r">
                 ${d.id ? `<button type="button" class="btn" id="btnAutoRunSelected">▶ 立即运行</button>` : ''}
-                <button type="button" class="btn primary${dirtyNow ? ' is-dirty' : ''}" id="btnAutoSave">${aiHasDraft ? '应用并保存' : '保存自动化规则'}</button>
+                <button type="button" class="btn auto-save-btn${(dirtyNow || aiHasDraft) ? ' is-dirty' : ''}" id="btnAutoSave">${aiHasDraft ? '应用并保存' : '保存自动化规则'}</button>
               </div>
             </div>` : ''}
         </section>
@@ -40984,6 +41043,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.autoDraft = createBlankAutomationRule();
       ui.autoPromptMode = 'edit';
       ui.autoTab = 'editor';
+      if (ui.autoPoliciesExpanded) delete ui.autoPoliciesExpanded['__new__'];
       resetAutoAIState(true);
       renderAutomationsPanel($('#mainStage'));
       setTimeout(() => $('#autoAIPrompt')?.focus(), 20);
@@ -41074,6 +41134,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           ui.autoAI.errorDetail = res.errorDetail || '';
           ui.autoAI.nextRunHint = res.nextRunHint || '';
           ui.autoPromptMode = String(ui.autoDraft.prompt || '').trim() ? 'preview' : 'edit';
+          if (ui.autoPoliciesExpanded) delete ui.autoPoliciesExpanded[ui.autoDraft.id || '__new__'];
           renderAutomationsPanel($('#mainStage'));
           if (!res.fallback) {
             toast(`已生成第 ${ui.autoAI.rounds} 轮规则草稿，可手改或继续补充`);
@@ -41292,6 +41353,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (retainRunsBtn && ui.autoDraft) {
       syncAutomationDraftFromDOM();
       ui.autoDraft.maxRetainRuns = Math.max(0, Number(retainRunsBtn.dataset.autoRetainRuns) || 0);
+      ui.autoPoliciesExpanded = ui.autoPoliciesExpanded || Object.create(null);
+      ui.autoPoliciesExpanded[ui.autoDraft.id || '__new__'] = true;
       renderAutomationsPanel($('#mainStage'));
       return;
     }
@@ -41299,6 +41362,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (retainDaysBtn && ui.autoDraft) {
       syncAutomationDraftFromDOM();
       ui.autoDraft.maxRetainDays = Math.max(0, Number(retainDaysBtn.dataset.autoRetainDays) || 0);
+      ui.autoPoliciesExpanded = ui.autoPoliciesExpanded || Object.create(null);
+      ui.autoPoliciesExpanded[ui.autoDraft.id || '__new__'] = true;
       renderAutomationsPanel($('#mainStage'));
       return;
     }
@@ -41470,6 +41535,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       syncAutomationDraftFromDOM();
       ui.autoDraft.callbacks = ui.autoDraft.callbacks || [];
       ui.autoDraft.callbacks.push({ id: 'cb_' + Date.now().toString(36), kind: 'webhook', enabled: true, onStatus: 'all', url: '' });
+      ui.autoPoliciesExpanded = ui.autoPoliciesExpanded || Object.create(null);
+      ui.autoPoliciesExpanded[ui.autoDraft.id || '__new__'] = true;
       renderAutomationsPanel($('#mainStage'));
       return;
     }
@@ -41478,6 +41545,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       syncAutomationDraftFromDOM();
       const idx = Number(delCb.dataset.autoDelCb);
       ui.autoDraft.callbacks.splice(idx, 1);
+      ui.autoPoliciesExpanded = ui.autoPoliciesExpanded || Object.create(null);
+      ui.autoPoliciesExpanded[ui.autoDraft.id || '__new__'] = true;
       renderAutomationsPanel($('#mainStage'));
       return;
     }
@@ -41645,8 +41714,22 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       updateAutoTriggerPreviewInDOM();
     } else if (e.target.id === 'autoIntervalMin' || e.target.id === 'autoTimeOfDay') {
       updateAutoTriggerPreviewInDOM();
+    } else if (e.target.id === 'autoMaxRetainRuns') {
+      const n = Math.max(0, Math.min(1000, Math.floor(Number(e.target.value) || 0)));
+      e.target.classList.toggle('is-unlimited', n === 0);
+      studio.querySelectorAll('[data-auto-retain-runs]').forEach(b => b.classList.toggle('active', Number(b.dataset.autoRetainRuns) === n));
+    } else if (e.target.id === 'autoMaxRetainDays') {
+      const n = Math.max(0, Math.min(3650, Math.floor(Number(e.target.value) || 0)));
+      e.target.classList.toggle('is-unlimited', n === 0);
+      studio.querySelectorAll('[data-auto-retain-days]').forEach(b => b.classList.toggle('active', Number(b.dataset.autoRetainDays) === n));
     }
   });
+  document.addEventListener('toggle', e => {
+    if (e.target?.id !== 'autoPoliciesDetails') return;
+    const key = e.target.dataset.autoRuleKey || ui.autoDraft?.id || '__new__';
+    ui.autoPoliciesExpanded = ui.autoPoliciesExpanded || Object.create(null);
+    ui.autoPoliciesExpanded[key] = Boolean(e.target.open);
+  }, true);
   document.addEventListener('compositionend', e => {
     if (e.target?.id !== 'autoRuleSearch') return;
     if (!e.target.closest?.('#autoStudio') || !ui.autoDraft) return;
