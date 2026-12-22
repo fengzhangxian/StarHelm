@@ -56,14 +56,14 @@
     histCollapsed: {}, // `${item.id}:${round}` -> bool (default expanded so issues are immediately visible)
     histBriefOpen: {}, // `${item.id}:${round}` -> bool
     linkEditOpenId: '',
-    linkSaving: false,
-    briefGeneratingId: '',
+    linkSavingIds: {}, // id -> bool
+    briefGeneratingIds: {}, // id -> bool
     triggerOpen: false,
     triggerInput: '',
     triggering: false,
     rerunOpen: false,
     rerunHint: '',
-    rerunningId: '',
+    rerunningIds: {}, // id -> bool
     pendingConfirm: null, // { itemId, action, title, note, tone }
     menuOpenId: '',
     editingFindingId: '',
@@ -1289,7 +1289,7 @@
         </div>`;
     }
     if (item.status === 'failed') {
-      const rerunning = S.rerunningId === item.id;
+      const rerunning = Boolean(S.rerunningIds[item.id]);
       return `
         <button type="button" class="btn primary cr-btn-block" data-cr-confirm-rerun="${esc(item.id)}"${rerunning ? ' disabled' : ''}>${rerunning ? '提交中…' : '立即重试'}</button>
         <div class="cr-decision-row">
@@ -1317,6 +1317,8 @@
     if (!html || !Array.isArray(item?.files) || !item.files.length) return html;
     const byFull = new Map();
     const byBase = new Map();
+    const byStem = new Map();
+    const genericStems = new Set(['index', 'main', 'init', 'test', 'spec', 'util', 'utils', 'types', 'style', 'styles', 'config', 'model', 'models', 'service', 'readme', 'application', 'package']);
     const normList = [];
     for (const f of item.files) {
       const p = String(f?.path || '').trim();
@@ -1327,8 +1329,22 @@
       normList.push({ low, path: p });
       const base = low.split('/').pop();
       if (base && !byBase.has(base)) byBase.set(base, p);
+      if (base) {
+        const dot = base.lastIndexOf('.');
+        if (dot > 0) {
+          const stem = base.slice(0, dot);
+          if (stem.length >= 4 && !genericStems.has(stem)) {
+            if (!byStem.has(stem)) {
+              byStem.set(stem, p);
+            } else if (byStem.get(stem) !== p) {
+              // Ambiguous stem across multiple changed files -> mark null so we never jump to the wrong file.
+              byStem.set(stem, null);
+            }
+          }
+        }
+      }
     }
-    const matchChangedFile = rawRef => {
+    const matchChangedFile = (rawRef, allowStem = false) => {
       let clean = String(rawRef || '').trim().replace(/^['"`]|['"`]$/g, '');
       let line = 0;
       const lnM = clean.match(/:(\d+)(?:-\d+)?$/);
@@ -1345,6 +1361,14 @@
         if (hit) matched = hit.path;
       }
       if (!matched) matched = byBase.get(low.split('/').pop());
+      if (!matched && allowStem && !clean.includes('/')) {
+        const noCall = clean.replace(/\([^)]*\)$/, '');
+        const symM = noCall.match(/^([A-Za-z_][A-Za-z0-9_]{3,})(?:[.#][A-Za-z0-9_$]+)?$/);
+        if (symM) {
+          const stemHit = byStem.get(symM[1].toLowerCase());
+          if (stemHit) matched = stemHit;
+        }
+      }
       return matched ? { path: matched, line } : null;
     };
 
@@ -1352,18 +1376,19 @@
     // so clicking jumps straight to the remote Git Diff tab instead of trying to open a local file!
     let out = html.replace(/<button\b([^>]*\bdata-open-local-file="([^"]+)"[^>]*)>([\s\S]*?)<\/button>/g, (full, attrs, rawPath, inner) => {
       const decoded = rawPath.replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>');
-      const hit = matchChangedFile(decoded);
+      const hit = matchChangedFile(decoded, true);
       if (!hit) return full;
       const lineAttr = hit.line > 0 ? ` data-cr-jump-line="${hit.line}"` : '';
       const tip = `点击查看 ${hit.path}${hit.line > 0 ? ':' + hit.line : ''} 的变更 Diff`;
       return `<button type="button" class="md-file-pill cr-brief-file-link" data-cr-jump-file="${esc(hit.path)}"${lineAttr} title="${esc(tip)}">${inner}</button>`;
     });
 
-    // 2. Also linkify any plain <code>filename</code> references that match MR changed files.
+    // 2. Also linkify any plain <code>filename</code> or <code>ClassName.member</code> references that uniquely match an MR changed file.
     out = out.replace(/<code(?:\s+class="([^"]*)")?>([^<]+)<\/code>/g, (full, cls, rawTxt) => {
+      if (cls && cls.includes('language-')) return full;
       const txt = String(rawTxt || '').trim();
       if (!txt || txt.length > 220 || /\s/.test(txt)) return full;
-      const hit = matchChangedFile(txt);
+      const hit = matchChangedFile(txt, true);
       if (!hit) return full;
       const lineAttr = hit.line > 0 ? ` data-cr-jump-line="${hit.line}"` : '';
       const tip = `点击查看 ${hit.path}${hit.line > 0 ? ':' + hit.line : ''} 的变更 Diff`;
@@ -1389,6 +1414,7 @@
         .slice(0, 80)
       : [];
 
+    const isLinkSaving = Boolean(S.linkSavingIds[item.id]);
     const editorHtml = isEditing ? `
       <div class="cr-link-editor">
         <div class="cr-link-editor-row">
@@ -1404,8 +1430,8 @@
           <input type="text" class="native-input cr-link-serial-inp" id="crLinkSerialInp" value="${esc(item.linkedWorkitemSerial || '')}" placeholder="或输入云效单号（如 WTFP-1987）" />
         </div>
         <div class="cr-link-editor-acts">
-          <button type="button" class="btn primary sm-mini-btn" data-cr-save-link="${esc(item.id)}"${S.linkSaving ? ' disabled' : ''}>${S.linkSaving ? '保存中…' : '保存关联'}</button>
-          ${hasLink ? `<button type="button" class="btn sm-mini-btn" data-cr-clear-link="${esc(item.id)}"${S.linkSaving ? ' disabled' : ''}>取消关联</button>` : ''}
+          <button type="button" class="btn primary sm-mini-btn" data-cr-save-link="${esc(item.id)}"${isLinkSaving ? ' disabled' : ''}>${isLinkSaving ? '保存中…' : '保存关联'}</button>
+          ${hasLink ? `<button type="button" class="btn sm-mini-btn" data-cr-clear-link="${esc(item.id)}"${isLinkSaving ? ' disabled' : ''}>取消关联</button>` : ''}
           <button type="button" class="btn sm-mini-btn" data-cr-cancel-link="1">关闭</button>
         </div>
       </div>` : '';
@@ -1454,7 +1480,7 @@
   function renderChangeBriefHTML(item, isWorking, mrDescHtml) {
     const linkedHtml = renderLinkedTaskCardHTML(item);
     const briefRaw = String(item.changeBrief || '').trim();
-    const isGenBrief = S.briefGeneratingId === item.id;
+    const isGenBrief = Boolean(S.briefGeneratingIds[item.id]);
     let bodyHtml = '';
     if ((isWorking || isGenBrief) && !briefRaw) {
       bodyHtml = `
@@ -1552,7 +1578,7 @@
       <div class="cr-rerun-bar">
         <input type="text" class="native-input" id="crRerunInput" value="${esc(S.rerunHint)}" placeholder="补充重评关注点（可选）" />
         <div class="cr-rerun-acts">
-          <button type="button" class="btn primary sm-mini-btn" data-cr-confirm-rerun="${esc(item.id)}"${S.rerunningId === item.id ? ' disabled' : ''}>${S.rerunningId === item.id ? '提交中…' : '开始重评'}</button>
+          <button type="button" class="btn primary sm-mini-btn" data-cr-confirm-rerun="${esc(item.id)}"${S.rerunningIds[item.id] ? ' disabled' : ''}>${S.rerunningIds[item.id] ? '提交中…' : '开始重评'}</button>
           <button type="button" class="btn sm-mini-btn" data-cr-toggle-rerun="1">取消</button>
         </div>
       </div>` : '';
@@ -2079,7 +2105,7 @@
   let activeSplit = null;
 
   function isEditingInsidePanel(stage) {
-    if (activeSplit || S.pointerDownInPanel || S.editingFindingId || S.inlineCommentDraft || S.addingFinding || S.rerunOpen || S.triggerOpen || S.pendingConfirm || S.linkEditOpenId || S.linkSaving || S.briefGeneratingId || (S.selectedId && S.summaryEditing[S.selectedId])) {
+    if (activeSplit || S.pointerDownInPanel || S.editingFindingId || S.inlineCommentDraft || S.addingFinding || S.rerunOpen || S.triggerOpen || S.pendingConfirm || S.linkEditOpenId || (S.selectedId && (S.summaryEditing[S.selectedId] || S.linkSavingIds[S.selectedId] || S.briefGeneratingIds[S.selectedId]))) {
       return true;
     }
     const sel = window.getSelection?.();
@@ -2300,6 +2326,7 @@
         skipSelfAuthored: true,
         skipDraftOrWip: false,
         onlyAfterEnabled: true,
+        alibabaP3cEnabled: true,
         lookbackHours: 24,
         protectedBranches: ['main', 'master', 'release/prod', 'prod', 'production'],
         maxAutoPassLines: 400,
@@ -2458,6 +2485,7 @@
           <label class="cr-sw-row"><input type="checkbox" id="setCrSkipSelf"${cr.skipSelfAuthored !== false ? ' checked' : ''} /><span>跳过自己提的 MR</span></label>
           <label class="cr-sw-row"><input type="checkbox" id="setCrSkipWip"${Boolean(cr.skipDraftOrWip) ? ' checked' : ''} /><span>跳过 WIP / Draft 标题</span></label>
           <label class="cr-sw-row"><input type="checkbox" id="setCrOnlyAfter"${cr.onlyAfterEnabled !== false ? ' checked' : ''} /><span>仅接启用后新更新的 MR</span></label>
+          <label class="cr-sw-row"><input type="checkbox" id="setCrAlibabaP3c"${cr.alibabaP3cEnabled !== false ? ' checked' : ''} /><span>内置阿里巴巴 Java 开发规约（P3C）核心检查</span></label>
         </div>
         <div class="s-grid-2" style="margin-top:8px">
           <div class="s-field">
@@ -2528,6 +2556,7 @@
     if (document.getElementById('setCrSkipSelf')) cr.skipSelfAuthored = Boolean(chk('setCrSkipSelf'));
     if (document.getElementById('setCrSkipWip')) cr.skipDraftOrWip = Boolean(chk('setCrSkipWip'));
     if (document.getElementById('setCrOnlyAfter')) cr.onlyAfterEnabled = Boolean(chk('setCrOnlyAfter'));
+    if (document.getElementById('setCrAlibabaP3c')) cr.alibabaP3cEnabled = Boolean(chk('setCrAlibabaP3c'));
     if (document.getElementById('setCrProtBranches')) cr.protectedBranches = splitCSV(val('setCrProtBranches'));
     if (document.getElementById('setCrSensPaths')) cr.sensitivePathKeywords = splitCSV(val('setCrSensPaths'));
     if (document.getElementById('setCrMaxLines')) cr.maxAutoPassLines = Math.max(20, Number(val('setCrMaxLines')) || 400);
@@ -2796,8 +2825,8 @@
           });
           return;
         }
-        if (cur.linkedWorkitemSerial && !S.linkSaving) {
-          S.linkSaving = true;
+        if (cur.linkedWorkitemSerial && !S.linkSavingIds[cur.id]) {
+          S.linkSavingIds[cur.id] = true;
           core?.toast?.(`正在查询 ${cur.linkedWorkitemSerial}…`);
           try {
             const res = await core.callBackend('linkCodeReviewTask', {
@@ -2807,7 +2836,7 @@
             });
             if (Array.isArray(res?.items)) commitItemsFromMutation(res.items);
             applyStats(res?.stats);
-            updateDetailDOM();
+            if (S.selectedId === cur.id) updateDetailDOM();
             const updated = res?.item || S.items.find(x => x.id === cur.id);
             const updatedUrl = String(updated?.linkedWorkitemUrl || updated?.linkedWorkitemURL || '').trim();
             if (updated?.linkedTaskId) {
@@ -2822,7 +2851,7 @@
           } catch (err) {
             core?.toast?.('查询关联需求失败：' + (err?.message || err), 'warn');
           } finally {
-            S.linkSaving = false;
+            delete S.linkSavingIds[cur.id];
             flushPendingRefreshIfIdle();
           }
         }
@@ -2844,22 +2873,23 @@
       if (saveLinkBtn) {
         const core = C();
         const rid = saveLinkBtn.dataset.crSaveLink || '';
-        if (!rid || S.linkSaving) return;
+        if (!rid || S.linkSavingIds[rid]) return;
         const taskId = String(document.getElementById('crLinkTaskSel')?.value || '').trim();
         const serial = String(document.getElementById('crLinkSerialInp')?.value || '').trim();
-        S.linkSaving = true;
+        S.linkSavingIds[rid] = true;
         updateDetailDOM();
         try {
           const res = await core.callBackend('linkCodeReviewTask', { id: rid, taskId, workitemSerial: serial });
           if (Array.isArray(res?.items)) commitItemsFromMutation(res.items);
           applyStats(res?.stats);
-          S.linkEditOpenId = '';
+          if (S.linkEditOpenId === rid) S.linkEditOpenId = '';
           core?.toast?.(taskId || serial ? '已更新关联需求，点击「重新生成」即可纳入上下文' : '已取消关联');
         } catch (err) {
           core?.toast?.('关联失败：' + (err?.message || err), 'warn');
         } finally {
-          S.linkSaving = false;
-          updateDetailDOM();
+          delete S.linkSavingIds[rid];
+          if (S.selectedId === rid) updateDetailDOM();
+          flushPendingRefreshIfIdle();
         }
         return;
       }
@@ -2867,20 +2897,21 @@
       if (clearLinkBtn) {
         const core = C();
         const rid = clearLinkBtn.dataset.crClearLink || '';
-        if (!rid || S.linkSaving) return;
-        S.linkSaving = true;
+        if (!rid || S.linkSavingIds[rid]) return;
+        S.linkSavingIds[rid] = true;
         updateDetailDOM();
         try {
           const res = await core.callBackend('linkCodeReviewTask', { id: rid, taskId: '', workitemSerial: '' });
           if (Array.isArray(res?.items)) commitItemsFromMutation(res.items);
           applyStats(res?.stats);
-          S.linkEditOpenId = '';
+          if (S.linkEditOpenId === rid) S.linkEditOpenId = '';
           core?.toast?.('已取消关联');
         } catch (err) {
           core?.toast?.('操作失败：' + (err?.message || err), 'warn');
         } finally {
-          S.linkSaving = false;
-          updateDetailDOM();
+          delete S.linkSavingIds[rid];
+          if (S.selectedId === rid) updateDetailDOM();
+          flushPendingRefreshIfIdle();
         }
         return;
       }
@@ -2898,20 +2929,26 @@
       if (genBriefBtn) {
         const core = C();
         const rid = genBriefBtn.dataset.crGenBrief || '';
-        if (!rid || S.briefGeneratingId) return;
-        S.briefGeneratingId = rid;
+        if (!rid || S.briefGeneratingIds[rid]) return;
+        const targetItem = S.items.find(x => x.id === rid);
+        const tag = targetItem ? `${targetItem.repoName || ''} #${targetItem.localId || ''}`.trim() : '';
+        S.briefGeneratingIds[rid] = true;
         updateDetailDOM();
-        core?.toast?.('正在生成改动解读…');
+        core?.toast?.(tag ? `正在生成改动解读（${tag}）…` : '正在生成改动解读…');
         try {
           const res = await core.callBackend('generateCodeReviewBrief', { id: rid });
           if (Array.isArray(res?.items)) commitItemsFromMutation(res.items);
           applyStats(res?.stats);
-          core?.toast?.('改动解读已生成');
+          core?.toast?.(tag ? `改动解读已生成（${tag}）` : '改动解读已生成');
         } catch (err) {
           core?.toast?.('生成改动解读失败：' + (err?.message || err), 'warn');
         } finally {
-          S.briefGeneratingId = '';
-          rerenderIfActive(true);
+          delete S.briefGeneratingIds[rid];
+          if (isPanelActive()) {
+            updateListDOM();
+            if (S.selectedId === rid) updateDetailDOM();
+          }
+          flushPendingRefreshIfIdle();
         }
         return;
       }
@@ -2919,8 +2956,8 @@
       if (quickRerunBtn) {
         const core = C();
         const rid = quickRerunBtn.dataset.crQuickRerun || '';
-        if (!rid || S.rerunningId === rid) return;
-        S.rerunningId = rid;
+        if (!rid || S.rerunningIds[rid]) return;
+        S.rerunningIds[rid] = true;
         updateDetailDOM();
         try {
           const res = await core.callBackend('rerunCodeReview', { id: rid, extraInstruction: '' });
@@ -2930,8 +2967,12 @@
         } catch (err) {
           core?.toast?.('触发重评失败：' + (err?.message || err), 'warn');
         } finally {
-          S.rerunningId = '';
-          rerenderIfActive(true);
+          delete S.rerunningIds[rid];
+          if (isPanelActive()) {
+            updateListDOM();
+            if (S.selectedId === rid) updateDetailDOM();
+          }
+          flushPendingRefreshIfIdle();
         }
         return;
       }
@@ -3253,10 +3294,10 @@
       const confirmRerun = t.closest('[data-cr-confirm-rerun]');
       if (confirmRerun) {
         const id = confirmRerun.dataset.crConfirmRerun;
-        if (!id || S.rerunningId === id) return;
+        if (!id || S.rerunningIds[id]) return;
         cancelPendingDraftSave(id);
         const hint = document.getElementById('crRerunInput')?.value || S.rerunHint || '';
-        S.rerunningId = id;
+        S.rerunningIds[id] = true;
         confirmRerun.disabled = true;
         S.rerunOpen = false;
         S.rerunHint = '';
@@ -3271,9 +3312,13 @@
           const msg = typeof humanize === 'function' ? humanize(err) : (err?.message || err);
           C()?.toast?.('重评失败：' + msg, 'warn');
         } finally {
-          if (S.rerunningId === id) S.rerunningId = '';
+          delete S.rerunningIds[id];
           if (confirmRerun.isConnected) confirmRerun.disabled = false;
-          rerenderIfActive(true);
+          if (isPanelActive()) {
+            updateListDOM();
+            if (S.selectedId === id) updateDetailDOM();
+          }
+          flushPendingRefreshIfIdle();
         }
         return;
       }

@@ -68,7 +68,15 @@ type CodeReviewConfig struct {
 	ExcludeRepos          []string          `json:"excludeRepos"`          // Excluded repo names/IDs
 	GlobalRules           string            `json:"globalRules,omitempty"` // Global review preferences / ignore rules
 	RepoRules             map[string]string `json:"repoRules,omitempty"`   // repoKey -> per-repo review guidelines
+	AlibabaP3CEnabled     *bool             `json:"alibabaP3cEnabled,omitempty"` // Built-in Alibaba Java Coding Guidelines (P3C) core rules (default true)
 }
+
+// IsAlibabaP3CEnabled returns whether built-in Alibaba Java P3C core rules are enabled (defaults to true).
+func (c CodeReviewConfig) IsAlibabaP3CEnabled() bool {
+	return c.AlibabaP3CEnabled == nil || *c.AlibabaP3CEnabled
+}
+
+func boolPtr(v bool) *bool { return &v }
 
 // DefaultCodeReviewConfig returns safe, balanced initial defaults.
 func DefaultCodeReviewConfig() CodeReviewConfig {
@@ -90,6 +98,7 @@ func DefaultCodeReviewConfig() CodeReviewConfig {
 		IncludeRepos:        []string{},
 		ExcludeRepos:        []string{},
 		RepoRules:           map[string]string{},
+		AlibabaP3CEnabled:   boolPtr(true),
 	}
 }
 
@@ -153,6 +162,9 @@ func NormalizeCodeReviewConfig(in *CodeReviewConfig) CodeReviewConfig {
 	}
 	if out.RepoRules == nil {
 		out.RepoRules = map[string]string{}
+	}
+	if out.AlibabaP3CEnabled == nil {
+		out.AlibabaP3CEnabled = boolPtr(true)
 	}
 	return out
 }

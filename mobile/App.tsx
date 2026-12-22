@@ -19,7 +19,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 import * as SystemUI from 'expo-system-ui';
 import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
-import { RADIUS, resolveTheme } from './src/theme';
+import { RADIUS, resolveTheme, type ThemePalette } from './src/theme';
 import {
   DEFAULT_TYPOGRAPHY,
   installGlobalTypographyPatch,
@@ -188,6 +188,55 @@ import type {
   UpdateCheckResult,
   UpdatePrefs,
 } from './src/types';
+
+class DetailErrorBoundary extends React.Component<
+  { resetKey: string; theme: ThemePalette; onBack: () => void; children: React.ReactNode },
+  { error: Error | null }
+> {
+  state: { error: Error | null } = { error: null };
+
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+
+  componentDidUpdate(prevProps: { resetKey: string }) {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.error) {
+      this.setState({ error: null });
+    }
+  }
+
+  render() {
+    if (this.state.error) {
+      const { theme, onBack } = this.props;
+      return (
+        <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24, gap: 14 }}>
+          <Ionicons name="alert-circle-outline" size={36} color={theme.err} />
+          <Text style={{ color: theme.text1, fontSize: 16, fontWeight: '700' }}>页面渲染出现异常</Text>
+          <Text style={{ color: theme.text3, fontSize: 12.5, textAlign: 'center' }} numberOfLines={4} selectable>
+            {this.state.error.message || String(this.state.error)}
+          </Text>
+          <Pressable
+            onPress={() => {
+              this.setState({ error: null });
+              onBack();
+            }}
+            style={{
+              paddingHorizontal: 18,
+              paddingVertical: 10,
+              borderRadius: RADIUS.pill,
+              backgroundColor: theme.accentSoft,
+              borderColor: theme.accentBorder,
+              borderWidth: StyleSheet.hairlineWidth,
+            }}
+          >
+            <Text style={{ color: theme.accent, fontSize: 13.5, fontWeight: '700' }}>返回列表</Text>
+          </Pressable>
+        </View>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 installGlobalTypographyPatch();
 
@@ -733,6 +782,8 @@ export default function App() {
   const [crDiffText, setCrDiffText] = useState<string | null>(null);
   const [crDiffError, setCrDiffError] = useState('');
   const [loadingCRDiff, setLoadingCRDiff] = useState(false);
+  const [crBriefGeneratingIds, setCrBriefGeneratingIds] = useState<Record<string, boolean>>({});
+  const [crLinkSavingIds, setCrLinkSavingIds] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
     selectedCRIdRef.current = selectedCR?.id || null;
@@ -4796,6 +4847,7 @@ export default function App() {
               { opacity: screenFade, transform: [{ translateX: screenShift }] },
             ]}
           >
+          <DetailErrorBoundary resetKey={`task:${selectedTask.id}`} theme={theme} onBack={handleCloseTaskDetail}>
           <TaskDetailScreen
             key={selectedTask.id}
             theme={theme}
@@ -5005,6 +5057,7 @@ export default function App() {
               if (selectedTask) void reloadSelectedTaskDetail(selectedTask.id);
             }}
           />
+          </DetailErrorBoundary>
           </Animated.View>
         ) : selectedCR ? (
           <Animated.View
@@ -5013,9 +5066,11 @@ export default function App() {
               { opacity: screenFade, transform: [{ translateX: screenShift }] },
             ]}
           >
+          <DetailErrorBoundary resetKey={`cr:${selectedCR.id}`} theme={theme} onBack={handleCloseCRDetail}>
           <CodeReviewDetailScreen
             theme={theme}
             item={selectedCR}
+            tasks={tasks}
             repos={bootstrap?.repos || EMPTY_REPOS}
             activeHostId={activeHost?.hostId || ''}
             syncSpace={bootstrap?.syncSpace || null}
@@ -5025,7 +5080,70 @@ export default function App() {
             diffError={crDiffError}
             loadingDiff={loadingCRDiff}
             submitting={busy}
+            generatingBrief={Boolean(crBriefGeneratingIds[selectedCR.id])}
+            linkSaving={Boolean(crLinkSavingIds[selectedCR.id])}
             onBack={handleCloseCRDetail}
+            onOpenLinkedTask={taskId => {
+              const target = tasks.find(t => t.id === taskId);
+              if (target) {
+                handleCloseCRDetail();
+                void openTaskDetail(target);
+              } else {
+                Alert.alert('提示', '当前主机任务列表中未找到该任务');
+              }
+            }}
+            onLinkTask={async (reviewId, taskId, workitemSerial) => {
+              if (!clientRef.current || !reviewId || crLinkSavingIds[reviewId]) return null;
+              setCrLinkSavingIds(prev => ({ ...prev, [reviewId]: true }));
+              try {
+                const res = await clientRef.current.call<{ item?: CodeReviewItem; items?: CodeReviewItem[] }>(
+                  'mobile.linkCodeReviewTask',
+                  { id: reviewId, taskId, workitemSerial },
+                  { timeoutMs: 25_000 },
+                );
+                if (Array.isArray(res?.items)) setCodeReviews(res.items);
+                const next = res?.item || res?.items?.find(x => x.id === reviewId) || null;
+                if (next && selectedCRIdRef.current === reviewId) {
+                  setSelectedCR(prev => (prev && prev.id === reviewId ? { ...prev, ...next } : prev));
+                }
+                return next;
+              } catch (e) {
+                Alert.alert('关联需求失败', e instanceof Error ? e.message : String(e));
+                return null;
+              } finally {
+                setCrLinkSavingIds(prev => {
+                  if (!prev[reviewId]) return prev;
+                  const copy = { ...prev };
+                  delete copy[reviewId];
+                  return copy;
+                });
+              }
+            }}
+            onGenerateBrief={async reviewId => {
+              if (!clientRef.current || !reviewId || crBriefGeneratingIds[reviewId]) return;
+              setCrBriefGeneratingIds(prev => ({ ...prev, [reviewId]: true }));
+              try {
+                const res = await clientRef.current.call<{ item?: CodeReviewItem; items?: CodeReviewItem[] }>(
+                  'mobile.generateCodeReviewBrief',
+                  { id: reviewId },
+                  { timeoutMs: 135_000 },
+                );
+                if (Array.isArray(res?.items)) setCodeReviews(res.items);
+                const next = res?.item || res?.items?.find(x => x.id === reviewId);
+                if (next && selectedCRIdRef.current === reviewId) {
+                  setSelectedCR(prev => (prev && prev.id === reviewId ? { ...prev, ...next } : prev));
+                }
+              } catch (e) {
+                Alert.alert('生成改动解读失败', e instanceof Error ? e.message : String(e));
+              } finally {
+                setCrBriefGeneratingIds(prev => {
+                  if (!prev[reviewId]) return prev;
+                  const copy = { ...prev };
+                  delete copy[reviewId];
+                  return copy;
+                });
+              }
+            }}
             onLoadDiff={async () => {
               if (!clientRef.current || !selectedCR) return;
               const targetId = selectedCR.id;
@@ -5153,6 +5271,7 @@ export default function App() {
             }}
             onSubmit={handleSubmitCR}
           />
+          </DetailErrorBoundary>
           </Animated.View>
         ) : (
           <>

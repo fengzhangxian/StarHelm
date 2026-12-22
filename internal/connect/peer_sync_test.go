@@ -2080,7 +2080,7 @@ func TestPeerWorkspaceReviewAndAutomationRPCsSyncKeyAndRoleGuard(t *testing.T) {
 			t.Fatalf("expected forbidden_rpc for mobile calling %s, got %+v", act, resp)
 		}
 	}
-	for _, mobAct := range []string{"mobile.previewSourceMedia", "mobile.runAutomationNow", "mobile.stopCodeReview", "mobile.getCodeReviewFileDiff"} {
+	for _, mobAct := range []string{"mobile.previewSourceMedia", "mobile.runAutomationNow", "mobile.stopCodeReview", "mobile.getCodeReviewFileDiff", "mobile.linkCodeReviewTask", "mobile.generateCodeReviewBrief"} {
 		if !IsMobileActionAllowed(mobAct) || !IsPeerActionAllowed(PeerRoleMobile, mobAct) {
 			t.Fatalf("existing mobile action %s must remain allowed", mobAct)
 		}

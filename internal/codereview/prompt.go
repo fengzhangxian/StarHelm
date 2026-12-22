@@ -28,9 +28,37 @@ type ReviewPromptInput struct {
 	PassCommentHint    string
 	ExtraInstruction   string
 	LinkedWorkitemInfo string
+	AlibabaP3CEnabled  bool
 	BatchIndex         int
 	BatchTotal         int
 	BatchFiles         []string
+}
+
+func hasJavaReviewScope(in ReviewPromptInput) bool {
+	checkPath := func(p string) bool {
+		low := strings.ToLower(strings.TrimSpace(p))
+		if strings.HasSuffix(low, ".java") {
+			return true
+		}
+		if strings.HasSuffix(low, ".xml") && (strings.Contains(low, "mapper") || strings.Contains(low, "mybatis")) {
+			return true
+		}
+		return false
+	}
+	if len(in.BatchFiles) > 0 {
+		for _, bf := range in.BatchFiles {
+			if checkPath(bf) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, fs := range in.FileStats {
+		if checkPath(fs.Path) {
+			return true
+		}
+	}
+	return strings.Contains(in.AnnotatedDiff, ".java")
 }
 
 // ParsedReviewFinding is the normalized finding parsed from AI JSON output.
@@ -66,13 +94,13 @@ func BuildReviewPrompt(in ReviewPromptInput) (sysPrompt, userPrompt string, allo
 	b.WriteString("请评审下面这个云效代码合并请求（MR），并只输出严格合法的 JSON 对象。\n\n")
 
 	b.WriteString("【评审原则与自然表达要求】\n")
-	b.WriteString("1. 只抓真问题、高信噪比：重点检查逻辑缺陷、空指针/边界条件、并发/事务一致性、SQL 性能与索引、接口/字段向后兼容性、错误处理与安全权限隐患。严禁吹毛求疵——不要报告纯命名偏好、排版缩进、注释风格或与本次改动无关的旧代码。\n")
+	b.WriteString("1. 只抓真问题、高信噪比：重点检查逻辑缺陷、空指针/边界条件、并发/事务一致性、SQL 性能与索引、接口/字段向后兼容性、错误处理与安全权限隐患，以及**可配置项硬编码**（如把业务应用 ID、路由白名单、环境参数写死在代码里导致后续漏维护）、**生产/发布 MR 夹带无关文档或临时文件**等明确会带来维护或上线隐患的编码规范问题。严禁吹毛求疵——不要报告纯命名偏好、排版缩进、注释风格或与本次改动无关的旧代码。\n")
 	b.WriteString("2. 像真人同事一样说话：评审意见会直接以我的名义发到云效。要求简短、自然、直接说清问题与改法；严禁客套话和 AI 套话（不要写「总体实现良好」「整体代码结构清晰」「从架构层面看」「建议考虑进一步优化」「形成闭环」「赋能」「综上」等）。\n")
 	b.WriteString("3. 无实质问题直接通过：如果改动清晰、没有发现需要修改的实质问题，`verdict` 填 `\"pass\"`，`findings` 填 `[]`，`summary` 给一句简短自然的通过确认（例如「改动清晰，逻辑和边界都没看出问题，已通过。」）。\n")
 	if tpl := strings.TrimSpace(in.PassCommentHint); tpl != "" {
 		b.WriteString("   若判定通过，可参考我的常用通过口吻：" + tpl + "\n")
 	}
-	b.WriteString("4. 有问题精准定位：如果发现实质问题，`verdict` 填 `\"issues\"`。每条问题区分 `severity`：`blocker`（必须修改，会影响正确性/稳定性/数据安全/兼容性）或 `suggestion`（有价值的改进建议，不强制阻塞）。\n")
+	b.WriteString("4. 有问题精准定位：如果发现实质问题，`verdict` 填 `\"issues\"`。每条问题区分 `severity`：`blocker`（必须修改，会影响正确性/稳定性/数据安全/兼容性）或 `suggestion`（有价值的改进/规范建议，如硬编码抽配置、生产 MR 剥离无关文档、增强健壮性等，不强制阻塞）。\n")
 	b.WriteString("5. 精确引用行号：下方 Diff 每一行已预先标注新文件行号（如 `L142: + ...`）。`filePath` 必须使用 Diff 中的相对路径，`line` 必须直接填 `L` 后面的整数行号（如 `142`），不要自己重算偏移。\n")
 	b.WriteString("6. 同步输出 `changeBrief`（仅展示给评审人本人帮助快速看懂本次提交，**不会**发到云效，因此与简短的 `summary` 分开）：\n")
 	b.WriteString("   - 使用清晰、自然、直白的中文 Markdown（禁用空话和 AI 套话），控制在 300~900 字内，让评审人快速判断改动目的、设计优劣、业务逻辑以及上线风险和依赖：\n")
@@ -82,10 +110,11 @@ func BuildReviewPrompt(in ReviewPromptInput) (sysPrompt, userPrompt string, allo
 	b.WriteString("   - `### 业务逻辑与流转`：用业务语言讲清主流程、关键判断分支和边界行为。**仅当涉及多步流转、状态变化或跨模块链路时**，可附一段简洁的 ` ```mermaid ` 流程图（严格使用 `flowchart LR` 或 `flowchart TD`，节点不超过 10 个，节点文案简短且不写 HTML 标签）；简单改动不要强行画图。\n")
 	b.WriteString("   - `### 设计方案评审`：站在技术负责人视角客观评价本次设计方案的优缺点，分成两小点：\n")
 	b.WriteString("     - **优点**：具体指出设计合理、复用得当、解耦清晰、性能/并发/安全/兼容性做得好的地方（禁止空泛夸奖）。\n")
-	b.WriteString("     - **缺点与权衡**：客观指出潜在局限、隐含假设、边界风险、维护或扩展成本，以及是否存在更稳妥的替代方案；若是小修小补，直接评估是否治本、有无副作用。\n")
+	b.WriteString("     - **缺点与权衡**：客观指出潜在局限、隐含假设、边界风险、维护或扩展成本，以及是否存在更稳妥的替代方案；若是小修小补，直接评估是否治本、有无副作用。**凡是能定位到具体变更文件的缺点，必须用反引号附上带扩展名的文件名及行号（如 `` `TraceIdFilter.java:42` `` 或 `` `TraceIdFilter.java` ``）**，方便评审人一键跳转到对应 Diff 查看。\n")
 	b.WriteString("   - `### 上线风险与方案依赖`：帮助评审人把控上线窗口与发布协同，分成两小点：\n")
-	b.WriteString("     - **上线风险**：标明风险等级（低/中/高）并聚焦发布与灰度期的真实隐患，如存量数据或旧客户端兼容、缓存/索引切换抖动、配置缺失或热更新边界、SQL 锁表或慢查询、回滚难度及上线后需盯防的关键指标；低风险改动简短说明即可，不危言耸听。\n")
+	b.WriteString("     - **上线风险**：标明风险等级（低/中/高）并聚焦发布与灰度期的真实隐患，如存量数据或旧客户端兼容、缓存/索引切换抖动、配置缺失或热更新边界、SQL 锁表或慢查询、回滚难度及上线后需盯防的关键指标；涉及具体文件时同样用反引号标注文件名/行号；低风险改动简短说明即可，不危言耸听。\n")
 	b.WriteString("     - **方案依赖**：列明上线前后的前置条件或跨端协同项（如 SQL/索引迁移、Apollo 配置新增或修改、上下游服务/前端/App 配套发布顺序、历史数据回刷或索引重建等）；若无外部依赖，直接写「无外部依赖」。\n")
+	b.WriteString("   - **【评审意见与改动解读一致性校验（重要）】**：凡是在「缺点与权衡」或「上线风险」中指出的、**属于具体代码实现或工程规范层面的可改问题**（例如硬编码路由/应用 ID 清单、缺少判空导致埋点异常、生产 MR 混入无关流程文档、状态丢失/并发隐患等），**必须同步在 `findings` 中输出对应的 `blocker` 或 `suggestion` 条目并精确定位到 `filePath` 和 `line`**，绝不能只在改动解读里提到而漏掉 `findings`！只有纯背景说明或短期合理取舍才无需放进 `findings`。\n")
 	if in.PreviousRound != nil {
 		b.WriteString("   - `### 本轮新增改动`：简要说明相对上一轮评审后新推送了哪些修改。\n")
 	}
@@ -115,6 +144,16 @@ func BuildReviewPrompt(in ReviewPromptInput) (sysPrompt, userPrompt string, allo
 	}
 	if info := strings.TrimSpace(in.LinkedWorkitemInfo); info != "" {
 		b.WriteString("- 关联需求/缺陷上下文：\n" + truncateRunes(info, 1200) + "\n")
+	}
+
+	if in.AlibabaP3CEnabled && hasJavaReviewScope(in) {
+		b.WriteString("\n【阿里巴巴 Java 开发手册（P3C）核心规约（本次涉及 Java / MyBatis 变更，须重点核查）】\n")
+		b.WriteString("- 集合与空指针：包装类（Integer/Long 等）严禁 `==` 比较（须用 `Objects.equals`）；`Arrays.asList`/`List.subList` 返回视图禁止做 `add`/`remove`/`clear` 或强转 `ArrayList`；`foreach` 内禁止直接增删元素（改用 `Iterator` 或 `removeIf`）；`Collectors.toMap` 须指定 mergeFunction 防重复 key 异常并注意 null value 抛 NPE；避免未判空直接自动拆箱或对外返回 `null` 集合。\n")
+		b.WriteString("- 并发与线程池：严禁使用 `Executors.newFixedThreadPool`/`newCachedThreadPool`/`newSingleThreadExecutor`（须显式用 `ThreadPoolExecutor` 指定有界队列、拒绝策略与有意义的线程名）；`ThreadLocal` 须在 `try/finally` 中调用 `remove()` 防内存泄漏和上下文串扰；禁止将非线程安全的 `SimpleDateFormat` 声明为 `static` 共享（改用 `DateTimeFormatter` 或 `ThreadLocal`）；双检锁变量须加 `volatile`，锁内避免 DB/RPC 慢 IO，`Lock`/`CountDownLatch` 须在 `finally` 中释放。\n")
+		b.WriteString("- 异常与日志：禁止空 `catch` 吞异常或仅 `e.printStackTrace()`；`finally` 块中禁止 `return` 吞异常；日志统一用 `{}` 占位符禁止字符串拼接，异常日志须将 `e` 作为最后参数保留堆栈；避免高频循环无节制刷日志或打印密码/Token/手机号等敏感信息。\n")
+		b.WriteString("- 数值、字符串与常量：金额与精确计算严禁使用 `float`/`double` 或 `new BigDecimal(double)`（须用 `BigDecimal.valueOf` 或字符串构造）；循环内避免 `+` 拼字符串（用 `StringBuilder`）；`String.split` 注意正则转义（`.`/`|`）及末尾空串；可变业务 ID、路由白名单与魔法值避免硬编码散落。\n")
+		b.WriteString("- MySQL 与 MyBatis：禁止 `SELECT *`、缺条件或无索引的 `UPDATE`/`DELETE`、MyBatis `${}` 拼接防 SQL 注入（须用 `#{}`）；`IN` 列表须判空并控制批量上限；避免循环内 N+1 查库/写库；`@Transactional` 注意同类自调用失效、合理指定 `rollbackFor` 且避免事务内包含外部 RPC/MQ 慢调用。\n")
+		b.WriteString("- 高信噪比边界：仅针对上述真正会导致线上故障、性能退化或明显维护隐患的 P3C 违规项输出 `findings`（可简明注明对应规约要点），**严禁**报缺少 `@author`/Javadoc、注释空格、import 顺序等纯格式细枝末节。\n")
 	}
 
 	if rules := strings.TrimSpace(in.GlobalRules); rules != "" {
@@ -449,6 +488,33 @@ func (fi *flexInt) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
+var (
+	labeledBriefBulletRe = regexp.MustCompile(`^[-*•]\s*\*\*(优点|缺点与权衡|缺点|上线风险|风险评估|方案依赖)\*\*\s*[:：]\s*(.+)$`)
+)
+
+func canonicalBriefBulletLabel(raw string) string {
+	switch strings.TrimSpace(raw) {
+	case "缺点":
+		return "缺点与权衡"
+	case "风险评估":
+		return "上线风险"
+	default:
+		return strings.TrimSpace(raw)
+	}
+}
+
+func isNoExternalDepText(s string) bool {
+	t := strings.TrimSpace(strings.TrimRight(s, "。.!！"))
+	return strings.HasPrefix(t, "无外部依赖") || strings.HasPrefix(t, "无明显外部依赖") || t == "无依赖" || t == "无"
+}
+
+func isTestOnlyBatchRiskText(s string) bool {
+	return strings.Contains(s, "本批次仅涉及测试") ||
+		strings.Contains(s, "纯单测改动") ||
+		strings.Contains(s, "仅涉及测试代码") ||
+		strings.Contains(s, "仅包含测试代码")
+}
+
 func mergeBatchChangeBriefs(briefs []string) string {
 	if len(briefs) == 0 {
 		return ""
@@ -456,23 +522,47 @@ func mergeBatchChangeBriefs(briefs []string) string {
 	if len(briefs) == 1 {
 		return strings.TrimSpace(briefs[0])
 	}
-	// Merge same-named Markdown sections across parallel batches so large MRs stay cohesive without repeating headings.
+	// Merge same-named Markdown sections across parallel batches so large MRs stay cohesive without repeating headings
+	// or stacking duplicate labeled bullets (优点 / 缺点与权衡 / 上线风险 / 方案依赖).
 	type sec struct {
-		heading string
-		lines   []string
+		heading     string
+		lines       []string
+		labelOrder  []string
+		labelValues map[string][]string
 	}
 	var order []string
 	secMap := map[string]*sec{}
-	addToSec := func(h, line string) {
+	ensureSec := func(h string) *sec {
 		key := strings.TrimSpace(h)
 		s, ok := secMap[key]
 		if !ok {
-			s = &sec{heading: key}
+			s = &sec{heading: key, labelValues: map[string][]string{}}
 			secMap[key] = s
 			order = append(order, key)
 		}
+		return s
+	}
+	addToSec := func(h, line string) {
+		s := ensureSec(h)
 		s.lines = append(s.lines, line)
 	}
+	addLabeledToSec := func(h, label, val string) {
+		s := ensureSec(h)
+		val = strings.TrimSpace(val)
+		if val == "" {
+			return
+		}
+		if _, exists := s.labelValues[label]; !exists {
+			s.labelOrder = append(s.labelOrder, label)
+		}
+		for _, prev := range s.labelValues[label] {
+			if prev == val || strings.Contains(prev, val) {
+				return
+			}
+		}
+		s.labelValues[label] = append(s.labelValues[label], val)
+	}
+
 	seenBullet := map[string]bool{}
 	hasMermaid := false
 	for _, b := range briefs {
@@ -511,13 +601,14 @@ func mergeBatchChangeBriefs(briefs []string) string {
 			}
 			if strings.HasPrefix(tr, "### ") || strings.HasPrefix(tr, "## ") {
 				curHeading = tr
-				if _, ok := secMap[curHeading]; !ok {
-					secMap[curHeading] = &sec{heading: curHeading}
-					order = append(order, curHeading)
-				}
+				ensureSec(curHeading)
 				continue
 			}
 			if tr == "" {
+				continue
+			}
+			if m := labeledBriefBulletRe.FindStringSubmatch(tr); len(m) == 3 {
+				addLabeledToSec(curHeading, canonicalBriefBulletLabel(m[1]), m[2])
 				continue
 			}
 			dedupKey := curHeading + "|" + tr
@@ -526,7 +617,7 @@ func mergeBatchChangeBriefs(briefs []string) string {
 			}
 			seenBullet[dedupKey] = true
 			// Avoid duplicating the opening purpose prose across every batch.
-			if strings.Contains(curHeading, "改动目的") && secMap[curHeading] != nil && len(secMap[curHeading].lines) >= 2 {
+			if strings.Contains(curHeading, "改动目的") && secMap[curHeading] != nil && len(secMap[curHeading].lines) >= 1 {
 				continue
 			}
 			addToSec(curHeading, rawLn)
@@ -535,7 +626,52 @@ func mergeBatchChangeBriefs(briefs []string) string {
 	var sb strings.Builder
 	for _, h := range order {
 		s := secMap[h]
-		if s == nil || len(s.lines) == 0 {
+		if s == nil || (len(s.lines) == 0 && len(s.labelOrder) == 0) {
+			continue
+		}
+		var outLines []string
+		outLines = append(outLines, s.lines...)
+		for _, lbl := range s.labelOrder {
+			vals := s.labelValues[lbl]
+			if len(vals) == 0 {
+				continue
+			}
+			filtered := vals
+			if lbl == "方案依赖" {
+				var realDeps []string
+				for _, v := range vals {
+					if !isNoExternalDepText(v) {
+						realDeps = append(realDeps, v)
+					}
+				}
+				if len(realDeps) > 0 {
+					filtered = realDeps
+				} else {
+					filtered = vals[:1]
+				}
+			} else if lbl == "上线风险" {
+				var realRisks []string
+				for _, v := range vals {
+					if !isTestOnlyBatchRiskText(v) {
+						realRisks = append(realRisks, v)
+					}
+				}
+				if len(realRisks) > 0 {
+					filtered = realRisks
+				}
+			}
+			trimmed := make([]string, 0, len(filtered))
+			for _, v := range filtered {
+				v = strings.TrimSpace(strings.TrimRight(v, "；;"))
+				if v != "" {
+					trimmed = append(trimmed, v)
+				}
+			}
+			if len(trimmed) > 0 {
+				outLines = append(outLines, fmt.Sprintf("- **%s**：%s", lbl, strings.Join(trimmed, "；")))
+			}
+		}
+		if len(outLines) == 0 {
 			continue
 		}
 		if sb.Len() > 0 {
@@ -545,7 +681,7 @@ func mergeBatchChangeBriefs(briefs []string) string {
 			sb.WriteString(s.heading)
 			sb.WriteByte('\n')
 		}
-		sb.WriteString(strings.Join(s.lines, "\n"))
+		sb.WriteString(strings.Join(outLines, "\n"))
 	}
 	return strings.TrimSpace(sb.String())
 }
@@ -648,9 +784,9 @@ func BuildChangeBriefPrompt(in ReviewPromptInput) (sysPrompt, userPrompt string)
 	b.WriteString("- `### 业务逻辑与流转`：用直白的业务语言说明主流程、关键判断分支和边界行为；仅当涉及多步流转、状态变化或跨模块链路时，附一段简洁的 ` ```mermaid ` 流程图（严格用 `flowchart LR` 或 `flowchart TD`，节点不超过 10 个，文案简短且不写 HTML 标签）；简单改动不强行画图。\n")
 	b.WriteString("- `### 设计方案评审`：站在技术负责人视角客观评价本次设计方案的优缺点，分成两小点：\n")
 	b.WriteString("  - **优点**：具体指出设计合理、复用得当、解耦清晰、性能/并发/安全/兼容性做得好的地方（禁止空泛夸奖）。\n")
-	b.WriteString("  - **缺点与权衡**：客观指出潜在局限、隐含假设、边界风险、维护或扩展成本，以及是否存在更稳妥的替代方案；若是小修小补，直接评估是否治本、有无副作用。\n")
+	b.WriteString("  - **缺点与权衡**：客观指出潜在局限、隐含假设、边界风险、维护或扩展成本，以及是否存在更稳妥的替代方案；若是小修小补，直接评估是否治本、有无副作用。**凡能定位到具体变更文件的缺点，必须用反引号标注带扩展名的文件名及行号（如 `` `TraceIdFilter.java:42` `` 或 `` `TraceIdFilter.java` ``）**，方便评审人点击跳转到 Diff。\n")
 	b.WriteString("- `### 上线风险与方案依赖`：帮助评审人把控上线窗口与发布协同，分成两小点：\n")
-	b.WriteString("  - **上线风险**：标明风险等级（低/中/高）并聚焦发布与灰度期的真实隐患，如存量数据或旧客户端兼容、缓存/索引切换抖动、配置缺失或热更新边界、SQL 锁表或慢查询、回滚难度及上线后需盯防的关键指标；低风险改动简短说明即可，不危言耸听。\n")
+	b.WriteString("  - **上线风险**：标明风险等级（低/中/高）并聚焦发布与灰度期的真实隐患，如存量数据或旧客户端兼容、缓存/索引切换抖动、配置缺失或热更新边界、SQL 锁表或慢查询、回滚难度及上线后需盯防的关键指标；涉及具体文件时用反引号标注文件名/行号；低风险改动简短说明即可，不危言耸听。\n")
 	b.WriteString("  - **方案依赖**：列明上线前后的前置条件或跨端协同项（如 SQL/索引迁移、Apollo 配置新增或修改、上下游服务/前端/App 配套发布顺序、历史数据回刷或索引重建等）；若无外部依赖，直接写「无外部依赖」。\n\n")
 
 	b.WriteString("【MR 基本信息】\n")
@@ -691,6 +827,44 @@ func BuildChangeBriefPrompt(in ReviewPromptInput) (sysPrompt, userPrompt string)
 		b.WriteString("（未获取到完整 Diff，请结合 MR 标题、说明、文件清单与关联需求如实概括。）")
 	}
 	b.WriteByte('\n')
+	return sysPrompt, b.String()
+}
+
+// BuildSynthesizeChangeBriefPrompt consolidates multiple parallel batch ChangeBrief drafts
+// into one unified, deduplicated, MR-level ChangeBrief without per-batch repetition or contradictions.
+func BuildSynthesizeChangeBriefPrompt(in ReviewPromptInput, batchBriefs []string) (sysPrompt, userPrompt string) {
+	sysPrompt = "你是一位务实的技术负责人助手。请将多批次并行评审生成的零散改动解读草稿，整合成一份完整、统一、无重复、无自相矛盾的中文 Markdown 改动解读。直接输出最终 Markdown 正文，不加任何开场白或外层说明。"
+
+	var b strings.Builder
+	b.WriteString("下面是对同一个大型云效 MR 分批审查后得到的各批次改动解读草稿。请站在**整个 MR 全局视角**把它们合并提炼成一份精炼、清晰、无重复的「改动解读」（300~900 字）：\n\n")
+	b.WriteString("【整合硬性要求】\n")
+	b.WriteString("1. 每个二级/三级章节和子项在全文只能出现**一次**：\n")
+	b.WriteString("   - `### 改动目的`（1~2 句概括整个 MR 的目标）\n")
+	b.WriteString("   - `### 核心改动点`（按功能/模块合并归类，带关键相对文件名反引号，去重）\n")
+	b.WriteString("   - `### 设计方案要点`（提炼全局设计决策，合并重复表述）\n")
+	b.WriteString("   - `### 业务逻辑与流转`（串联完整端到端链路；如需流程图，全文最多保留 1 段最清晰的 ` ```mermaid ` `flowchart LR/TD`，节点 ≤ 10）\n")
+	b.WriteString("   - `### 设计方案评审`（严格只输出 **1 条 `- **优点**：...`** 与 **1 条 `- **缺点与权衡**：...`**，把各批次相同优缺点合并去重；凡能定位到具体文件的缺点，保留或补齐反引号文件名/行号引用如 `` `TraceIdFilter.java:42` ``）\n")
+	b.WriteString("   - `### 上线风险与方案依赖`（严格只输出 **1 条 `- **上线风险**：...`** 与 **1 条 `- **方案依赖**：...`**）\n")
+	b.WriteString("2. **消除批次割裂与矛盾**：\n")
+	b.WriteString("   - 严禁出现「本批次」「第 N 批」「该批次仅涉及测试代码」等分批视角表述；\n")
+	b.WriteString("   - 上线风险按整个 MR 的最高真实风险综合评估；\n")
+	b.WriteString("   - 只要任一批次存在真实外部依赖（如网关透传、Kafka 消息头、SQL/索引、Apollo 配置、跨端发布顺序），统一汇总在唯一的「方案依赖」中，**严禁**再写「无外部依赖」。\n\n")
+
+	b.WriteString("【MR 基本信息】\n")
+	b.WriteString(fmt.Sprintf("- 仓库：%s #%s\n", fallbackStr(in.MR.RepoName, in.MR.RepoID), in.MR.LocalID))
+	b.WriteString(fmt.Sprintf("- 标题：%s\n", in.MR.Title))
+	b.WriteString(fmt.Sprintf("- 变更规模：%d 个文件，+%d / -%d 行\n", len(in.FileStats), in.TotalAdded, in.TotalDeleted))
+	if info := strings.TrimSpace(in.LinkedWorkitemInfo); info != "" {
+		b.WriteString("- 关联需求/缺陷上下文：\n" + truncateRunes(info, 800) + "\n")
+	}
+	b.WriteString("\n【待整合的各批次草稿】\n")
+	for i, draft := range batchBriefs {
+		d := strings.TrimSpace(draft)
+		if d == "" {
+			continue
+		}
+		b.WriteString(fmt.Sprintf("\n--- 批次 %d 草稿 ---\n%s\n", i+1, truncateRunes(d, 2200)))
+	}
 	return sysPrompt, b.String()
 }
 

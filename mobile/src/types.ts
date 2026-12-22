@@ -826,7 +826,7 @@ export interface MobileTaskDetail {
   activeCheckpoint?: TaskCheckpoint | null;
   liveScreen?: string;
   queuedMessages?: Array<{ id: string; text: string; createdAt?: string }>;
-  files?: Array<{ path: string; added?: number; deleted?: number }>;
+  files?: Array<{ name?: string; path?: string; add?: string; del?: string; added?: number; deleted?: number }>;
   comments?: TaskCommentItem[];
   splitChildren?: SplitChildRecord[];
   splitReviewed?: boolean;
@@ -884,6 +884,7 @@ export interface CodeReviewHistoryRound {
   commitSha?: string;
   verdict?: string;
   summary?: string;
+  changeBrief?: string;
   submittedAs?: string;
   reviewedAt?: string;
   findings?: CodeReviewFinding[];
@@ -908,6 +909,12 @@ export interface CodeReviewItem {
   changedFiles?: number;
   addedLines?: number;
   deletedLines?: number;
+  linkedTaskId?: string;
+  linkedWorkitemSerial?: string;
+  linkedWorkitemTitle?: string;
+  linkedWorkitemUrl?: string;
+  linkedWorkitemSummary?: string;
+  changeBrief?: string;
   summary: string;
   writebackNote?: string;
   errorMsg?: string;

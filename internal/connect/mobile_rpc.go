@@ -95,6 +95,8 @@ var mobileAllowedActions = map[string]bool{
 	"mobile.rerunCodeReview":      true,
 	"mobile.stopCodeReview":       true,
 	"mobile.saveCodeReviewDraft":  true,
+	"mobile.linkCodeReviewTask":   true,
+	"mobile.generateCodeReviewBrief": true,
 	"mobile.submitCodeReview":     true,
 	"mobile.dismissCodeReview":    true,
 	"mobile.deleteCodeReview":     true,
@@ -484,6 +486,7 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 		return resp
 	case "mobile.listCodeReviews", "mobile.getCodeReview", "mobile.getCodeReviewFileDiff", "mobile.syncCodeReviews",
 		"mobile.triggerCodeReview", "mobile.rerunCodeReview", "mobile.stopCodeReview", "mobile.saveCodeReviewDraft",
+		"mobile.linkCodeReviewTask", "mobile.generateCodeReviewBrief",
 		"mobile.submitCodeReview", "mobile.dismissCodeReview", "mobile.deleteCodeReview",
 		"mobile.addCodeReviewRule", "mobile.listCodeupRepos":
 		desktopAct := strings.TrimPrefix(action, "mobile.")

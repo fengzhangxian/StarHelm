@@ -114,6 +114,8 @@ interface MarkdownViewProps {
   compact?: boolean;
   taskId?: string;
   baseDir?: string;
+  onFilePress?: (filePath: string) => boolean | void;
+  resolveCodeFileRef?: (code: string) => string | null;
 }
 
 const MONO = Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' });
@@ -361,10 +363,11 @@ function collectImages(
   }
 }
 
-function hasInteractiveToken(tokens: InlineToken[]): boolean {
+function hasInteractiveToken(tokens: InlineToken[], resolveCodeFileRef?: (code: string) => string | null): boolean {
   for (const tk of tokens) {
     if (tk.type === 'link' || tk.type === 'file' || tk.type === 'image') return true;
-    if ((tk.type === 'bold' || tk.type === 'italic' || tk.type === 'strike') && hasInteractiveToken(tk.children)) {
+    if (tk.type === 'code' && resolveCodeFileRef && Boolean(resolveCodeFileRef(tk.code))) return true;
+    if ((tk.type === 'bold' || tk.type === 'italic' || tk.type === 'strike') && hasInteractiveToken(tk.children, resolveCodeFileRef)) {
       return true;
     }
   }
@@ -394,6 +397,8 @@ interface InlineRenderContext {
   baseDir?: string;
   hasFilePills?: boolean;
   hideInlineImageTokens?: boolean;
+  onFilePress?: (filePath: string) => boolean | void;
+  resolveCodeFileRef?: (code: string) => string | null;
   openFilePreview: (path: string, opts?: { title?: string; taskId?: string; baseDir?: string }) => void;
   openImagePreview: (target: string, opts?: { title?: string; taskId?: string; baseDir?: string }) => void;
 }
@@ -438,6 +443,29 @@ function renderTokens(
         let safeCode = tk.code.replace(/^\//, '/\u2060');
         if (safeCode.length >= 20) {
           safeCode = safeCode.replace(/(?!^)([/._?&])(?=\S)/g, '$1\u200B');
+        }
+        const matchedRef = ctx.resolveCodeFileRef ? ctx.resolveCodeFileRef(tk.code) : null;
+        if (matchedRef && ctx.onFilePress) {
+          return (
+            <Text
+              key={key}
+              style={[
+                baseStyle,
+                {
+                  fontFamily: MONO,
+                  fontSize: Math.max(10.5, (baseStyle.fontSize || 14) - 1.5),
+                  color: theme.accent,
+                  backgroundColor: theme.accentSoft,
+                  textDecorationLine: 'underline',
+                },
+              ]}
+              onPress={() => {
+                ctx.onFilePress?.(matchedRef);
+              }}
+            >
+              {`\u200A${safeCode}\u200A`}
+            </Text>
+          );
         }
         return (
           <Text
@@ -548,7 +576,10 @@ function renderTokens(
                   backgroundColor: theme.codeBg,
                 },
               ]}
-              onPress={() => openFilePreview(tk.path, { title: tk.label, taskId, baseDir })}
+              onPress={() => {
+                if (ctx.onFilePress && ctx.onFilePress(tk.path) === true) return;
+                openFilePreview(tk.path, { title: tk.label, taskId, baseDir });
+              }}
             >
               {`\u200A${tk.label}\u200A`}
             </Text>
@@ -572,6 +603,7 @@ function renderTokens(
               if (tk.isImage) {
                 openImagePreview(tk.path, { title: tk.label, taskId, baseDir });
               } else {
+                if (ctx.onFilePress && ctx.onFilePress(tk.path) === true) return;
                 openFilePreview(tk.path, { title: tk.label, taskId, baseDir });
               }
             }}
@@ -653,7 +685,7 @@ function RichLineWithImages({
   collectImages(tokens, embeddedImgs);
   const actionableFiles: Array<{ label: string; path: string; isHtml: boolean }> = [];
   collectActionableFiles(tokens, actionableFiles, new Set());
-  const allowSelectable = !hasInteractiveToken(tokens) || Platform.OS === 'ios';
+  const allowSelectable = !hasInteractiveToken(tokens, ctx.resolveCodeFileRef) || Platform.OS === 'ios';
 
   const hideImagesInText = embeddedImgs.length > 0;
   const lineCtx: InlineRenderContext = {
@@ -675,7 +707,10 @@ function RichLineWithImages({
           {actionableFiles.map((f, fi) => (
             <Pressable
               key={`${f.path}_${fi}`}
-              onPress={() => ctx.openFilePreview(f.path, { title: f.label, taskId: ctx.taskId, baseDir: ctx.baseDir })}
+              onPress={() => {
+                if (ctx.onFilePress && ctx.onFilePress(f.path) === true) return;
+                ctx.openFilePreview(f.path, { title: f.label, taskId: ctx.taskId, baseDir: ctx.baseDir });
+              }}
               style={({ pressed }) => [
                 styles.fileActionPill,
                 {
@@ -1050,6 +1085,8 @@ export const MarkdownView = React.memo(function MarkdownView({
   compact = false,
   taskId,
   baseDir,
+  onFilePress,
+  resolveCodeFileRef,
 }: MarkdownViewProps) {
   const { openFilePreview, openImagePreview, openHtmlPreview, defaultTaskId } = usePreviewActions();
   const src = String(content || '').trim();
@@ -1063,6 +1100,8 @@ export const MarkdownView = React.memo(function MarkdownView({
     theme,
     taskId: taskId || defaultTaskId,
     baseDir,
+    onFilePress,
+    resolveCodeFileRef,
     openFilePreview,
     openImagePreview,
   };

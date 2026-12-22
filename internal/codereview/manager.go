@@ -1956,6 +1956,7 @@ func (m *Manager) executeReviewWithMode(ctx context.Context, id string, gen uint
 			PassCommentHint:    crCfg.PassCommentTemplate,
 			ExtraInstruction:   extraHint,
 			LinkedWorkitemInfo: linkedWorkitemInfo,
+			AlibabaP3CEnabled:  crCfg.IsAlibabaP3CEnabled(),
 			BatchIndex:         batch.Index,
 			BatchTotal:         batch.Total,
 			BatchFiles:         batch.Files,
@@ -2078,6 +2079,44 @@ func (m *Manager) executeReviewWithMode(ctx context.Context, id string, gen uint
 		return
 	}
 	parsed := MergeBatchReviewOutputs(batchOutputs)
+	if len(batches) > 1 && m.runAIFn != nil && !leaseLost.Load() && workCtx.Err() == nil && m.isCurrentRun(id, gen) {
+		nonEmptyBriefs := make([]string, 0, len(batchOutputs))
+		for _, bo := range batchOutputs {
+			if cb := strings.TrimSpace(bo.ChangeBrief); cb != "" {
+				nonEmptyBriefs = append(nonEmptyBriefs, cb)
+			}
+		}
+		if len(nonEmptyBriefs) >= 2 {
+			updateProgress("正在汇总多批次改动解读…", "", len(batches), len(batches), true)
+			synSys, synUser := BuildSynthesizeChangeBriefPrompt(ReviewPromptInput{
+				MR:                 mr,
+				FileStats:          annotated.FileStats,
+				TotalAdded:         annotated.TotalAdded,
+				TotalDeleted:       annotated.TotalDeleted,
+				LinkedWorkitemInfo: linkedWorkitemInfo,
+			}, nonEmptyBriefs)
+			synCtx, synCancel := context.WithTimeout(workCtx, 45*time.Second)
+			synRaw, _, synErr := m.runAIFn(synCtx, cfg, stations, sources.HelperAIOptions{
+				PreferredEngine:  prefStation,
+				SubAgent:         strings.TrimSpace(crCfg.SubAgent),
+				StrictEngine:     strictEngine,
+				Model:            strings.TrimSpace(crCfg.Model),
+				SystemPrompt:     synSys,
+				UserPrompt:       synUser,
+				Temperature:      0,
+				Timeout:          45 * time.Second,
+				BackgroundBudget: false,
+				Effort:           strings.TrimSpace(crCfg.Effort),
+				ExecMode:         agents.HeadlessModeEphemeral,
+			})
+			synCancel()
+			if synErr == nil {
+				if unified := ParseChangeBriefOutput(synRaw); unified != "" {
+					parsed.ChangeBrief = unified
+				}
+			}
+		}
+	}
 	allowTools := false
 
 	findings := make([]domain.CodeReviewFinding, 0, len(parsed.Findings))
@@ -2934,6 +2973,11 @@ func (m *Manager) resolveLinkedTaskContext(ctx context.Context, cfg domain.AppSe
 		if serial != "" {
 			item.LinkedWorkitemSerial = serial
 		}
+	} else if item.LinkedWorkitemURL == "" && item.LinkedTaskID == "" {
+		if norm := NormalizeWorkitemSerialCandidate(serial); norm != "" && norm != serial {
+			serial = norm
+			item.LinkedWorkitemSerial = norm
+		}
 	}
 	urlWorkitemID := ExtractLinkedWorkitemIDFromURL(mr.Description)
 
@@ -3034,7 +3078,7 @@ func (m *Manager) resolveLinkedTaskContext(ctx context.Context, cfg domain.AppSe
 			lookupKey := fallbackStr(serial, urlWorkitemID)
 			if lookupKey != "" {
 				if remoteCtx, found := lookupCli.LookupWorkitem(ctx, cfg, orgID, lookupKey); found {
-					if lc.Serial == "" && remoteCtx.Serial != "" {
+					if remoteCtx.Serial != "" {
 						lc.Serial = remoteCtx.Serial
 						item.LinkedWorkitemSerial = remoteCtx.Serial
 					}

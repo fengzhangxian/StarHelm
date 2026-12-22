@@ -180,7 +180,8 @@ export function resolveRelativeToBaseDir(rawPath: string, baseDir?: string | nul
   return baseParts.join(isWin ? '\\' : '/');
 }
 
-export function extractExt(filePath: string): string {
+export function extractExt(filePath?: string | null): string {
+  if (!filePath || typeof filePath !== 'string') return '';
   const clean = filePath.split(/[?#]/)[0];
   const slash = Math.max(clean.lastIndexOf('/'), clean.lastIndexOf('\\'));
   const base = slash >= 0 ? clean.slice(slash + 1) : clean;

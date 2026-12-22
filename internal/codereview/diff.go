@@ -548,17 +548,51 @@ func IsDraftOrWIPTitle(title string) bool {
 	return wipPrefixRe.MatchString(t)
 }
 
+var (
+	serialGluedPrefixes = []string{"ISSUE", "TASK", "REQ", "BUG", "ID", "NO"}
+	nonSerialPrefixes   = map[string]bool{
+		"UTF": true, "HTTP": true, "HTTPS": true, "SHA": true, "ISO": true,
+		"JDK": true, "TLS": true, "AES": true, "MD": true, "RFC": true, "CVE": true,
+		"V1": true, "V2": true, "V3": true,
+	}
+)
+
+// NormalizeWorkitemSerialCandidate cleans accidental glued prefixes like "IDWTFP-2041" -> "WTFP-2041"
+// or "BUGWTFP-123" -> "WTFP-123" while preserving genuine short keys like "ID-123" or "REQ-45".
+func NormalizeWorkitemSerialCandidate(raw string) string {
+	cand := strings.ToUpper(strings.TrimSpace(raw))
+	prefix, num, ok := strings.Cut(cand, "-")
+	if !ok || len(prefix) < 2 || num == "" {
+		return cand
+	}
+	for _, glued := range serialGluedPrefixes {
+		if strings.HasPrefix(prefix, glued) {
+			rest := prefix[len(glued):]
+			if len(rest) >= 2 && rest[0] >= 'A' && rest[0] <= 'Z' && !nonSerialPrefixes[rest] {
+				return rest + "-" + num
+			}
+		}
+	}
+	return cand
+}
+
 // ExtractLinkedWorkitemSerial finds the first Yunxiao workitem serial (e.g. WTFP-1528) in title/branch/description.
 func ExtractLinkedWorkitemSerial(title, desc, branch string) string {
 	for _, src := range []string{title, desc} {
-		if m := workitemSerRe.FindStringSubmatch(src); len(m) >= 2 {
-			return m[1]
+		for _, m := range workitemSerRe.FindAllStringSubmatch(src, -1) {
+			if len(m) < 2 {
+				continue
+			}
+			cand := NormalizeWorkitemSerialCandidate(m[1])
+			if prefix, _, ok := strings.Cut(cand, "-"); ok && len(prefix) >= 2 && !nonSerialPrefixes[prefix] {
+				return cand
+			}
 		}
 	}
 	if m := workitemBranchSerRe.FindStringSubmatch(branch); len(m) >= 2 {
-		cand := strings.ToUpper(strings.TrimSpace(m[1]))
+		cand := NormalizeWorkitemSerialCandidate(m[1])
 		// Avoid false positives like "UTF-8" or "HTTP-2" on branch names.
-		if prefix, _, ok := strings.Cut(cand, "-"); ok && len(prefix) >= 2 && prefix != "UTF" && prefix != "HTTP" && prefix != "SHA" && prefix != "ISO" && prefix != "V1" && prefix != "V2" {
+		if prefix, _, ok := strings.Cut(cand, "-"); ok && len(prefix) >= 2 && !nonSerialPrefixes[prefix] {
 			return cand
 		}
 	}

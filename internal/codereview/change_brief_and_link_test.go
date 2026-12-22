@@ -45,12 +45,12 @@ func TestChangeBriefParsingAndBatchMerge(t *testing.T) {
 		{
 			Verdict:     "pass",
 			Summary:     "批1通过",
-			ChangeBrief: "### 改动目的\n支持问卷 v3 年龄策略。\n\n### 核心改动点\n- 新增 `OnboardingPolicy.java`\n\n### 业务逻辑与流转\n```mermaid\nflowchart LR\nA[入口] --> B[校验]\n```",
+			ChangeBrief: "### 改动目的\n支持问卷 v3 年龄策略。\n\n### 核心改动点\n- 新增 `OnboardingPolicy.java`\n\n### 业务逻辑与流转\n```mermaid\nflowchart LR\nA[入口] --> B[校验]\n```\n\n### 设计方案评审\n- **优点**：ThreadLocal 侵入极小。\n- **缺点与权衡**：appId 硬编码耦合。\n\n### 上线风险与方案依赖\n- **上线风险**：低~中，需关注隐藏接口重试率。\n- **方案依赖**：依赖网关注入 X-App-Id 与 Kafka 透传 X-Request-Id。",
 		},
 		{
 			Verdict:     "pass",
 			Summary:     "批2通过",
-			ChangeBrief: "### 改动目的\n支持问卷 v3 年龄策略。\n\n### 核心改动点\n- 更新 `AdminController.java`\n\n### 业务逻辑与流转\n```mermaid\nflowchart LR\nX[重复图] --> Y[应跳过]\n```",
+			ChangeBrief: "### 改动目的\n支持问卷 v3 年龄策略。\n\n### 核心改动点\n- 更新 `AdminController.java`\n\n### 业务逻辑与流转\n```mermaid\nflowchart LR\nX[重复图] --> Y[应跳过]\n```\n\n### 设计方案评审\n- **优点**：职责收敛且单测覆盖边界。\n- **缺点与权衡**：跨线程异步编排需显式透传。\n\n### 上线风险与方案依赖\n- **上线风险**：低，本批次仅涉及测试代码，不影响生产运行时行为。\n- **方案依赖**：无外部依赖。",
 		},
 	})
 	if !strings.Contains(merged.ChangeBrief, "OnboardingPolicy.java") || !strings.Contains(merged.ChangeBrief, "AdminController.java") {
@@ -62,11 +62,36 @@ func TestChangeBriefParsingAndBatchMerge(t *testing.T) {
 	if strings.Count(merged.ChangeBrief, "```mermaid") != 1 {
 		t.Fatalf("expected at most 1 mermaid block after merge, got:\n%s", merged.ChangeBrief)
 	}
+	if strings.Count(merged.ChangeBrief, "- **优点**：") != 1 || strings.Count(merged.ChangeBrief, "- **缺点与权衡**：") != 1 {
+		t.Fatalf("expected single consolidated pros/cons bullets, got:\n%s", merged.ChangeBrief)
+	}
+	if strings.Count(merged.ChangeBrief, "- **上线风险**：") != 1 || strings.Count(merged.ChangeBrief, "- **方案依赖**：") != 1 {
+		t.Fatalf("expected single consolidated risk/dependency bullets, got:\n%s", merged.ChangeBrief)
+	}
+	if strings.Contains(merged.ChangeBrief, "无外部依赖") {
+		t.Fatalf("expected placeholder 无外部依赖 to be dropped when real dependency exists, got:\n%s", merged.ChangeBrief)
+	}
+	if strings.Contains(merged.ChangeBrief, "本批次仅涉及测试代码") {
+		t.Fatalf("expected test-only batch risk noise to be dropped when real runtime risk exists, got:\n%s", merged.ChangeBrief)
+	}
+	_, synUser := BuildSynthesizeChangeBriefPrompt(ReviewPromptInput{MR: CodeupMR{RepoName: "push_center", LocalID: "88", Title: "test"}}, []string{"草稿1", "草稿2"})
+	if !strings.Contains(synUser, "严禁出现「本批次」") || !strings.Contains(synUser, "草稿1") || !strings.Contains(synUser, "草稿2") {
+		t.Fatalf("unexpected synthesize prompt:\n%s", synUser)
+	}
 }
 
 func TestExtractLinkedWorkitemSerialAndURL(t *testing.T) {
 	if got := ExtractLinkedWorkitemSerial("fix policy", "", "feat/wtfp-1987-onboarding-age-v3"); got != "WTFP-1987" {
 		t.Fatalf("expected WTFP-1987 from lowercase branch, got %q", got)
+	}
+	if got := ExtractLinkedWorkitemSerial("[生产][IDWTFP-2041] Push Center · OONA 10007 日志采集", "", "feat/oona-log-correlation"); got != "WTFP-2041" {
+		t.Fatalf("expected glued prefix IDWTFP-2041 normalized to WTFP-2041, got %q", got)
+	}
+	if got := ExtractLinkedWorkitemSerial("fix UTF-8 encoding for [BUGWTFP-1936]", "", ""); got != "WTFP-1936" {
+		t.Fatalf("expected UTF-8 skipped and BUGWTFP-1936 normalized to WTFP-1936, got %q", got)
+	}
+	if got := NormalizeWorkitemSerialCandidate("ID-123"); got != "ID-123" {
+		t.Fatalf("expected genuine short prefix ID-123 preserved, got %q", got)
 	}
 	if got := ExtractLinkedWorkitemIDFromURL("关联需求 https://devops.aliyun.com/projex/project/abc123/req/72b2702be3a74561decf588550 详见说明"); got != "72b2702be3a74561decf588550" {
 		t.Fatalf("unexpected extracted URL workitem ID: %q", got)
@@ -182,9 +207,36 @@ func TestHistoricalMRGenerateChangeBriefAndLinkTask(t *testing.T) {
 	if !strings.Contains(capturedPrompt, "### 设计方案评审") || !strings.Contains(capturedPrompt, "### 上线风险与方案依赖") {
 		t.Fatalf("expected design evaluation and release risk/dependency sections in ChangeBrief prompt, got:\n%s", capturedPrompt)
 	}
-	_, revPrompt, _ := BuildReviewPrompt(ReviewPromptInput{MR: CodeupMR{RepoName: "bffoona", LocalID: "312", Title: "test"}})
-	if !strings.Contains(revPrompt, "### 设计方案评审") || !strings.Contains(revPrompt, "### 上线风险与方案依赖") {
-		t.Fatalf("expected design evaluation and release risk/dependency sections in Review prompt")
+	_, revPrompt, _ := BuildReviewPrompt(ReviewPromptInput{
+		MR:                CodeupMR{RepoName: "bffoona", LocalID: "312", Title: "test"},
+		FileStats:         []domain.CodeReviewDiffFileStat{{Path: "bffoona-core/src/main/java/Policy.java"}},
+		AlibabaP3CEnabled: true,
+	})
+	if !strings.Contains(revPrompt, "### 设计方案评审") || !strings.Contains(revPrompt, "### 上线风险与方案依赖") || !strings.Contains(revPrompt, "评审意见与改动解读一致性校验") {
+		t.Fatalf("expected design evaluation, release risk/dependency, and findings consistency sections in Review prompt")
+	}
+	if !strings.Contains(revPrompt, "阿里巴巴 Java 开发手册（P3C）") || !strings.Contains(revPrompt, "ThreadPoolExecutor") {
+		t.Fatalf("expected Alibaba P3C Java core guidelines injected for Java MR")
+	}
+	_, tsPrompt, _ := BuildReviewPrompt(ReviewPromptInput{
+		MR:                CodeupMR{RepoName: "oona-web", LocalID: "212", Title: "banner"},
+		FileStats:         []domain.CodeReviewDiffFileStat{{Path: "src/features/BannersPage.tsx"}},
+		AlibabaP3CEnabled: true,
+	})
+	if strings.Contains(tsPrompt, "阿里巴巴 Java 开发手册（P3C）") {
+		t.Fatalf("expected Alibaba Java P3C guidelines NOT injected for non-Java MR")
+	}
+	_, disabledPrompt, _ := BuildReviewPrompt(ReviewPromptInput{
+		MR:                CodeupMR{RepoName: "bffoona", LocalID: "312", Title: "test"},
+		FileStats:         []domain.CodeReviewDiffFileStat{{Path: "Policy.java"}},
+		AlibabaP3CEnabled: false,
+	})
+	if strings.Contains(disabledPrompt, "阿里巴巴 Java 开发手册（P3C）") {
+		t.Fatalf("expected Alibaba P3C guidelines skipped when disabled")
+	}
+	var legacyCfg domain.CodeReviewConfig
+	if !legacyCfg.IsAlibabaP3CEnabled() {
+		t.Fatalf("expected legacy zero-value CodeReviewConfig to default AlibabaP3CEnabled to true")
 	}
 	cleaned := summarizeLinkedDescription("**前置条件：**\n![图片](https://devops.aliyun.com/file?id=1)\n[需求文档](https://example.com) **首页加载慢**", 120)
 	if strings.Contains(cleaned, "**") || strings.Contains(cleaned, "https://") || !strings.Contains(cleaned, "首页加载慢") {

@@ -1109,26 +1109,33 @@ func (c *YunxiaoCodeupClient) LookupWorkitem(ctx context.Context, cfg domain.App
 	}
 
 	// 1. Direct get_work_item (works for workitem UUIDs and when Projex accepts serial numbers directly).
-	if raw, gErr := cli.CallTool(qCtx, "yunxiao__get_work_item", map[string]any{
-		"organizationId": orgID,
-		"workItemId":     key,
-	}); gErr == nil {
-		if objs := decodeJSONObjectSlice(raw, "workitem", "data", "result"); len(objs) > 0 {
-			parsed := parseProjexWorkitemObject(objs[0], orgID, "")
-			if parsed.Title != "" {
-				if parsed.Serial == "" && workitemSerRe.MatchString(strings.ToUpper(key)) {
-					parsed.Serial = strings.ToUpper(key)
+	lookupKeys := []string{key}
+	if norm := NormalizeWorkitemSerialCandidate(key); norm != "" && !strings.EqualFold(norm, key) {
+		lookupKeys = append(lookupKeys, norm)
+	}
+	for _, lk := range lookupKeys {
+		if raw, gErr := cli.CallTool(qCtx, "yunxiao__get_work_item", map[string]any{
+			"organizationId": orgID,
+			"workItemId":     lk,
+		}); gErr == nil {
+			if objs := decodeJSONObjectSlice(raw, "workitem", "data", "result"); len(objs) > 0 {
+				parsed := parseProjexWorkitemObject(objs[0], orgID, "")
+				if parsed.Title != "" {
+					if parsed.Serial == "" && workitemSerRe.MatchString(strings.ToUpper(lk)) {
+						parsed.Serial = strings.ToUpper(lk)
+					}
+					return saveCache(parsed, true)
 				}
-				return saveCache(parsed, true)
 			}
 		}
 	}
 
 	// 2. For serial numbers (e.g. WTFP-1987), search across configured/known projects with advancedConditions.
-	if !workitemSerRe.MatchString(strings.ToUpper(key)) {
+	normKey := NormalizeWorkitemSerialCandidate(key)
+	if !workitemSerRe.MatchString(strings.ToUpper(normKey)) {
 		return saveCache(LinkedWorkitemContext{}, false)
 	}
-	upperSerial := strings.ToUpper(key)
+	upperSerial := strings.ToUpper(normKey)
 
 	var spaceIDs []string
 	seenSpace := map[string]bool{}

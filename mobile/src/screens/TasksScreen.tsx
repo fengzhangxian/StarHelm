@@ -7,6 +7,7 @@ import {
   BackHandler,
   Easing,
   FlatList,
+  Keyboard,
   PanResponder,
   Platform,
   Pressable,
@@ -1469,6 +1470,7 @@ export const TasksScreen = React.memo(function TasksScreen({
       if (isMultiModeRef.current) {
         toggleSelect(task.id);
       } else {
+        Keyboard.dismiss();
         onSelectTask(task);
       }
     },
@@ -2267,7 +2269,7 @@ export const TasksScreen = React.memo(function TasksScreen({
           initialNumToRender={14}
           maxToRenderPerBatch={12}
           windowSize={7}
-          removeClippedSubviews={Platform.OS === 'android'}
+          keyboardShouldPersistTaps="handled"
           contentContainerStyle={listContentContainerStyle}
           showsVerticalScrollIndicator={false}
           refreshControl={

@@ -2002,11 +2002,20 @@ export function TaskDetailScreen({
                       </View>
                       <View style={{ gap: 6 }}>
                         {task.files.slice(0, 24).map((f, idx) => {
-                          const isHtml = isHtmlExt(extractExt(f.path));
+                          const filePath = String(f?.path || f?.name || '').trim();
+                          if (!filePath) return null;
+                          const isHtml = isHtmlExt(extractExt(filePath));
+                          const addTxt = f?.add
+                            ? String(f.add).trim()
+                            : (typeof f?.added === 'number' && f.added > 0 ? `+${f.added}` : '');
+                          const delTxt = f?.del
+                            ? String(f.del).trim()
+                            : (typeof f?.deleted === 'number' && f.deleted > 0 ? `-${f.deleted}` : '');
+                          const statTxt = [addTxt, delTxt].filter(Boolean).join(' / ');
                           return (
                             <Pressable
-                              key={`${f.path}_${idx}`}
-                              onPress={() => openFilePreview(f.path, { taskId: task.id, baseDir: taskBaseDir })}
+                              key={`${filePath}_${idx}`}
+                              onPress={() => openFilePreview(filePath, { taskId: task.id, baseDir: taskBaseDir })}
                               style={[styles.fileRow, { backgroundColor: theme.sub, borderColor: theme.border }]}
                             >
                               <Ionicons
@@ -2015,13 +2024,11 @@ export function TaskDetailScreen({
                                 color={isHtml ? theme.ok : theme.accent}
                               />
                               <Text style={{ color: theme.text1, fontSize: 12.5, flex: 1 }} numberOfLines={1}>
-                                {f.path}
+                                {filePath}
                               </Text>
-                              {(f.added || f.deleted) ? (
+                              {statTxt ? (
                                 <Text style={{ fontSize: 11, fontWeight: '600', color: theme.text3 }}>
-                                  {f.added ? `+${f.added}` : ''}
-                                  {f.added && f.deleted ? ' / ' : ''}
-                                  {f.deleted ? `-${f.deleted}` : ''}
+                                  {statTxt}
                                 </Text>
                               ) : null}
                             </Pressable>

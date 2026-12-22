@@ -4449,15 +4449,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           if (!ui.knownTaskIds.has(tid)) delete ui.ptyQuickBarByTask[tid];
         }
       }
-      if (ui.termHistoryBySession) {
-        for (const k of Object.keys(ui.termHistoryBySession)) {
-          const sep = k.indexOf(':');
-          const tid = sep > 0 ? k.slice(0, sep) : k;
-          if (tid && !ui.knownTaskIds.has(tid)) {
-            delete ui.termHistoryBySession[k];
-          }
-        }
-      }
+  // Clear stale per-session input history only if the store itself exceeds LRU cap (never wipe on transient filter/snapshot refreshes)
     }
     if (ui.termStagedByTask) {
       for (const tid of Object.keys(ui.termStagedByTask)) {
@@ -13091,22 +13083,114 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return { probeFull, probeFirst };
   }
 
+  const TERM_HISTORY_STORAGE_KEY = 'starhelm_term_input_history_v1';
+  const TERM_HISTORY_MAX_SESSIONS = 120;
+  const TERM_HISTORY_MAX_ITEMS = 50;
+  const TERM_HISTORY_MAX_ITEM_CHARS = 4000;
+  let _termHistoryLoaded = false;
+
+  function loadPersistedTermHistory() {
+    if (_termHistoryLoaded) return;
+    _termHistoryLoaded = true;
+    if (!ui.termHistoryBySession) ui.termHistoryBySession = Object.create(null);
+    try {
+      const raw = localStorage.getItem(TERM_HISTORY_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return;
+      for (const [k, v] of Object.entries(parsed)) {
+        if (!k || !v || !Array.isArray(v.items)) continue;
+        const clean = v.items
+          .map(x => String(x || ''))
+          .filter(x => x.trim().length > 0)
+          .slice(-TERM_HISTORY_MAX_ITEMS);
+        if (!clean.length) continue;
+        ui.termHistoryBySession[k] = {
+          items: clean,
+          idx: -1,
+          draft: '',
+          updatedAt: Number(v.updatedAt) || Date.now(),
+        };
+      }
+    } catch {}
+  }
+
+  function savePersistedTermHistory() {
+    if (!ui.termHistoryBySession) return;
+    try {
+      const entries = Object.entries(ui.termHistoryBySession)
+        .filter(([, st]) => st && Array.isArray(st.items) && st.items.length > 0)
+        .sort((a, b) => (Number(b[1]?.updatedAt) || 0) - (Number(a[1]?.updatedAt) || 0))
+        .slice(0, TERM_HISTORY_MAX_SESSIONS);
+      const payload = {};
+      for (const [k, st] of entries) {
+        payload[k] = {
+          items: st.items.slice(-TERM_HISTORY_MAX_ITEMS).map(x => String(x || '').slice(0, TERM_HISTORY_MAX_ITEM_CHARS)),
+          updatedAt: Number(st.updatedAt) || Date.now(),
+        };
+      }
+      localStorage.setItem(TERM_HISTORY_STORAGE_KEY, JSON.stringify(payload));
+    } catch {}
+  }
+
   function getTermHistoryKey(taskId) {
     const id = String(taskId || '').trim();
     if (!id) return '';
-    const t = (ui.snap?.tasks || []).find(x => x.id === id);
-    const sid = String(t?.sessionId || '').trim();
-    return sid ? `${id}:${sid}` : id;
+    // Key stably by task/session ID so Orca reconnects or PTY sessionId rotations never lose input history
+    // while keeping each task session strictly isolated from every other session.
+    return id;
+  }
+
+  function backfillTermHistoryFromTaskSteps(taskId, st) {
+    if (!taskId || !st || st.backfilled || st.items.length > 0) return;
+    st.backfilled = true;
+    const t = (ui.snap?.tasks || []).find(x => x.id === taskId);
+    const steps = Array.isArray(t?.steps) ? t.steps : [];
+    if (!steps.length) return;
+    const recovered = [];
+    for (const step of steps) {
+      const kind = String(step?.kind || '').toUpperCase();
+      if (kind !== 'USER') continue;
+      const txt = String(step?.title || step?.raw || '').trim();
+      if (!txt) continue;
+      // Skip system-wrapped auto/dispatch mega prompts so ArrowUp recalls real human inputs.
+      if (txt.startsWith('[自动]') || txt.includes('【任务回写约束：硬禁写入】')) continue;
+      if (txt.length > TERM_HISTORY_MAX_ITEM_CHARS) continue;
+      if (recovered[recovered.length - 1] !== txt) recovered.push(txt);
+    }
+    if (recovered.length) {
+      st.items = recovered.slice(-TERM_HISTORY_MAX_ITEMS);
+      st.updatedAt = Date.now();
+      savePersistedTermHistory();
+    }
   }
 
   function getTermHistoryState(taskId) {
+    loadPersistedTermHistory();
     if (!ui.termHistoryBySession) ui.termHistoryBySession = Object.create(null);
     const key = getTermHistoryKey(taskId);
-    if (!key) return { items: [], idx: -1, draft: '' };
+    if (!key) return { items: [], idx: -1, draft: '', updatedAt: 0 };
     let st = ui.termHistoryBySession[key];
     if (!st) {
-      st = { items: [], idx: -1, draft: '' };
+      // Migrate any legacy "${taskId}:${sessionId}" entries into the stable per-session key.
+      const legacyPrefix = key + ':';
+      const merged = [];
+      for (const lk of Object.keys(ui.termHistoryBySession)) {
+        if (!lk.startsWith(legacyPrefix)) continue;
+        const lItems = ui.termHistoryBySession[lk]?.items;
+        if (Array.isArray(lItems)) {
+          for (const it of lItems) {
+            if (it && merged[merged.length - 1] !== it) merged.push(it);
+          }
+        }
+        delete ui.termHistoryBySession[lk];
+      }
+      st = { items: merged.slice(-TERM_HISTORY_MAX_ITEMS), idx: -1, draft: '', updatedAt: Date.now() };
       ui.termHistoryBySession[key] = st;
+      if (merged.length) savePersistedTermHistory();
+    }
+    if (!st.items.length) {
+      backfillTermHistoryFromTaskSteps(key, st);
     }
     return st;
   }
@@ -13115,10 +13199,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const txt = String(text || '');
     if (!txt.trim()) return;
     const st = getTermHistoryState(taskId);
-    if (st.items[st.items.length - 1] !== txt) st.items.push(txt);
-    if (st.items.length > 50) st.items.shift();
+    const trimmed = txt.slice(0, TERM_HISTORY_MAX_ITEM_CHARS);
+    if (st.items[st.items.length - 1] !== trimmed) st.items.push(trimmed);
+    if (st.items.length > TERM_HISTORY_MAX_ITEMS) st.items.shift();
     st.idx = -1;
     st.draft = '';
+    st.updatedAt = Date.now();
+    savePersistedTermHistory();
   }
 
   function resetTermHistoryCursor(taskId) {
@@ -18982,6 +19069,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       skipSelfAuthored: cr.skipSelfAuthored !== false,
       skipDraftOrWip: Boolean(cr.skipDraftOrWip),
       onlyAfterEnabled: cr.onlyAfterEnabled !== false,
+      alibabaP3cEnabled: cr.alibabaP3cEnabled !== false,
       lookbackHours: Number(cr.lookbackHours) || 24,
       protectedBranches: Array.isArray(cr.protectedBranches) ? cr.protectedBranches : ['main', 'master', 'release/prod', 'prod', 'production'],
       maxAutoPassLines: Number(cr.maxAutoPassLines) || 400,
@@ -32604,12 +32692,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             const hist = getTermHistoryState(tid);
             const pos = typeof e.target.selectionStart === 'number' ? e.target.selectionStart : 0;
             const onFirstLine = !e.target.value.slice(0, pos).includes('\n');
-            if (onFirstLine && hist.items.length && (!e.target.value || hist.idx >= 0)) {
+            const alreadyBrowsing = hist.idx >= 0 && e.target.value === (hist.items[hist.idx] || '');
+            if (hist.items.length && (alreadyBrowsing || (onFirstLine && (!e.target.value || hist.idx >= 0)))) {
               e.preventDefault();
               if (hist.idx < 0) hist.draft = e.target.value;
               hist.idx = Math.max(0, (hist.idx < 0 ? hist.items.length : hist.idx) - 1);
               e.target.value = hist.items[hist.idx] || '';
               autoGrowTextarea(e.target);
+              try { e.target.setSelectionRange(e.target.value.length, e.target.value.length); } catch {}
               ui._navigatingTermHist = true;
               try { e.target.dispatchEvent(new Event('input', { bubbles: true })); } finally { ui._navigatingTermHist = false; }
               return;
@@ -32625,12 +32715,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             const hist = getTermHistoryState(tid);
             const posEnd = typeof e.target.selectionEnd === 'number' ? e.target.selectionEnd : e.target.value.length;
             const onLastLine = !e.target.value.slice(posEnd).includes('\n');
-            if (onLastLine && hist.items.length && hist.idx >= 0) {
+            const alreadyBrowsing = hist.idx >= 0 && e.target.value === (hist.items[hist.idx] || '');
+            if (hist.items.length && hist.idx >= 0 && (alreadyBrowsing || onLastLine)) {
               e.preventDefault();
               hist.idx = Math.min(hist.items.length, hist.idx + 1);
               e.target.value = hist.idx >= hist.items.length ? (hist.draft || '') : (hist.items[hist.idx] || '');
               if (hist.idx >= hist.items.length) hist.idx = -1;
               autoGrowTextarea(e.target);
+              try { e.target.setSelectionRange(e.target.value.length, e.target.value.length); } catch {}
               ui._navigatingTermHist = true;
               try { e.target.dispatchEvent(new Event('input', { bubbles: true })); } finally { ui._navigatingTermHist = false; }
               return;

@@ -23,7 +23,7 @@ import { DiffCodeView } from '../components/AgentOutputView';
 import { usePreviewActions } from '../context/PreviewContext';
 import { resolvePeerHostName } from '../utils/dispatchHelpers';
 import { RADIUS, type ThemePalette } from '../theme';
-import type { CodeReviewFinding, CodeReviewItem, MobileSyncSpaceInfo, RepoEntry } from '../types';
+import type { CodeReviewFinding, CodeReviewItem, MobileSyncSpaceInfo, MobileTaskSummary, RepoEntry } from '../types';
 
 const MONO_FONT = Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' });
 
@@ -40,6 +40,7 @@ type ExtendedCodeReviewItem = CodeReviewItem & {
 interface CodeReviewDetailScreenProps {
   theme: ThemePalette;
   item: CodeReviewItem;
+  tasks?: MobileTaskSummary[];
   repos?: RepoEntry[];
   activeHostId?: string;
   syncSpace?: MobileSyncSpaceInfo | null;
@@ -49,10 +50,15 @@ interface CodeReviewDetailScreenProps {
   diffError?: string;
   loadingDiff: boolean;
   submitting: boolean;
+  generatingBrief?: boolean;
+  linkSaving?: boolean;
   onBack: () => void;
   onLoadDiff: () => void;
   onLoadFileDiff: (filePath: string) => Promise<string>;
   onSaveDraft: (itemId: string, summary: string, findings: CodeReviewFinding[]) => Promise<void>;
+  onGenerateBrief?: (reviewId: string) => Promise<void>;
+  onLinkTask?: (reviewId: string, taskId: string, workitemSerial: string) => Promise<CodeReviewItem | null>;
+  onOpenLinkedTask?: (taskId: string) => void;
   onRerun: (extraInstruction?: string) => Promise<void>;
   onStop: () => Promise<void>;
   onDismiss: () => Promise<void>;
@@ -317,6 +323,7 @@ function inspectPublishInfo(rawItem: CodeReviewItem, localFindings: CodeReviewFi
 export function CodeReviewDetailScreen({
   theme,
   item,
+  tasks = [],
   repos,
   activeHostId,
   syncSpace,
@@ -326,10 +333,15 @@ export function CodeReviewDetailScreen({
   diffError = '',
   loadingDiff,
   submitting,
+  generatingBrief = false,
+  linkSaving = false,
   onBack,
   onLoadDiff,
   onLoadFileDiff,
   onSaveDraft,
+  onGenerateBrief,
+  onLinkTask,
+  onOpenLinkedTask,
   onRerun,
   onStop,
   onDismiss,
@@ -348,7 +360,7 @@ export function CodeReviewDetailScreen({
       memberAliases || syncSpace?.memberAliases,
     );
   }, [item.reviewerHostId, activeHostId, syncSpace?.peers, syncSpace?.memberAliases, memberAliases]);
-  const [tab, setTab] = useState<'review' | 'diff' | 'history'>('review');
+  const [tab, setTab] = useState<'brief' | 'review' | 'diff' | 'history'>('brief');
   const [summary, setSummary] = useState(item.summary || '');
   const [summaryMode, setSummaryMode] = useState<'edit' | 'preview'>('edit');
   const [summaryFocused, setSummaryFocused] = useState(false);
@@ -356,6 +368,13 @@ export function CodeReviewDetailScreen({
   const [findings, setFindings] = useState<CodeReviewFinding[]>(item.findings || []);
   const [republishIds, setRepublishIds] = useState<Record<string, boolean>>({});
   const [descExpanded, setDescExpanded] = useState(false);
+  const [histBriefOpen, setHistBriefOpen] = useState<Record<string, boolean>>({});
+
+  // Link Task / Requirement BottomSheet
+  const [linkSheetOpen, setLinkSheetOpen] = useState(false);
+  const [linkSerialDraft, setLinkSerialDraft] = useState('');
+  const [linkTaskIdDraft, setLinkTaskIdDraft] = useState('');
+  const [linkTaskQuery, setLinkTaskQuery] = useState('');
 
   // Rerun / More / Finding editor bottom sheets
   const [rerunSheetOpen, setRerunSheetOpen] = useState(false);
@@ -426,7 +445,7 @@ export function CodeReviewDetailScreen({
       setFindingEditor(null);
       setRerunSheetOpen(false);
       setMoreSheetOpen(false);
-      setTab('review');
+      setTab('brief');
       return;
     }
     if (!dirtyRef.current) {
@@ -434,6 +453,11 @@ export function CodeReviewDetailScreen({
       setFindings(item.findings || []);
     }
   }, [item.id, item.updatedAt, item.status, item.summary, item.findings]);
+
+  useEffect(() => {
+    setLinkSheetOpen(false);
+    setHistBriefOpen({});
+  }, [item.id]);
 
   useEffect(() => {
     return () => {
@@ -449,6 +473,10 @@ export function CodeReviewDetailScreen({
 
   useEffect(() => {
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (linkSheetOpen) {
+        setLinkSheetOpen(false);
+        return true;
+      }
       if (findingEditor) {
         setFindingEditor(null);
         return true;
@@ -465,7 +493,7 @@ export function CodeReviewDetailScreen({
       return true;
     });
     return () => sub.remove();
-  }, [onBack, findingEditor, rerunSheetOpen, moreSheetOpen]);
+  }, [onBack, linkSheetOpen, findingEditor, rerunSheetOpen, moreSheetOpen]);
 
   const scheduleDraftSave = (nextSummary: string, nextFindings: CodeReviewFinding[]) => {
     const capturedId = item.id;
@@ -617,17 +645,136 @@ export function CodeReviewDetailScreen({
     }
   };
 
+  const changedFileLookup = useMemo(() => {
+    const byFull = new Map<string, string>();
+    const byBase = new Map<string, string>();
+    const byStem = new Map<string, string | null>();
+    const normList: Array<{ low: string; path: string }> = [];
+    const genericStems = new Set([
+      'index', 'main', 'init', 'test', 'spec', 'util', 'utils', 'types',
+      'style', 'styles', 'config', 'model', 'models', 'service', 'readme', 'application', 'package',
+    ]);
+    for (const f of files) {
+      const p = String(f?.path || '').trim();
+      if (!p) continue;
+      const norm = p.replace(/\\/g, '/').replace(/^\/+/, '');
+      const low = norm.toLowerCase();
+      byFull.set(low, p);
+      normList.push({ low, path: p });
+      const base = low.split('/').pop() || '';
+      if (base && !byBase.has(base)) byBase.set(base, p);
+      if (base) {
+        const dot = base.lastIndexOf('.');
+        if (dot > 0) {
+          const stem = base.slice(0, dot);
+          if (stem.length >= 4 && !genericStems.has(stem)) {
+            if (!byStem.has(stem)) byStem.set(stem, p);
+            else if (byStem.get(stem) !== p) byStem.set(stem, null);
+          }
+        }
+      }
+    }
+    return { byFull, byBase, byStem, normList };
+  }, [files]);
+
+  const resolveChangedFileRef = useMemo(() => {
+    return (rawRef: string): string | null => {
+      if (files.length === 0) return null;
+      let clean = String(rawRef || '').trim().replace(/^['"`]|['"`]$/g, '');
+      clean = clean.replace(/:(\d+)(?:-\d+)?$/, '').replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+      if (!clean || clean.length > 260) return null;
+      const low = clean.toLowerCase();
+      const { byFull, byBase, byStem, normList } = changedFileLookup;
+      const fullHit = byFull.get(low);
+      if (fullHit) return fullHit;
+      if (low.includes('/')) {
+        const suffixHit = normList.find(x => x.low.endsWith('/' + low));
+        if (suffixHit) return suffixHit.path;
+      }
+      const baseHit = byBase.get(low.split('/').pop() || '');
+      if (baseHit) return baseHit;
+      if (!clean.includes('/')) {
+        const noCall = clean.replace(/\([^)]*\)$/, '');
+        const symM = noCall.match(/^([A-Za-z_][A-Za-z0-9_]{3,})(?:[.#][A-Za-z0-9_$]+)?$/);
+        if (symM) {
+          const stemHit = byStem.get(symM[1].toLowerCase());
+          if (stemHit) return stemHit;
+        }
+      }
+      return null;
+    };
+  }, [files.length, changedFileLookup]);
+
+  const handleMarkdownFilePress = (fileRef: string): boolean => {
+    const matched = resolveChangedFileRef(fileRef);
+    if (!matched) return false;
+    Haptics.selectionAsync().catch(() => {});
+    setTab('diff');
+    void loadSingleFile(matched);
+    return true;
+  };
+
+  const handleLinkedRequirementPress = async () => {
+    Haptics.selectionAsync().catch(() => {});
+    if (item.linkedTaskId && onOpenLinkedTask) {
+      onOpenLinkedTask(item.linkedTaskId);
+      return;
+    }
+    const url = String(item.linkedWorkitemUrl || '').trim();
+    if (url) {
+      void Linking.openURL(url).catch(() => Alert.alert('打开失败', '无法打开云效原单链接'));
+      return;
+    }
+    if (item.linkedWorkitemSerial && onLinkTask && online && !linkSaving) {
+      const updated = await onLinkTask(item.id, '', item.linkedWorkitemSerial);
+      if (!updated) return;
+      if (updated.linkedTaskId && onOpenLinkedTask) {
+        onOpenLinkedTask(updated.linkedTaskId);
+      } else if (updated.linkedWorkitemUrl) {
+        void Linking.openURL(updated.linkedWorkitemUrl).catch(() => Alert.alert('打开失败', '无法打开云效原单链接'));
+      } else {
+        Alert.alert('未找到链接', `未在云效或本地任务中找到 ${item.linkedWorkitemSerial} 的链接`);
+      }
+    }
+  };
+
+  const openLinkEditor = () => {
+    Haptics.selectionAsync().catch(() => {});
+    setLinkSerialDraft(item.linkedWorkitemSerial || '');
+    setLinkTaskIdDraft(item.linkedTaskId || '');
+    setLinkTaskQuery('');
+    setLinkSheetOpen(true);
+  };
+
+  const filteredLinkTasks = useMemo(() => {
+    const q = linkTaskQuery.trim().toLowerCase();
+    return [...tasks]
+      .filter(t => t && t.status !== 'cancelled')
+      .filter(t => {
+        if (!q) return true;
+        return (
+          (t.title || '').toLowerCase().includes(q) ||
+          (t.sourceLabel || '').toLowerCase().includes(q) ||
+          (t.repoName || '').toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => {
+        const rank = (st?: string) => (st === 'running' || st === 'review' || st === 'needs_me' || st === 'paused' ? 0 : st === 'inbox' ? 1 : 2);
+        const ra = rank(a.status);
+        const rb = rank(b.status);
+        if (ra !== rb) return ra - rb;
+        return Date.parse(b.updatedAt || '') - Date.parse(a.updatedAt || '');
+      })
+      .slice(0, 30);
+  }, [tasks, linkTaskQuery]);
+
   const jumpToFindingFile = (filePath: string) => {
     if (!filePath) return;
     Haptics.selectionAsync().catch(() => {});
-    const norm = filePath.trim().replace(/\\/g, '/').replace(/^\.?\//, '');
-    const matched = files.find(f => {
-      const fp = f.path.replace(/\\/g, '/').replace(/^\.?\//, '');
-      return fp === norm || fp.endsWith(`/${norm}`) || norm.endsWith(`/${fp}`);
-    });
+    const matched = resolveChangedFileRef(filePath);
     if (matched) {
       setTab('diff');
-      void loadSingleFile(matched.path);
+      void loadSingleFile(matched);
       return;
     }
     const fileName = filePath.split(/[\\/]/).pop() || filePath;
@@ -983,6 +1130,21 @@ export function CodeReviewDetailScreen({
             <Pressable
               style={[
                 styles.segBtn,
+                tab === 'brief' && {
+                  backgroundColor: theme.accentSoft,
+                  borderColor: theme.accentBorder,
+                  borderWidth: StyleSheet.hairlineWidth,
+                },
+              ]}
+              onPress={() => setTab('brief')}
+            >
+              <Text style={{ color: tab === 'brief' ? theme.accent : theme.text2, fontWeight: '700', fontSize: 12 }}>
+                改动解读
+              </Text>
+            </Pressable>
+            <Pressable
+              style={[
+                styles.segBtn,
                 tab === 'review' && {
                   backgroundColor: theme.accentSoft,
                   borderColor: theme.accentBorder,
@@ -991,8 +1153,8 @@ export function CodeReviewDetailScreen({
               ]}
               onPress={() => setTab('review')}
             >
-              <Text style={{ color: tab === 'review' ? theme.accent : theme.text2, fontWeight: '700', fontSize: 12.5 }}>
-                评审意见 ({findings.length})
+              <Text style={{ color: tab === 'review' ? theme.accent : theme.text2, fontWeight: '700', fontSize: 12 }}>
+                意见{findings.length ? ` (${findings.length})` : ''}
               </Text>
             </Pressable>
             <Pressable
@@ -1006,8 +1168,8 @@ export function CodeReviewDetailScreen({
               ]}
               onPress={openDiff}
             >
-              <Text style={{ color: tab === 'diff' ? theme.accent : theme.text2, fontWeight: '700', fontSize: 12.5 }}>
-                变更 Diff ({item.changedFiles || 0})
+              <Text style={{ color: tab === 'diff' ? theme.accent : theme.text2, fontWeight: '700', fontSize: 12 }}>
+                Diff{item.changedFiles ? ` (${item.changedFiles})` : ''}
               </Text>
             </Pressable>
             <Pressable
@@ -1021,8 +1183,8 @@ export function CodeReviewDetailScreen({
               ]}
               onPress={() => setTab('history')}
             >
-              <Text style={{ color: tab === 'history' ? theme.accent : theme.text2, fontWeight: '700', fontSize: 12.5 }}>
-                历史 ({historyList.length})
+              <Text style={{ color: tab === 'history' ? theme.accent : theme.text2, fontWeight: '700', fontSize: 12 }}>
+                历史{historyList.length ? ` (${historyList.length})` : ''}
               </Text>
             </Pressable>
           </View>
@@ -1293,7 +1455,213 @@ export function CodeReviewDetailScreen({
           </GlassSurface>
         ) : null}
 
-        {tab === 'diff' ? (
+        {tab === 'brief' ? (
+          <>
+            {/* Linked Requirement / Task Card */}
+            <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
+              <View style={styles.cardInner}>
+                {item.linkedWorkitemSerial || item.linkedWorkitemTitle || item.linkedTaskId ? (
+                  <>
+                    <View style={styles.linkedTopRow}>
+                      <Text style={[styles.secLbl, { color: theme.text3 }]}>关联需求</Text>
+                      {item.linkedWorkitemSerial ? (
+                        <Pressable
+                          onPress={() => void handleLinkedRequirementPress()}
+                          disabled={linkSaving}
+                          hitSlop={6}
+                          style={[
+                            styles.linkedSerialChip,
+                            { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder },
+                          ]}
+                        >
+                          <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '700', fontFamily: MONO_FONT }}>
+                            {item.linkedWorkitemSerial}
+                          </Text>
+                          {linkSaving ? (
+                            <ActivityIndicator size={10} color={theme.accent} />
+                          ) : (
+                            <Ionicons
+                              name={item.linkedTaskId ? 'arrow-forward-outline' : 'open-outline'}
+                              size={11}
+                              color={theme.accent}
+                            />
+                          )}
+                        </Pressable>
+                      ) : null}
+                      <View style={{ flex: 1 }} />
+                      {online && onLinkTask && (
+                        <Pressable onPress={openLinkEditor} hitSlop={8}>
+                          <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>更改</Text>
+                        </Pressable>
+                      )}
+                    </View>
+                    {item.linkedWorkitemTitle &&
+                    item.linkedWorkitemTitle.trim().toUpperCase() !== (item.linkedWorkitemSerial || '').trim().toUpperCase() ? (
+                      <Pressable onPress={() => void handleLinkedRequirementPress()} hitSlop={4}>
+                        <Text style={[styles.linkedTitleText, { color: theme.text1 }]} selectable>
+                          {item.linkedWorkitemTitle}
+                        </Text>
+                      </Pressable>
+                    ) : null}
+                    {item.linkedWorkitemSummary ? (
+                      <Text style={{ color: theme.text3, fontSize: 12, lineHeight: 18 }} numberOfLines={3} selectable>
+                        {cleanDescriptionPreview(item.linkedWorkitemSummary)}
+                      </Text>
+                    ) : null}
+                  </>
+                ) : (
+                  <View style={styles.linkedTopRow}>
+                    <Text style={[styles.secLbl, { color: theme.text3 }]}>关联需求</Text>
+                    <Text style={{ color: theme.text3, fontSize: 12, flex: 1 }}>未匹配到需求单号或任务</Text>
+                    {online && onLinkTask && (
+                      <Pressable
+                        onPress={openLinkEditor}
+                        hitSlop={8}
+                        style={[styles.miniModePill, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}
+                      >
+                        <Ionicons name="link-outline" size={12} color={theme.accent} />
+                        <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '700' }}>关联</Text>
+                      </Pressable>
+                    )}
+                  </View>
+                )}
+              </View>
+            </GlassSurface>
+
+            {/* Change Brief Card */}
+            <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
+              <View style={styles.cardInner}>
+                <View style={styles.summaryHeader}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7 }}>
+                    <Text style={[styles.secLbl, { color: theme.text2 }]}>改动解读</Text>
+                    {(extItem.reviewRound || 0) > 0 && (
+                      <View style={[styles.miniBadge, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+                        <Text style={{ color: theme.text3, fontSize: 10.5, fontWeight: '600' }}>
+                          第 {extItem.reviewRound} 轮
+                        </Text>
+                      </View>
+                    )}
+                    {generatingBrief && (
+                      <View style={[styles.miniBadge, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}>
+                        <ActivityIndicator size={9} color={theme.accent} />
+                        <Text style={{ color: theme.accent, fontSize: 10.5, fontWeight: '700' }}>生成中</Text>
+                      </View>
+                    )}
+                  </View>
+                  {!isWorking && online && onGenerateBrief && Boolean((item.changeBrief || '').trim()) && (
+                    <Pressable
+                      disabled={generatingBrief}
+                      onPress={() => {
+                        Haptics.selectionAsync().catch(() => {});
+                        void onGenerateBrief(item.id);
+                      }}
+                      hitSlop={6}
+                      style={[
+                        styles.miniModePill,
+                        {
+                          backgroundColor: theme.sub,
+                          borderColor: theme.border,
+                          opacity: generatingBrief ? 0.55 : 1,
+                        },
+                      ]}
+                    >
+                      <Ionicons name="sparkles-outline" size={12} color={theme.accent} />
+                      <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '700' }}>
+                        {generatingBrief ? '生成中…' : '重新生成'}
+                      </Text>
+                    </Pressable>
+                  )}
+                </View>
+
+                {(isWorking || generatingBrief) && !(item.changeBrief || '').trim() ? (
+                  <View style={[styles.stateCard, { paddingVertical: 18 }]}>
+                    <ActivityIndicator size="small" color={theme.accent} />
+                    <Text style={{ color: theme.text3, fontSize: 12.5 }}>
+                      正在结合改动代码与关联需求生成改动解读…
+                    </Text>
+                  </View>
+                ) : (item.changeBrief || '').trim() ? (
+                  <MarkdownView
+                    theme={theme}
+                    content={item.changeBrief}
+                    baseDir={matchedRepoPath}
+                    onFilePress={handleMarkdownFilePress}
+                    resolveCodeFileRef={resolveChangedFileRef}
+                  />
+                ) : (
+                  <View style={styles.briefEmptyRow}>
+                    <Text style={{ color: theme.text3, fontSize: 12.5, flex: 1 }}>当前记录尚无改动解读</Text>
+                    {!isWorking && online && onGenerateBrief && (
+                      <GlassButton
+                        theme={theme}
+                        variant="primary"
+                        size="sm"
+                        icon="sparkles-outline"
+                        label={generatingBrief ? '生成中…' : '生成改动解读'}
+                        disabled={generatingBrief}
+                        onPress={() => {
+                          Haptics.selectionAsync().catch(() => {});
+                          void onGenerateBrief(item.id);
+                        }}
+                      />
+                    )}
+                  </View>
+                )}
+              </View>
+            </GlassSurface>
+
+            {/* Collapsible Compact MR Description Accordion */}
+            {item.description && item.description.trim() ? (
+              <GlassSurface theme={theme} blur={false} radius={RADIUS.md}>
+                <Pressable
+                  onPress={() => {
+                    Haptics.selectionAsync().catch(() => {});
+                    setDescExpanded(v => !v);
+                  }}
+                  style={styles.descHeaderRow}
+                >
+                  <View style={[styles.descTag, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+                    <Text style={{ color: theme.text3, fontSize: 11, fontWeight: '700' }}>MR 说明</Text>
+                  </View>
+                  {!descExpanded ? (
+                    <Text
+                      style={[styles.descPreviewText, { color: theme.text2 }]}
+                      numberOfLines={1}
+                      ellipsizeMode="tail"
+                      selectable
+                    >
+                      {cleanedDescPreview || '查看完整说明'}
+                    </Text>
+                  ) : (
+                    <View style={{ flex: 1 }} />
+                  )}
+                  <View style={styles.descToggle}>
+                    <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>
+                      {descExpanded ? '收起' : '展开'}
+                    </Text>
+                    <Ionicons
+                      name={descExpanded ? 'chevron-up' : 'chevron-down'}
+                      size={13.5}
+                      color={theme.accent}
+                    />
+                  </View>
+                </Pressable>
+                {descExpanded && (
+                  <View style={[styles.descBody, { borderTopColor: theme.border }]}>
+                    <MarkdownView
+                      theme={theme}
+                      content={item.description}
+                      compact
+                      baseDir={matchedRepoPath}
+                      onFilePress={handleMarkdownFilePress}
+                      resolveCodeFileRef={resolveChangedFileRef}
+                    />
+                  </View>
+                )}
+              </GlassSurface>
+            ) : null}
+          </>
+        ) : tab === 'diff' ? (
           files.length > 0 ? (
             <View style={{ gap: 10 }}>
               <ScrollView
@@ -1534,7 +1902,48 @@ export function CodeReviewDetailScreen({
                       {subLbl && hTime ? (
                         <Text style={{ color: theme.text3, fontSize: 11 }} selectable>{hTime}</Text>
                       ) : null}
-                      {h.summary ? <MarkdownView theme={theme} content={h.summary} compact baseDir={matchedRepoPath} /> : null}
+                      {h.summary ? (
+                        <MarkdownView
+                          theme={theme}
+                          content={h.summary}
+                          compact
+                          baseDir={matchedRepoPath}
+                          onFilePress={handleMarkdownFilePress}
+                          resolveCodeFileRef={resolveChangedFileRef}
+                        />
+                      ) : null}
+                      {h.changeBrief ? (
+                        <View style={{ gap: 8 }}>
+                          <Pressable
+                            onPress={() => {
+                              const k = `${item.id}:${h.round}`;
+                              setHistBriefOpen(prev => ({ ...prev, [k]: !prev[k] }));
+                            }}
+                            style={{ flexDirection: 'row', alignItems: 'center', gap: 4, alignSelf: 'flex-start' }}
+                          >
+                            <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>
+                              {histBriefOpen[`${item.id}:${h.round}`] ? '收起该轮改动解读' : '查看该轮改动解读'}
+                            </Text>
+                            <Ionicons
+                              name={histBriefOpen[`${item.id}:${h.round}`] ? 'chevron-up' : 'chevron-down'}
+                              size={13}
+                              color={theme.accent}
+                            />
+                          </Pressable>
+                          {histBriefOpen[`${item.id}:${h.round}`] && (
+                            <View style={[styles.histBriefBox, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+                              <MarkdownView
+                                theme={theme}
+                                content={h.changeBrief}
+                                compact
+                                baseDir={matchedRepoPath}
+                                onFilePress={handleMarkdownFilePress}
+                                resolveCodeFileRef={resolveChangedFileRef}
+                              />
+                            </View>
+                          )}
+                        </View>
+                      ) : null}
                     </View>
                   </GlassSurface>
                 );
@@ -1650,7 +2059,13 @@ export function CodeReviewDetailScreen({
                   />
                 ) : summary.trim() ? (
                   <View style={[styles.summaryPreviewBox, { backgroundColor: theme.sub, borderColor: theme.border }]}>
-                    <MarkdownView theme={theme} content={summary} baseDir={matchedRepoPath} />
+                    <MarkdownView
+                      theme={theme}
+                      content={summary}
+                      baseDir={matchedRepoPath}
+                      onFilePress={handleMarkdownFilePress}
+                      resolveCodeFileRef={resolveChangedFileRef}
+                    />
                   </View>
                 ) : (
                   <Text style={{ color: theme.text3, fontSize: 13 }} selectable>
@@ -1990,7 +2405,14 @@ export function CodeReviewDetailScreen({
                           {/* Layer 4: Description & Distinct Suggestion Callout */}
                           {f.detail && f.detail !== f.title ? (
                             <View style={{ paddingTop: 1 }}>
-                              <MarkdownView theme={theme} content={f.detail} compact baseDir={matchedRepoPath} />
+                              <MarkdownView
+                                theme={theme}
+                                content={f.detail}
+                                compact
+                                baseDir={matchedRepoPath}
+                                onFilePress={handleMarkdownFilePress}
+                                resolveCodeFileRef={resolveChangedFileRef}
+                              />
                             </View>
                           ) : null}
 
@@ -2011,7 +2433,14 @@ export function CodeReviewDetailScreen({
                                   建议改法
                                 </Text>
                               </View>
-                              <MarkdownView theme={theme} content={f.suggestion} compact baseDir={matchedRepoPath} />
+                              <MarkdownView
+                                theme={theme}
+                                content={f.suggestion}
+                                compact
+                                baseDir={matchedRepoPath}
+                                onFilePress={handleMarkdownFilePress}
+                                resolveCodeFileRef={resolveChangedFileRef}
+                              />
                             </View>
                           ) : null}
 
@@ -2141,6 +2570,104 @@ export function CodeReviewDetailScreen({
           </GlassSurface>
         </View>
       )}
+
+      {/* Link Task / Requirement BottomSheet */}
+      <BottomSheet
+        visible={linkSheetOpen}
+        title="关联任务 / 需求"
+        theme={theme}
+        onClose={() => setLinkSheetOpen(false)}
+      >
+        <View style={{ gap: 10, paddingBottom: 10 }}>
+          <TextInput
+            style={[styles.sheetInput, { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 }]}
+            value={linkSerialDraft}
+            onChangeText={setLinkSerialDraft}
+            placeholder="输入云效单号（如 WTFP-2041）"
+            placeholderTextColor={theme.text3}
+            autoCapitalize="characters"
+          />
+          {tasks.length > 0 && (
+            <>
+              <TextInput
+                style={[styles.sheetInput, { backgroundColor: theme.sub, borderColor: theme.border, color: theme.text1 }]}
+                value={linkTaskQuery}
+                onChangeText={setLinkTaskQuery}
+                placeholder="搜索本地星舵任务（可选）"
+                placeholderTextColor={theme.text3}
+              />
+              <ScrollView
+                style={{ maxHeight: 200 }}
+                keyboardShouldPersistTaps="handled"
+                showsVerticalScrollIndicator={false}
+                contentContainerStyle={{ gap: 6 }}
+              >
+                {filteredLinkTasks.map(tk => {
+                  const selected = linkTaskIdDraft === tk.id;
+                  return (
+                    <Pressable
+                      key={tk.id}
+                      onPress={() => {
+                        Haptics.selectionAsync().catch(() => {});
+                        setLinkTaskIdDraft(selected ? '' : tk.id);
+                      }}
+                      style={[
+                        styles.linkTaskOption,
+                        {
+                          backgroundColor: selected ? theme.accentSoft : theme.sub,
+                          borderColor: selected ? theme.accentBorder : theme.border,
+                        },
+                      ]}
+                    >
+                      <Ionicons
+                        name={selected ? 'checkmark-circle' : 'ellipse-outline'}
+                        size={16}
+                        color={selected ? theme.accent : theme.text3}
+                      />
+                      <Text
+                        style={{ color: selected ? theme.accent : theme.text1, fontSize: 12.5, fontWeight: selected ? '700' : '500', flex: 1 }}
+                        numberOfLines={1}
+                      >
+                        {tk.sourceLabel ? `[${tk.sourceLabel}] ` : ''}
+                        {tk.title}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+            </>
+          )}
+          <View style={{ flexDirection: 'row', gap: 8, marginTop: 2 }}>
+            {(item.linkedTaskId || item.linkedWorkitemSerial) && onLinkTask ? (
+              <GlassButton
+                theme={theme}
+                variant="glass"
+                size="md"
+                label="取消关联"
+                disabled={linkSaving}
+                onPress={async () => {
+                  const res = await onLinkTask(item.id, '', '');
+                  if (res !== null) setLinkSheetOpen(false);
+                }}
+                style={{ flex: 0.8 }}
+              />
+            ) : null}
+            <GlassButton
+              theme={theme}
+              variant="primary"
+              size="md"
+              label={linkSaving ? '保存中…' : '保存关联'}
+              disabled={linkSaving || !onLinkTask}
+              onPress={async () => {
+                if (!onLinkTask) return;
+                const res = await onLinkTask(item.id, linkTaskIdDraft.trim(), linkSerialDraft.trim());
+                if (res !== null) setLinkSheetOpen(false);
+              }}
+              style={{ flex: 1 }}
+            />
+          </View>
+        </View>
+      </BottomSheet>
 
       {/* Rerun with optional extra instruction */}
       <BottomSheet
@@ -2817,6 +3344,46 @@ const styles = StyleSheet.create({
   sevChoice: {
     flex: 1,
     alignItems: 'center',
+    paddingVertical: 9,
+    borderRadius: RADIUS.md,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  linkedTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    flexWrap: 'wrap',
+  },
+  linkedSerialChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 3.5,
+    borderRadius: RADIUS.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  linkedTitleText: {
+    fontSize: 13.5,
+    fontWeight: '700',
+    lineHeight: 19,
+  },
+  briefEmptyRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  histBriefBox: {
+    padding: 11,
+    borderRadius: RADIUS.md,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  linkTaskOption: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 10,
     paddingVertical: 9,
     borderRadius: RADIUS.md,
     borderWidth: StyleSheet.hairlineWidth,
