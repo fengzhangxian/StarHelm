@@ -27,6 +27,8 @@
     loading: false,
     loadPromise: null,
     lastLoadedAt: 0,
+    lastMutationAt: 0,
+    pointerDownInPanel: false,
     itemsVersion: 0,
     loadReqVersion: 0,
     syncing: false,
@@ -48,10 +50,14 @@
     asideW: loadCrSplitWidth('aside'),
     treeW: loadCrSplitWidth('tree'),
     summaryEditing: {}, // id -> bool
-    detailTab: 'review', // review | diff | history
+    detailTab: 'brief', // brief | review | diff | history
     commentFormatOverride: {}, // id -> inline_and_summary | global_only
     mrDescExpanded: {}, // id -> bool
     histCollapsed: {}, // `${item.id}:${round}` -> bool (default expanded so issues are immediately visible)
+    histBriefOpen: {}, // `${item.id}:${round}` -> bool
+    linkEditOpenId: '',
+    linkSaving: false,
+    briefGeneratingId: '',
     triggerOpen: false,
     triggerInput: '',
     triggering: false,
@@ -523,6 +529,7 @@
 
   function commitItemsFromMutation(items) {
     S.itemsVersion++;
+    S.lastMutationAt = Date.now();
     S.items = mergeItemsPreservingDrafts(items);
   }
 
@@ -605,7 +612,7 @@
       if (res?.item?.id) S.selectedId = res.item.id;
       S.triggerOpen = false;
       S.triggerInput = '';
-      S.detailTab = 'review';
+      S.detailTab = 'brief';
       core.toast?.(`已加入评审队列：${res?.item?.displayTitle || raw}`);
       rerenderIfActive(true);
     } catch (err) {
@@ -1306,6 +1313,188 @@
       </div>`;
   }
 
+  function linkifyBriefFileRefs(html, item) {
+    if (!html || !Array.isArray(item?.files) || !item.files.length) return html;
+    const byFull = new Map();
+    const byBase = new Map();
+    const normList = [];
+    for (const f of item.files) {
+      const p = String(f?.path || '').trim();
+      if (!p) continue;
+      const norm = p.replace(/\\/g, '/').replace(/^\/+/, '');
+      const low = norm.toLowerCase();
+      byFull.set(low, p);
+      normList.push({ low, path: p });
+      const base = low.split('/').pop();
+      if (base && !byBase.has(base)) byBase.set(base, p);
+    }
+    const matchChangedFile = rawRef => {
+      let clean = String(rawRef || '').trim().replace(/^['"`]|['"`]$/g, '');
+      let line = 0;
+      const lnM = clean.match(/:(\d+)(?:-\d+)?$/);
+      if (lnM) {
+        line = Number(lnM[1]) || 0;
+        clean = clean.slice(0, lnM.index);
+      }
+      clean = clean.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+      if (!clean || clean.length > 260) return null;
+      const low = clean.toLowerCase();
+      let matched = byFull.get(low);
+      if (!matched && low.includes('/')) {
+        const hit = normList.find(x => x.low.endsWith('/' + low));
+        if (hit) matched = hit.path;
+      }
+      if (!matched) matched = byBase.get(low.split('/').pop());
+      return matched ? { path: matched, line } : null;
+    };
+
+    // 1. Rewrite renderMarkdown()'s `.md-file-pill[data-open-local-file]` for MR changed files
+    // so clicking jumps straight to the remote Git Diff tab instead of trying to open a local file!
+    let out = html.replace(/<button\b([^>]*\bdata-open-local-file="([^"]+)"[^>]*)>([\s\S]*?)<\/button>/g, (full, attrs, rawPath, inner) => {
+      const decoded = rawPath.replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>');
+      const hit = matchChangedFile(decoded);
+      if (!hit) return full;
+      const lineAttr = hit.line > 0 ? ` data-cr-jump-line="${hit.line}"` : '';
+      const tip = `点击查看 ${hit.path}${hit.line > 0 ? ':' + hit.line : ''} 的变更 Diff`;
+      return `<button type="button" class="md-file-pill cr-brief-file-link" data-cr-jump-file="${esc(hit.path)}"${lineAttr} title="${esc(tip)}">${inner}</button>`;
+    });
+
+    // 2. Also linkify any plain <code>filename</code> references that match MR changed files.
+    out = out.replace(/<code(?:\s+class="([^"]*)")?>([^<]+)<\/code>/g, (full, cls, rawTxt) => {
+      const txt = String(rawTxt || '').trim();
+      if (!txt || txt.length > 220 || /\s/.test(txt)) return full;
+      const hit = matchChangedFile(txt);
+      if (!hit) return full;
+      const lineAttr = hit.line > 0 ? ` data-cr-jump-line="${hit.line}"` : '';
+      const tip = `点击查看 ${hit.path}${hit.line > 0 ? ':' + hit.line : ''} 的变更 Diff`;
+      return `<button type="button" class="cr-brief-file-link" data-cr-jump-file="${esc(hit.path)}"${lineAttr} title="${esc(tip)}"><code>${rawTxt}</code></button>`;
+    });
+    return out;
+  }
+
+  function renderLinkedTaskCardHTML(item) {
+    const core = C();
+    const hasLink = Boolean(item.linkedWorkitemSerial || item.linkedWorkitemTitle || item.linkedTaskId);
+    const isEditing = S.linkEditOpenId === item.id;
+    const tasks = Array.isArray(core?.ui?.snap?.tasks) ? core.ui.snap.tasks : [];
+    const sortedTasks = isEditing
+      ? [...tasks]
+        .filter(t => t && t.st !== 'cancelled')
+        .sort((a, b) => {
+          const rank = st => (st === 'running' || st === 'review' || st === 'needs_me' || st === 'paused' ? 0 : (st === 'inbox' ? 1 : 2));
+          const ra = rank(a.st), rb = rank(b.st);
+          if (ra !== rb) return ra - rb;
+          return Date.parse(b.updatedAt || '') - Date.parse(a.updatedAt || '');
+        })
+        .slice(0, 80)
+      : [];
+
+    const editorHtml = isEditing ? `
+      <div class="cr-link-editor">
+        <div class="cr-link-editor-row">
+          <select class="native-sel cr-link-sel" id="crLinkTaskSel">
+            <option value="">选择本地星舵任务（可选）</option>
+            ${sortedTasks.map(tk => {
+              const fieldSer = Array.isArray(tk.fields) ? (tk.fields.find(f => /^(?:serialnumber|单号|工作项编号|编号)$/i.test(String(f?.k || '').trim()))?.v || '') : '';
+              const ser = tk.externalId || fieldSer || '';
+              const lbl = `${ser ? `[${ser}] ` : ''}${tk.title || tk.id}`;
+              return `<option value="${esc(tk.id)}"${item.linkedTaskId === tk.id ? ' selected' : ''}>${esc(lbl)}</option>`;
+            }).join('')}
+          </select>
+          <input type="text" class="native-input cr-link-serial-inp" id="crLinkSerialInp" value="${esc(item.linkedWorkitemSerial || '')}" placeholder="或输入云效单号（如 WTFP-1987）" />
+        </div>
+        <div class="cr-link-editor-acts">
+          <button type="button" class="btn primary sm-mini-btn" data-cr-save-link="${esc(item.id)}"${S.linkSaving ? ' disabled' : ''}>${S.linkSaving ? '保存中…' : '保存关联'}</button>
+          ${hasLink ? `<button type="button" class="btn sm-mini-btn" data-cr-clear-link="${esc(item.id)}"${S.linkSaving ? ' disabled' : ''}>取消关联</button>` : ''}
+          <button type="button" class="btn sm-mini-btn" data-cr-cancel-link="1">关闭</button>
+        </div>
+      </div>` : '';
+
+    if (!hasLink) {
+      return `
+        <div class="cr-linked-card is-empty">
+          <div class="cr-linked-top">
+            <span class="cr-linked-lbl">关联任务 / 需求</span>
+            <span class="cr-muted">未匹配到需求单号或本地任务</span>
+            <div class="cr-linked-acts">
+              <button type="button" class="cr-link-btn" data-cr-toggle-link-edit="${esc(item.id)}">${isEditing ? '收起' : '+ 手动关联'}</button>
+            </div>
+          </div>
+          ${editorHtml}
+        </div>`;
+    }
+
+    const linkedTitle = String(item.linkedWorkitemTitle || '').trim();
+    const linkedSerial = String(item.linkedWorkitemSerial || '').trim();
+    const linkedUrl = String(item.linkedWorkitemUrl || item.linkedWorkitemURL || '').trim();
+    const linkedSummary = stripMdPreview(item.linkedWorkitemSummary || '');
+    const showDistinctTitle = Boolean(linkedTitle && linkedTitle.toUpperCase() !== linkedSerial.toUpperCase());
+    const jumpTip = item.linkedTaskId
+      ? '点击跳转到本地星舵任务'
+      : (linkedUrl ? '点击打开云效原单' : '点击解析并跳转到关联需求');
+    return `
+      <div class="cr-linked-card">
+        <div class="cr-linked-top">
+          <span class="cr-linked-lbl">关联需求</span>
+          ${linkedSerial ? `<button type="button" class="cr-mono-chip cr-linked-serial cr-linked-jump" data-cr-jump-linked="${esc(item.id)}" title="${esc(jumpTip)}">${esc(linkedSerial)}${!item.linkedTaskId ? ' ↗' : ''}</button>` : ''}
+          ${showDistinctTitle
+            ? `<button type="button" class="cr-linked-title cr-linked-jump-txt" data-cr-jump-linked="${esc(item.id)}" title="${esc(linkedTitle)} · ${esc(jumpTip)}">${esc(linkedTitle)}</button>`
+            : (!linkedSerial ? `<button type="button" class="cr-linked-title cr-linked-jump-txt" data-cr-jump-linked="${esc(item.id)}" title="${esc(jumpTip)}">已关联任务</button>` : '')}
+          <div class="cr-linked-acts">
+            ${item.linkedTaskId ? `<button type="button" class="cr-link-btn" data-cr-open-linked-task="${esc(item.linkedTaskId)}">打开任务</button>` : ''}
+            ${linkedUrl ? `<button type="button" class="cr-link-btn" data-cr-open-url="${esc(linkedUrl)}">原单 ↗</button>` : ''}
+            <button type="button" class="cr-link-btn" data-cr-toggle-link-edit="${esc(item.id)}">${isEditing ? '收起' : '更改'}</button>
+          </div>
+        </div>
+        ${linkedSummary ? `<div class="cr-linked-summary">${esc(linkedSummary)}</div>` : ''}
+        ${editorHtml}
+      </div>`;
+  }
+
+  function renderChangeBriefHTML(item, isWorking, mrDescHtml) {
+    const linkedHtml = renderLinkedTaskCardHTML(item);
+    const briefRaw = String(item.changeBrief || '').trim();
+    const isGenBrief = S.briefGeneratingId === item.id;
+    let bodyHtml = '';
+    if ((isWorking || isGenBrief) && !briefRaw) {
+      bodyHtml = `
+        <div class="cr-brief-card is-loading">
+          <div class="cr-brief-hd">
+            <span class="cr-section-lbl">改动解读</span>
+            <span class="cr-pill is-accent"><span class="cr-spin-dot"></span>生成中</span>
+          </div>
+          <div class="cr-summary-placeholder">正在结合改动代码与关联需求生成改动解读…</div>
+        </div>`;
+    } else if (briefRaw) {
+      const rendered = linkifyBriefFileRefs(renderMdSafe(briefRaw), item);
+      bodyHtml = `
+        <div class="cr-brief-card">
+          <div class="cr-brief-hd">
+            <span class="cr-section-lbl">改动解读</span>
+            ${item.reviewRound > 0 ? `<span class="cr-pill is-muted">第 ${item.reviewRound} 轮</span>` : ''}
+            ${isGenBrief ? `<span class="cr-pill is-accent"><span class="cr-spin-dot"></span>更新中</span>` : ''}
+            <div class="cr-brief-acts">
+              <button type="button" class="cr-link-btn" data-cr-copy-brief="${esc(item.id)}">复制</button>
+              ${!isWorking ? `<button type="button" class="cr-link-btn" data-cr-gen-brief="${esc(item.id)}"${isGenBrief ? ' disabled' : ''}>${isGenBrief ? '生成中…' : '重新生成'}</button>` : ''}
+            </div>
+          </div>
+          <div class="cr-brief-body cr-md-body">${rendered}</div>
+        </div>`;
+    } else {
+      bodyHtml = `
+        <div class="cr-brief-card is-empty">
+          <div class="cr-brief-hd">
+            <span class="cr-section-lbl">改动解读</span>
+          </div>
+          <div class="cr-brief-empty-row">
+            <span class="cr-muted">当前记录尚无改动解读</span>
+            ${!isWorking ? `<button type="button" class="btn primary sm-mini-btn" data-cr-gen-brief="${esc(item.id)}"${isGenBrief ? ' disabled' : ''}>${isGenBrief ? '生成中…' : '生成改动解读'}</button>` : ''}
+          </div>
+        </div>`;
+    }
+    return `${linkedHtml}${bodyHtml}${mrDescHtml || ''}`;
+  }
+
   function renderDetailHTML(item) {
     const core = C();
     if (!item) {
@@ -1384,8 +1573,24 @@
         <span>⚠ ${esc(item.errorMsg)}</span>
       </div>` : '';
 
+    const mrDescRaw = String(item.description || '').trim();
+    const mrDescPreview = stripMdPreview(mrDescRaw);
+    const mrDescOpen = Boolean(S.mrDescExpanded[item.id]);
+    const mrDescHtml = mrDescRaw ? `
+      <div class="cr-mr-desc-bar${mrDescOpen ? ' is-open' : ''}">
+        <button type="button" class="cr-mr-desc-trigger" data-cr-toggle-desc="${esc(item.id)}" aria-expanded="${mrDescOpen ? 'true' : 'false'}">
+          <span class="cr-mr-desc-chev" aria-hidden="true">${mrDescOpen ? '▾' : '▸'}</span>
+          <span class="cr-mr-desc-lbl">MR 说明</span>
+          ${!mrDescOpen ? `<span class="cr-mr-desc-preview">${esc(mrDescPreview)}</span>` : ''}
+          <span class="cr-mr-desc-act">${mrDescOpen ? '收起' : '展开'}</span>
+        </button>
+        ${mrDescOpen ? `<div class="cr-mr-desc-body cr-md-body">${renderMdSafe(mrDescRaw)}</div>` : ''}
+      </div>` : '';
+
     let tabBodyHtml = '';
-    if (S.detailTab === 'diff') {
+    if (S.detailTab === 'brief') {
+      tabBodyHtml = renderChangeBriefHTML(item, isWorking, mrDescHtml);
+    } else if (S.detailTab === 'diff') {
       tabBodyHtml = renderDiffWorkbenchHTML(item, isWorking);
     } else if (S.detailTab === 'history') {
       const hist = Array.isArray(item.history) ? [...item.history].reverse() : [];
@@ -1428,8 +1633,8 @@
                         </div>
                         <div class="cr-finding-body">
                           <div class="cr-finding-title">${esc(f.title || '')}</div>
-                          ${f.detail && f.detail !== f.title ? `<div class="cr-finding-detail cr-md-body">${renderMdSafe(f.detail)}</div>` : ''}
-                          ${f.suggestion ? `<div class="cr-finding-sug cr-md-body"><strong>改法：</strong>${renderMdSafe(f.suggestion)}</div>` : ''}
+                          ${f.detail && f.detail !== f.title ? `<div class="cr-finding-detail cr-md-body">${linkifyBriefFileRefs(renderMdSafe(f.detail), item)}</div>` : ''}
+                          ${f.suggestion ? `<div class="cr-finding-sug cr-md-body"><strong>改法：</strong>${linkifyBriefFileRefs(renderMdSafe(f.suggestion), item)}</div>` : ''}
                         </div>
                       </div>`;
                   }).join('')}
@@ -1449,7 +1654,12 @@
                   ${h.engine ? `<span class="cr-muted">${esc(h.engine)}</span>` : ''}
                   <span class="cr-muted" style="margin-left:auto">${esc(relTime(h.reviewedAt))}</span>
                 </div>
-                ${h.summary ? `<div class="cr-hist-sum cr-md-body">${renderMdSafe(h.summary)}</div>` : ''}
+                ${h.summary ? `<div class="cr-hist-sum cr-md-body">${linkifyBriefFileRefs(renderMdSafe(h.summary), item)}</div>` : ''}
+                ${h.changeBrief ? `
+                  <div class="cr-hist-brief-wrap">
+                    <button type="button" class="cr-link-btn" data-cr-toggle-hist-brief="${esc(hKey)}">${S.histBriefOpen[hKey] ? '收起该轮改动解读 ▴' : '查看该轮改动解读 ▾'}</button>
+                    ${S.histBriefOpen[hKey] ? `<div class="cr-brief-body cr-hist-brief-body cr-md-body">${linkifyBriefFileRefs(renderMdSafe(h.changeBrief), item)}</div>` : ''}
+                  </div>` : ''}
                 ${hFindingsHtml}
               </div>`;
             }).join('')}
@@ -1457,19 +1667,6 @@
         : '<div class="cr-empty-sub">当前为第 1 轮评审，尚无历史轮次</div>';
     } else {
       const ordered = getOrderedFindings(item);
-      const mrDescRaw = String(item.description || '').trim();
-      const mrDescPreview = stripMdPreview(mrDescRaw);
-      const mrDescOpen = Boolean(S.mrDescExpanded[item.id]);
-      const mrDescHtml = mrDescRaw ? `
-        <div class="cr-mr-desc-bar${mrDescOpen ? ' is-open' : ''}">
-          <button type="button" class="cr-mr-desc-trigger" data-cr-toggle-desc="${esc(item.id)}" aria-expanded="${mrDescOpen ? 'true' : 'false'}">
-            <span class="cr-mr-desc-chev" aria-hidden="true">${mrDescOpen ? '▾' : '▸'}</span>
-            <span class="cr-mr-desc-lbl">MR 说明</span>
-            ${!mrDescOpen ? `<span class="cr-mr-desc-preview">${esc(mrDescPreview)}</span>` : ''}
-            <span class="cr-mr-desc-act">${mrDescOpen ? '收起' : '展开'}</span>
-          </button>
-          ${mrDescOpen ? `<div class="cr-mr-desc-body cr-md-body">${renderMdSafe(mrDescRaw)}</div>` : ''}
-        </div>` : '';
 
       const addDraft = S.addingFinding && S.addingFinding.itemId === item.id ? S.addingFinding : null;
       const addFindingHtml = addDraft ? `
@@ -1545,8 +1742,8 @@
                   </div>` : `
                   <div class="cr-finding-body">
                     <div class="cr-finding-title">${esc(f.title || '')}</div>
-                    ${f.detail && f.detail !== f.title ? `<div class="cr-finding-detail cr-md-body">${renderMdSafe(f.detail)}</div>` : ''}
-                    ${f.suggestion ? `<div class="cr-finding-sug cr-md-body"><strong>改法：</strong>${renderMdSafe(f.suggestion)}</div>` : ''}
+                    ${f.detail && f.detail !== f.title ? `<div class="cr-finding-detail cr-md-body">${linkifyBriefFileRefs(renderMdSafe(f.detail), item)}</div>` : ''}
+                    ${f.suggestion ? `<div class="cr-finding-sug cr-md-body"><strong>改法：</strong>${linkifyBriefFileRefs(renderMdSafe(f.suggestion), item)}</div>` : ''}
                   </div>`}
               </div>`;
             }).join('')}
@@ -1590,7 +1787,7 @@
                    <button type="button" class="${curFmt === 'global_only' ? 'active' : ''}" data-cr-fmt="global_only">仅全局</button>
                  </div>
                </div>`
-            : `<div class="cr-summary-prose cr-md-body">${item.summary ? renderMdSafe(item.summary) : '<span class="cr-muted">暂无文字总结</span>'}</div>`)}
+            : `<div class="cr-summary-prose cr-md-body">${item.summary ? linkifyBriefFileRefs(renderMdSafe(item.summary), item) : '<span class="cr-muted">暂无文字总结</span>'}</div>`)}
         ${item.writebackNote ? `<div class="cr-wb-note">${esc(item.writebackNote)}</div>` : ''}
       </div>`;
 
@@ -1598,7 +1795,11 @@
       ['提交人', esc(item.authorName || '未知')],
       ['改动规模', `${item.changedFiles || 0} 文件 · <em class="cr-stat-add">+${item.addedLines || 0}</em> <em class="cr-stat-del">-${item.deletedLines || 0}</em>`],
     ];
-    if (item.linkedWorkitemSerial) metaRows.push(['关联单号', `<span class="cr-mono-val">${esc(item.linkedWorkitemSerial)}</span>`]);
+    if (item.linkedWorkitemSerial || item.linkedWorkitemTitle) {
+      const linkLbl = item.linkedWorkitemSerial || item.linkedWorkitemTitle;
+      const linkValHtml = `<button type="button" class="cr-link-btn cr-mono-val" data-cr-jump-linked="${esc(item.id)}" title="${esc(item.linkedWorkitemTitle || linkLbl)}">${esc(linkLbl)}${!item.linkedTaskId ? ' ↗' : ''}</button>`;
+      metaRows.push(['关联需求', linkValHtml]);
+    }
     if (shortSha) metaRows.push(['PatchSet', `<span class="cr-mono-val">${item.patchSetCount ? `v${item.patchSetCount} · ` : ''}${esc(shortSha)}</span>`]);
     const reviewerHostBadgeHtml = renderReviewerHostBadgeHTML(item, { compact: true });
     if (reviewerHostBadgeHtml) metaRows.push(['评审主机', reviewerHostBadgeHtml]);
@@ -1637,6 +1838,7 @@
             </div>
             <h3 class="cr-detail-title">${esc(item.title || item.displayTitle)}</h3>
             <div class="cr-detail-tabs">
+              <button type="button" class="${S.detailTab === 'brief' ? 'active' : ''}" data-cr-tab="brief">改动解读</button>
               <button type="button" class="${S.detailTab === 'review' ? 'active' : ''}" data-cr-tab="review">评审意见${findings.length ? ` (${findings.length})` : ''}</button>
               <button type="button" class="${S.detailTab === 'diff' ? 'active' : ''}" data-cr-tab="diff">变更 Diff${item.changedFiles ? ` (${item.changedFiles})` : ''}</button>
               <button type="button" class="${S.detailTab === 'history' ? 'active' : ''}" data-cr-tab="history">历史轮次${(item.history || []).length ? ` (${item.history.length})` : ''}</button>
@@ -1877,7 +2079,7 @@
   let activeSplit = null;
 
   function isEditingInsidePanel(stage) {
-    if (activeSplit || S.editingFindingId || S.inlineCommentDraft || S.addingFinding || S.rerunOpen || S.triggerOpen || S.pendingConfirm || (S.selectedId && S.summaryEditing[S.selectedId])) {
+    if (activeSplit || S.pointerDownInPanel || S.editingFindingId || S.inlineCommentDraft || S.addingFinding || S.rerunOpen || S.triggerOpen || S.pendingConfirm || S.linkEditOpenId || S.linkSaving || S.briefGeneratingId || (S.selectedId && S.summaryEditing[S.selectedId])) {
       return true;
     }
     const sel = window.getSelection?.();
@@ -2560,6 +2762,200 @@
         }
         return;
       }
+      const toggleHistBrief = t.closest('[data-cr-toggle-hist-brief]');
+      if (toggleHistBrief) {
+        const key = toggleHistBrief.dataset.crToggleHistBrief || '';
+        if (key) {
+          S.histBriefOpen[key] = !S.histBriefOpen[key];
+          updateDetailDOM();
+        }
+        return;
+      }
+      const openLinkedTaskBtn = t.closest('[data-cr-open-linked-task]');
+      if (openLinkedTaskBtn) {
+        const taskId = openLinkedTaskBtn.dataset.crOpenLinkedTask || '';
+        if (taskId) {
+          C()?.jumpToTask?.(taskId);
+        }
+        return;
+      }
+      const jumpLinkedBtn = t.closest('[data-cr-jump-linked]');
+      if (jumpLinkedBtn) {
+        const core = C();
+        const rid = jumpLinkedBtn.dataset.crJumpLinked || '';
+        const cur = S.items.find(x => x.id === rid) || getSelectedItem();
+        if (!cur) return;
+        if (cur.linkedTaskId) {
+          core?.jumpToTask?.(cur.linkedTaskId);
+          return;
+        }
+        const curLinkedUrl = String(cur.linkedWorkitemUrl || cur.linkedWorkitemURL || '').trim();
+        if (curLinkedUrl) {
+          core?.callBackend?.('openExternalURL', { url: curLinkedUrl }).catch(err => {
+            core?.toast?.('打开云效链接失败：' + (err?.message || err), 'warn');
+          });
+          return;
+        }
+        if (cur.linkedWorkitemSerial && !S.linkSaving) {
+          S.linkSaving = true;
+          core?.toast?.(`正在查询 ${cur.linkedWorkitemSerial}…`);
+          try {
+            const res = await core.callBackend('linkCodeReviewTask', {
+              id: cur.id,
+              taskId: '',
+              workitemSerial: cur.linkedWorkitemSerial,
+            });
+            if (Array.isArray(res?.items)) commitItemsFromMutation(res.items);
+            applyStats(res?.stats);
+            updateDetailDOM();
+            const updated = res?.item || S.items.find(x => x.id === cur.id);
+            const updatedUrl = String(updated?.linkedWorkitemUrl || updated?.linkedWorkitemURL || '').trim();
+            if (updated?.linkedTaskId) {
+              core?.jumpToTask?.(updated.linkedTaskId);
+            } else if (updatedUrl) {
+              core?.callBackend?.('openExternalURL', { url: updatedUrl }).catch(err => {
+                core?.toast?.('打开云效链接失败：' + (err?.message || err), 'warn');
+              });
+            } else {
+              core?.toast?.(`未在云效或本地任务中找到 ${cur.linkedWorkitemSerial} 的链接`, 'warn');
+            }
+          } catch (err) {
+            core?.toast?.('查询关联需求失败：' + (err?.message || err), 'warn');
+          } finally {
+            S.linkSaving = false;
+            flushPendingRefreshIfIdle();
+          }
+        }
+        return;
+      }
+      const toggleLinkEditBtn = t.closest('[data-cr-toggle-link-edit]');
+      if (toggleLinkEditBtn) {
+        const rid = toggleLinkEditBtn.dataset.crToggleLinkEdit || '';
+        S.linkEditOpenId = S.linkEditOpenId === rid ? '' : rid;
+        updateDetailDOM();
+        return;
+      }
+      if (t.closest('[data-cr-cancel-link]')) {
+        S.linkEditOpenId = '';
+        updateDetailDOM();
+        return;
+      }
+      const saveLinkBtn = t.closest('[data-cr-save-link]');
+      if (saveLinkBtn) {
+        const core = C();
+        const rid = saveLinkBtn.dataset.crSaveLink || '';
+        if (!rid || S.linkSaving) return;
+        const taskId = String(document.getElementById('crLinkTaskSel')?.value || '').trim();
+        const serial = String(document.getElementById('crLinkSerialInp')?.value || '').trim();
+        S.linkSaving = true;
+        updateDetailDOM();
+        try {
+          const res = await core.callBackend('linkCodeReviewTask', { id: rid, taskId, workitemSerial: serial });
+          if (Array.isArray(res?.items)) commitItemsFromMutation(res.items);
+          applyStats(res?.stats);
+          S.linkEditOpenId = '';
+          core?.toast?.(taskId || serial ? '已更新关联需求，点击「重新生成」即可纳入上下文' : '已取消关联');
+        } catch (err) {
+          core?.toast?.('关联失败：' + (err?.message || err), 'warn');
+        } finally {
+          S.linkSaving = false;
+          updateDetailDOM();
+        }
+        return;
+      }
+      const clearLinkBtn = t.closest('[data-cr-clear-link]');
+      if (clearLinkBtn) {
+        const core = C();
+        const rid = clearLinkBtn.dataset.crClearLink || '';
+        if (!rid || S.linkSaving) return;
+        S.linkSaving = true;
+        updateDetailDOM();
+        try {
+          const res = await core.callBackend('linkCodeReviewTask', { id: rid, taskId: '', workitemSerial: '' });
+          if (Array.isArray(res?.items)) commitItemsFromMutation(res.items);
+          applyStats(res?.stats);
+          S.linkEditOpenId = '';
+          core?.toast?.('已取消关联');
+        } catch (err) {
+          core?.toast?.('操作失败：' + (err?.message || err), 'warn');
+        } finally {
+          S.linkSaving = false;
+          updateDetailDOM();
+        }
+        return;
+      }
+      const copyBriefBtn = t.closest('[data-cr-copy-brief]');
+      if (copyBriefBtn) {
+        const core = C();
+        const cur = getSelectedItem();
+        if (cur?.changeBrief) {
+          const ok = await core?.copyTextSafe?.(cur.changeBrief);
+          if (ok) core?.toast?.('已复制改动解读');
+        }
+        return;
+      }
+      const genBriefBtn = t.closest('[data-cr-gen-brief]');
+      if (genBriefBtn) {
+        const core = C();
+        const rid = genBriefBtn.dataset.crGenBrief || '';
+        if (!rid || S.briefGeneratingId) return;
+        S.briefGeneratingId = rid;
+        updateDetailDOM();
+        core?.toast?.('正在生成改动解读…');
+        try {
+          const res = await core.callBackend('generateCodeReviewBrief', { id: rid });
+          if (Array.isArray(res?.items)) commitItemsFromMutation(res.items);
+          applyStats(res?.stats);
+          core?.toast?.('改动解读已生成');
+        } catch (err) {
+          core?.toast?.('生成改动解读失败：' + (err?.message || err), 'warn');
+        } finally {
+          S.briefGeneratingId = '';
+          rerenderIfActive(true);
+        }
+        return;
+      }
+      const quickRerunBtn = t.closest('[data-cr-quick-rerun]');
+      if (quickRerunBtn) {
+        const core = C();
+        const rid = quickRerunBtn.dataset.crQuickRerun || '';
+        if (!rid || S.rerunningId === rid) return;
+        S.rerunningId = rid;
+        updateDetailDOM();
+        try {
+          const res = await core.callBackend('rerunCodeReview', { id: rid, extraInstruction: '' });
+          if (Array.isArray(res?.items)) commitItemsFromMutation(res.items);
+          applyStats(res?.stats);
+          core?.toast?.('已加入重评队列，完成后将自动生成改动解读');
+        } catch (err) {
+          core?.toast?.('触发重评失败：' + (err?.message || err), 'warn');
+        } finally {
+          S.rerunningId = '';
+          rerenderIfActive(true);
+        }
+        return;
+      }
+      const jumpFileBtn = t.closest('[data-cr-jump-file]');
+      if (jumpFileBtn) {
+        const cur = getSelectedItem();
+        const fp = jumpFileBtn.dataset.crJumpFile || '';
+        const ln = Math.max(0, Number(jumpFileBtn.dataset.crJumpLine || 0) || 0);
+        if (cur && fp) {
+          const targetFile = resolveDiffFileForItem(cur, fp) || fp;
+          S.selectedDiffFile[cur.id] = targetFile;
+          S.pendingDiffJump = { filePath: targetFile, line: ln };
+          S.diffExpanded[cur.id] = true;
+          S.detailTab = 'diff';
+          updateDetailDOM();
+          const fKey = diffFileCacheKey(cur, targetFile);
+          if (Object.prototype.hasOwnProperty.call(S.diffFileCache, fKey)) {
+            flushPendingDiffJump();
+          } else {
+            ensureFileDiffLoaded(cur, targetFile);
+          }
+        }
+        return;
+      }
       const jumpHistFinding = t.closest('[data-cr-jump-hist-finding]');
       if (jumpHistFinding) {
         const cur = getSelectedItem();
@@ -3092,8 +3488,20 @@
       activeSplit = null;
       flushPendingRefreshIfIdle();
     };
+    // Protect in-flight pointer presses inside the Code Review panel so background reloads
+    // never replace a button between pointerdown and click!
+    const releasePointerGuard = () => {
+      if (!S.pointerDownInPanel) return;
+      S.pointerDownInPanel = false;
+      if (S.pendingRefresh) {
+        setTimeout(() => flushPendingRefreshIfIdle(), 0);
+      }
+    };
     document.addEventListener('pointerdown', e => {
       if (!isPanelActive() || e.button !== 0) return;
+      if (e.target?.closest?.('.cr-shell')) {
+        S.pointerDownInPanel = true;
+      }
       const handle = e.target?.closest?.('[data-cr-split]');
       if (!handle) return;
       const kind = handle.dataset.crSplit;
@@ -3143,9 +3551,9 @@
         }
       }
     }, { passive: true });
-    document.addEventListener('pointerup', finishSplitDrag);
-    document.addEventListener('pointercancel', finishSplitDrag);
-    window.addEventListener('blur', finishSplitDrag);
+    document.addEventListener('pointerup', () => { finishSplitDrag(); releasePointerGuard(); });
+    document.addEventListener('pointercancel', () => { finishSplitDrag(); releasePointerGuard(); });
+    window.addEventListener('blur', () => { finishSplitDrag(); releasePointerGuard(); });
     document.addEventListener('dblclick', e => {
       if (!isPanelActive()) return;
       const handle = e.target?.closest?.('[data-cr-split]');
@@ -3351,6 +3759,8 @@
       }
       const core = C();
       if (!isPanelActive() && !S.loaded && core?.canFeature && !core.canFeature('codeReview')) return;
+      // Avoid tearing down the panel DOM right after a local mutation RPC that already applied fresh items.
+      if (S.lastMutationAt && Date.now() - S.lastMutationAt < 800) return;
       clearTimeout(S.eventDebounceTimer);
       S.eventDebounceTimer = setTimeout(() => {
         S.eventDebounceTimer = null;

@@ -198,6 +198,7 @@ type CodeReviewRoundRecord struct {
 	CommitSHA   string              `json:"commitSha,omitempty"`
 	Verdict     string              `json:"verdict"`
 	Summary     string              `json:"summary"`
+	ChangeBrief string              `json:"changeBrief,omitempty"`
 	Findings    []CodeReviewFinding `json:"findings,omitempty"`
 	Engine      string              `json:"engine,omitempty"`
 	SubmittedAs string              `json:"submittedAs,omitempty"` // "" | PASS | NOT_PASS | COMMENT_ONLY | DRAFT
@@ -232,9 +233,13 @@ type CodeReviewItem struct {
 	AddedLines           int                      `json:"addedLines"`
 	DeletedLines         int                      `json:"deletedLines"`
 	Files                []CodeReviewDiffFileStat `json:"files,omitempty"`
-	DiffPreview          string                   `json:"diffPreview,omitempty"`
-	LinkedWorkitemSerial string                   `json:"linkedWorkitemSerial,omitempty"`
-	LinkedWorkitemTitle  string                   `json:"linkedWorkitemTitle,omitempty"`
+	DiffPreview           string                   `json:"diffPreview,omitempty"`
+	LinkedTaskID          string                   `json:"linkedTaskId,omitempty"`
+	LinkedWorkitemSerial  string                   `json:"linkedWorkitemSerial,omitempty"`
+	LinkedWorkitemTitle   string                   `json:"linkedWorkitemTitle,omitempty"`
+	LinkedWorkitemURL     string                   `json:"linkedWorkitemUrl,omitempty"`
+	LinkedWorkitemSummary string                   `json:"linkedWorkitemSummary,omitempty"`
+	ChangeBrief           string                   `json:"changeBrief,omitempty"`
 
 	Status             CodeReviewStatus        `json:"status"`
 	Verdict            string                  `json:"verdict,omitempty"` // "" | pass | issues | error

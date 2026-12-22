@@ -124,6 +124,26 @@ type CodeupReviewSubmitReq struct {
 	SubmitDraftCommentIDs []string
 }
 
+// LinkedWorkitemContext holds requirement/task metadata resolved from local tasks or Yunxiao Projex
+// so reviewers and AI immediately know what business goal or defect an MR solves.
+type LinkedWorkitemContext struct {
+	TaskID      string
+	Serial      string
+	WorkitemID  string
+	Title       string
+	Category    string
+	StatusName  string
+	Assignee    string
+	Description string
+	URL         string
+}
+
+// WorkitemLookupClient is an optional CodeupClient capability for fetching Yunxiao Projex workitem details
+// when an MR references a colleague's workitem (e.g. WTFP-1987) not present in local StarHelm tasks.
+type WorkitemLookupClient interface {
+	LookupWorkitem(ctx context.Context, cfg domain.AppSettings, orgID, serialOrID string) (LinkedWorkitemContext, bool)
+}
+
 // CodeupClient abstracts Yunxiao Codeup MCP operations for clean testability and plugin isolation.
 type CodeupClient interface {
 	ResolveIdentity(ctx context.Context, cfg domain.AppSettings) (CodeupIdentity, error)
@@ -144,15 +164,26 @@ type cachedCodeupIdentity struct {
 	fetchedAt time.Time
 }
 
+type cachedWorkitemLookup struct {
+	ctx       LinkedWorkitemContext
+	found     bool
+	fetchedAt time.Time
+}
+
 // YunxiaoCodeupClient is the production MCP-backed CodeupClient implementation.
 type YunxiaoCodeupClient struct {
-	identMu    sync.RWMutex
-	identCache map[string]cachedCodeupIdentity
+	identMu     sync.RWMutex
+	identCache  map[string]cachedCodeupIdentity
+	wiMu        sync.RWMutex
+	wiCache     map[string]cachedWorkitemLookup
+	projIDs     []string
+	projFetched time.Time
 }
 
 func NewYunxiaoCodeupClient() *YunxiaoCodeupClient {
 	return &YunxiaoCodeupClient{
 		identCache: make(map[string]cachedCodeupIdentity),
+		wiCache:    make(map[string]cachedWorkitemLookup),
 	}
 }
 
@@ -962,4 +993,220 @@ func ParseCodeupCompareDiffs(raw string) []CodeupDiffFile {
 		}
 	}
 	return out
+}
+
+func stripSimpleHTML(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || (!strings.Contains(s, "<") && !strings.Contains(s, "&nbsp;")) {
+		return s
+	}
+	var out strings.Builder
+	out.Grow(len(s))
+	inTag := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if ch == '<' {
+			inTag = true
+			if i+2 < len(s) {
+				peek := strings.ToLower(s[i+1 : minInt(len(s), i+5)])
+				if strings.HasPrefix(peek, "br") || strings.HasPrefix(peek, "/p") || strings.HasPrefix(peek, "/div") || strings.HasPrefix(peek, "/li") {
+					out.WriteByte('\n')
+				}
+			}
+			continue
+		}
+		if ch == '>' {
+			inTag = false
+			continue
+		}
+		if !inTag {
+			out.WriteByte(ch)
+		}
+	}
+	res := strings.NewReplacer("&nbsp;", " ", "&lt;", "<", "&gt;", ">", "&amp;", "&", "&quot;", `"`, "&#39;", "'").Replace(out.String())
+	lines := strings.Split(strings.ReplaceAll(res, "\r\n", "\n"), "\n")
+	cleaned := make([]string, 0, len(lines))
+	for _, ln := range lines {
+		if t := strings.TrimSpace(ln); t != "" {
+			cleaned = append(cleaned, t)
+		}
+	}
+	return strings.Join(cleaned, "\n")
+}
+
+func parseProjexWorkitemObject(m map[string]any, orgID, fallbackSpaceID string) LinkedWorkitemContext {
+	if m == nil {
+		return LinkedWorkitemContext{}
+	}
+	wiID := mapStr(m, "id", "identifier", "workitemId")
+	serial := mapStr(m, "serialNumber", "serial_number")
+	title := mapStr(m, "subject", "title", "name")
+	desc := stripSimpleHTML(unwrapCodeupDescription(mapStr(m, "description", "detail")))
+	cat := mapStr(m, "categoryId", "category")
+	statusName := mapStr(m, "statusName")
+	if stObj, ok := m["status"].(map[string]any); ok && statusName == "" {
+		statusName = mapStr(stObj, "name", "displayName")
+	}
+	assignee := mapStr(m, "assignedToName", "assigneeName")
+	if aObj, ok := m["assignedTo"].(map[string]any); ok && assignee == "" {
+		assignee = mapStr(aObj, "name", "displayName", "nickName")
+	}
+	webURL := mapStr(m, "url", "webUrl", "detailUrl")
+	if webURL == "" && wiID != "" {
+		spaceID := mapStr(m, "spaceId", "projectId")
+		if spaceObj, ok := m["space"].(map[string]any); ok && spaceID == "" {
+			spaceID = mapStr(spaceObj, "id", "identifier")
+		}
+		if spaceID == "" {
+			spaceID = strings.TrimSpace(fallbackSpaceID)
+		}
+		if spaceID != "" {
+			webURL = fmt.Sprintf("https://devops.aliyun.com/projex/project/%s/workitem/%s", spaceID, wiID)
+		}
+	}
+	return LinkedWorkitemContext{
+		Serial:      serial,
+		WorkitemID:  wiID,
+		Title:       title,
+		Category:    cat,
+		StatusName:  statusName,
+		Assignee:    assignee,
+		Description: desc,
+		URL:         webURL,
+	}
+}
+
+// LookupWorkitem fetches Yunxiao Projex workitem metadata by serial number (e.g. WTFP-1987) or workitem ID.
+func (c *YunxiaoCodeupClient) LookupWorkitem(ctx context.Context, cfg domain.AppSettings, orgID, serialOrID string) (LinkedWorkitemContext, bool) {
+	key := strings.TrimSpace(serialOrID)
+	orgID = strings.TrimSpace(orgID)
+	if key == "" || orgID == "" {
+		return LinkedWorkitemContext{}, false
+	}
+	cacheKey := strings.ToLower(orgID + "|" + key)
+	c.wiMu.RLock()
+	if ent, ok := c.wiCache[cacheKey]; ok && time.Since(ent.fetchedAt) < 10*time.Minute {
+		c.wiMu.RUnlock()
+		return ent.ctx, ent.found
+	}
+	c.wiMu.RUnlock()
+
+	qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	cli, err := sources.NewYunxiaoMCPClientForSettings(cfg, 10*time.Second)
+	if err != nil {
+		return LinkedWorkitemContext{}, false
+	}
+
+	saveCache := func(res LinkedWorkitemContext, ok bool) (LinkedWorkitemContext, bool) {
+		c.wiMu.Lock()
+		if c.wiCache == nil || len(c.wiCache) > 128 {
+			c.wiCache = make(map[string]cachedWorkitemLookup)
+		}
+		c.wiCache[cacheKey] = cachedWorkitemLookup{ctx: res, found: ok, fetchedAt: time.Now()}
+		c.wiMu.Unlock()
+		return res, ok
+	}
+
+	// 1. Direct get_work_item (works for workitem UUIDs and when Projex accepts serial numbers directly).
+	if raw, gErr := cli.CallTool(qCtx, "yunxiao__get_work_item", map[string]any{
+		"organizationId": orgID,
+		"workItemId":     key,
+	}); gErr == nil {
+		if objs := decodeJSONObjectSlice(raw, "workitem", "data", "result"); len(objs) > 0 {
+			parsed := parseProjexWorkitemObject(objs[0], orgID, "")
+			if parsed.Title != "" {
+				if parsed.Serial == "" && workitemSerRe.MatchString(strings.ToUpper(key)) {
+					parsed.Serial = strings.ToUpper(key)
+				}
+				return saveCache(parsed, true)
+			}
+		}
+	}
+
+	// 2. For serial numbers (e.g. WTFP-1987), search across configured/known projects with advancedConditions.
+	if !workitemSerRe.MatchString(strings.ToUpper(key)) {
+		return saveCache(LinkedWorkitemContext{}, false)
+	}
+	upperSerial := strings.ToUpper(key)
+
+	var spaceIDs []string
+	seenSpace := map[string]bool{}
+	addSpace := func(rawID string) {
+		pid := strings.TrimSpace(rawID)
+		if pid == "" || seenSpace[pid] {
+			return
+		}
+		seenSpace[pid] = true
+		spaceIDs = append(spaceIDs, pid)
+	}
+	for _, p := range cfg.IncludedYXProjects {
+		addSpace(p)
+	}
+	c.wiMu.RLock()
+	if len(c.projIDs) > 0 && time.Since(c.projFetched) < 10*time.Minute {
+		for _, pid := range c.projIDs {
+			addSpace(pid)
+		}
+	}
+	c.wiMu.RUnlock()
+	if len(spaceIDs) < 2 {
+		if rawP, pErr := cli.CallTool(qCtx, "yunxiao__search_projects", map[string]any{
+			"organizationId": orgID,
+			"perPage":        20,
+		}); pErr == nil {
+			var fetched []string
+			for _, po := range decodeJSONObjectSlice(rawP, "projects", "items", "data", "result") {
+				if pid := mapStr(po, "id", "identifier"); pid != "" {
+					fetched = append(fetched, pid)
+					addSpace(pid)
+					if len(spaceIDs) >= 8 {
+						break
+					}
+				}
+			}
+			if len(fetched) > 0 {
+				c.wiMu.Lock()
+				c.projIDs = fetched
+				c.projFetched = time.Now()
+				c.wiMu.Unlock()
+			}
+		}
+	}
+
+	condBytes, _ := json.Marshal(map[string]any{
+		"conditionGroups": [][]map[string]any{{
+			{
+				"fieldIdentifier": "serialNumber",
+				"operator":        "CONTAINS",
+				"value":           []string{upperSerial},
+				"toValue":         nil,
+				"className":       "string",
+				"format":          "input",
+			},
+		}},
+	})
+	for i, spID := range spaceIDs {
+		if i >= 8 || qCtx.Err() != nil {
+			break
+		}
+		rawS, sErr := cli.CallTool(qCtx, "yunxiao__search_workitems", map[string]any{
+			"organizationId":     orgID,
+			"spaceId":            spID,
+			"spaceType":          "Project",
+			"category":           "Req,Task,Bug",
+			"advancedConditions": string(condBytes),
+			"includeDetails":     true,
+			"perPage":            5,
+		})
+		if sErr == nil {
+			for _, obj := range decodeJSONObjectSlice(rawS, "workitems", "items", "data", "result") {
+				parsed := parseProjexWorkitemObject(obj, orgID, spID)
+				if strings.EqualFold(strings.TrimSpace(parsed.Serial), upperSerial) && parsed.Title != "" {
+					return saveCache(parsed, true)
+				}
+			}
+		}
+	}
+	return saveCache(LinkedWorkitemContext{}, false)
 }

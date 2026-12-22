@@ -18,10 +18,12 @@ import (
 
 var (
 	hunkHeaderRe = regexp.MustCompile(`^@@\s*-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s*@@`)
-	codeupMRURLRe = regexp.MustCompile(`https?://codeup\.aliyun\.com/([^/\s]+)/([^/\s]+(?:/[^/\s]+){0,3})/(?:change|merge_requests)/(\d+)`)
-	shortMRRefRe  = regexp.MustCompile(`^([A-Za-z0-9_./-]+)\s*(?:#|MR\s*#|!)\s*(\d+)$`)
-	workitemSerRe = regexp.MustCompile(`\b([A-Z][A-Z0-9]{1,9}-\d{1,7})\b`)
-	wipPrefixRe   = regexp.MustCompile(`(?i)^(?:\[?\s*(?:wip|draft|do not merge|dnm|草稿|暂勿合并)\s*\]?[\s:：\-]*)`)
+	codeupMRURLRe      = regexp.MustCompile(`https?://codeup\.aliyun\.com/([^/\s]+)/([^/\s]+(?:/[^/\s]+){0,3})/(?:change|merge_requests)/(\d+)`)
+	shortMRRefRe       = regexp.MustCompile(`^([A-Za-z0-9_./-]+)\s*(?:#|MR\s*#|!)\s*(\d+)$`)
+	workitemSerRe      = regexp.MustCompile(`\b([A-Z][A-Z0-9]{1,9}-\d{1,7})\b`)
+	workitemBranchSerRe = regexp.MustCompile(`(?i)(?:^|[/_\-\s])([A-Z][A-Z0-9]{1,9}-\d{1,7})(?:$|[/_\-\s])`)
+	workitemURLIDRe    = regexp.MustCompile(`https?://devops\.aliyun\.com/(?:projex/project/[^/\s]+/(?:req|task|bug|workitem)|workitem)/([A-Za-z0-9_-]{8,64})`)
+	wipPrefixRe        = regexp.MustCompile(`(?i)^(?:\[?\s*(?:wip|draft|do not merge|dnm|草稿|暂勿合并)\s*\]?[\s:：\-]*)`)
 )
 
 // AnnotatedDiffResult carries the line-numbered diff text for AI consumption and exact valid new-file line maps.
@@ -546,12 +548,27 @@ func IsDraftOrWIPTitle(title string) bool {
 	return wipPrefixRe.MatchString(t)
 }
 
-// ExtractLinkedWorkitemSerial finds the first Yunxiao workitem serial (e.g. WTFP-1528) in title/description/branch.
+// ExtractLinkedWorkitemSerial finds the first Yunxiao workitem serial (e.g. WTFP-1528) in title/branch/description.
 func ExtractLinkedWorkitemSerial(title, desc, branch string) string {
-	for _, src := range []string{title, branch, desc} {
+	for _, src := range []string{title, desc} {
 		if m := workitemSerRe.FindStringSubmatch(src); len(m) >= 2 {
 			return m[1]
 		}
+	}
+	if m := workitemBranchSerRe.FindStringSubmatch(branch); len(m) >= 2 {
+		cand := strings.ToUpper(strings.TrimSpace(m[1]))
+		// Avoid false positives like "UTF-8" or "HTTP-2" on branch names.
+		if prefix, _, ok := strings.Cut(cand, "-"); ok && len(prefix) >= 2 && prefix != "UTF" && prefix != "HTTP" && prefix != "SHA" && prefix != "ISO" && prefix != "V1" && prefix != "V2" {
+			return cand
+		}
+	}
+	return ""
+}
+
+// ExtractLinkedWorkitemIDFromURL extracts a Yunxiao Projex workitem ID from a URL embedded in MR description.
+func ExtractLinkedWorkitemIDFromURL(desc string) string {
+	if m := workitemURLIDRe.FindStringSubmatch(desc); len(m) >= 2 {
+		return strings.TrimSpace(m[1])
 	}
 	return ""
 }

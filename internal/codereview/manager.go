@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -1909,6 +1910,8 @@ func (m *Manager) executeReviewWithMode(ctx context.Context, id string, gen uint
 	item.RiskFlags = riskFlags
 	item.HighRisk = highRisk
 
+	linkedWorkitemInfo := m.resolveLinkedTaskContext(workCtx, cfg, orgID, item, mr)
+
 	repoRule := ""
 	if crCfg.RepoRules != nil {
 		repoRule = fallbackStr(crCfg.RepoRules[item.RepoName], crCfg.RepoRules[item.RepoID])
@@ -1938,23 +1941,24 @@ func (m *Manager) executeReviewWithMode(ctx context.Context, id string, gen uint
 
 	runOneBatch := func(bCtx context.Context, batch ReviewDiffBatch) (ParsedReviewOutput, string, error) {
 		sysPrompt, userPrompt, allowTools := BuildReviewPrompt(ReviewPromptInput{
-			MR:               mr,
-			AnnotatedDiff:    batch.AnnotatedText,
-			IncrementalDiff:  incDiffText,
-			FileStats:        annotated.FileStats,
-			TotalAdded:       annotated.TotalAdded,
-			TotalDeleted:     annotated.TotalDeleted,
-			DiffTruncated:    batch.Truncated,
-			LocalRepoPath:    localRepoPath,
-			LocalRepoName:    localRepoName,
-			GlobalRules:      crCfg.GlobalRules,
-			RepoRules:        repoRule,
-			PreviousRound:    prevRound,
-			PassCommentHint:  crCfg.PassCommentTemplate,
-			ExtraInstruction: extraHint,
-			BatchIndex:       batch.Index,
-			BatchTotal:       batch.Total,
-			BatchFiles:       batch.Files,
+			MR:                 mr,
+			AnnotatedDiff:      batch.AnnotatedText,
+			IncrementalDiff:    incDiffText,
+			FileStats:          annotated.FileStats,
+			TotalAdded:         annotated.TotalAdded,
+			TotalDeleted:       annotated.TotalDeleted,
+			DiffTruncated:      batch.Truncated,
+			LocalRepoPath:      localRepoPath,
+			LocalRepoName:      localRepoName,
+			GlobalRules:        crCfg.GlobalRules,
+			RepoRules:          repoRule,
+			PreviousRound:      prevRound,
+			PassCommentHint:    crCfg.PassCommentTemplate,
+			ExtraInstruction:   extraHint,
+			LinkedWorkitemInfo: linkedWorkitemInfo,
+			BatchIndex:         batch.Index,
+			BatchTotal:         batch.Total,
+			BatchFiles:         batch.Files,
 		})
 		workDir := ""
 		if allowTools {
@@ -2101,6 +2105,9 @@ func (m *Manager) executeReviewWithMode(ctx context.Context, id string, gen uint
 	item.StartedAt = nil
 	item.Verdict = parsed.Verdict
 	item.Summary = parsed.Summary
+	if strings.TrimSpace(parsed.ChangeBrief) != "" {
+		item.ChangeBrief = parsed.ChangeBrief
+	}
 	item.Findings = findings
 	item.Engine = engine
 	if parsed.InspectedLocalRepo != "" {
@@ -2811,6 +2818,7 @@ func appendRoundHistory(hist []domain.CodeReviewRoundRecord, item domain.CodeRev
 		CommitSHA:   item.ReviewedCommitSHA,
 		Verdict:     item.Verdict,
 		Summary:     item.Summary,
+		ChangeBrief: item.ChangeBrief,
 		Findings:    append([]domain.CodeReviewFinding(nil), item.Findings...),
 		Engine:      item.Engine,
 		SubmittedAs: item.SubmittedOpinion,
@@ -2824,6 +2832,468 @@ func appendRoundHistory(hist []domain.CodeReviewRoundRecord, item domain.CodeRev
 		hist = hist[len(hist)-10:]
 	}
 	return hist
+}
+
+func isGenericReviewBranch(b string) bool {
+	low := strings.ToLower(strings.TrimSpace(b))
+	switch low {
+	case "", "main", "master", "dev", "develop", "development", "test", "staging", "release", "head":
+		return true
+	}
+	return strings.HasPrefix(low, "release/")
+}
+
+var (
+	mdImageRe = regexp.MustCompile(`!\[[^\]]*\]\([^)]*\)`)
+	mdLinkRe  = regexp.MustCompile(`\[([^\]]+)\]\([^)]*\)`)
+	mdNoiseRe = regexp.MustCompile(`[*_` + "`" + `~>#]+`)
+)
+
+func summarizeLinkedDescription(raw string, maxRunes int) string {
+	s := strings.TrimSpace(stripSimpleHTML(raw))
+	if s == "" {
+		return ""
+	}
+	s = mdImageRe.ReplaceAllString(s, " ")
+	s = mdLinkRe.ReplaceAllString(s, "$1")
+	s = mdNoiseRe.ReplaceAllString(s, "")
+	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+	kept := make([]string, 0, 6)
+	for _, ln := range lines {
+		t := strings.TrimSpace(ln)
+		if t == "" {
+			continue
+		}
+		kept = append(kept, t)
+		if len(kept) >= 6 {
+			break
+		}
+	}
+	return truncateRunes(strings.Join(kept, " "), maxRunes)
+}
+
+func formatLinkedWorkitemPromptInfo(lc LinkedWorkitemContext) string {
+	var parts []string
+	head := strings.TrimSpace(lc.Title)
+	if lc.Serial != "" {
+		if head != "" {
+			head = fmt.Sprintf("[%s] %s", lc.Serial, head)
+		} else {
+			head = lc.Serial
+		}
+	}
+	if head != "" {
+		parts = append(parts, "标题："+head)
+	}
+	var meta []string
+	if lc.Category != "" {
+		meta = append(meta, "类型="+lc.Category)
+	}
+	if lc.StatusName != "" {
+		meta = append(meta, "状态="+lc.StatusName)
+	}
+	if lc.Assignee != "" {
+		meta = append(meta, "负责人="+lc.Assignee)
+	}
+	if len(meta) > 0 {
+		parts = append(parts, strings.Join(meta, " · "))
+	}
+	if desc := strings.TrimSpace(lc.Description); desc != "" {
+		parts = append(parts, "内容说明：\n"+truncateRunes(desc, 1000))
+	}
+	return strings.Join(parts, "\n")
+}
+
+func taskFieldValue(fields []domain.TaskField, keys ...string) string {
+	for _, f := range fields {
+		fk := strings.ToLower(strings.TrimSpace(f.Key))
+		if fk == "" {
+			continue
+		}
+		for _, want := range keys {
+			if fk == strings.ToLower(strings.TrimSpace(want)) {
+				if v := strings.TrimSpace(f.Value); v != "" {
+					return v
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// resolveLinkedTaskContext discovers the business task or Yunxiao workitem solved by this MR
+// (checking manual link -> local StarHelm tasks -> Yunxiao Projex workitem lookup), updates
+// item.Linked* metadata, and returns formatted context text for the AI review prompt.
+func (m *Manager) resolveLinkedTaskContext(ctx context.Context, cfg domain.AppSettings, orgID string, item *domain.CodeReviewItem, mr CodeupMR) string {
+	if item == nil {
+		return ""
+	}
+	serial := strings.TrimSpace(item.LinkedWorkitemSerial)
+	if serial == "" {
+		serial = ExtractLinkedWorkitemSerial(mr.Title, mr.Description, mr.SourceBranch)
+		if serial != "" {
+			item.LinkedWorkitemSerial = serial
+		}
+	}
+	urlWorkitemID := ExtractLinkedWorkitemIDFromURL(mr.Description)
+
+	var matchedTask *domain.Task
+	if m.store != nil {
+		if explicitID := strings.TrimSpace(item.LinkedTaskID); explicitID != "" {
+			if t, err := m.store.GetTask(ctx, explicitID); err == nil && t != nil {
+				matchedTask = t
+			}
+		}
+		if matchedTask == nil {
+			if tasks, err := m.store.ListTasksLight(ctx); err == nil && len(tasks) > 0 {
+				wantSerial := strings.ToUpper(strings.TrimSpace(serial))
+				wantMRID := strings.TrimSpace(mr.LocalID)
+				wantRepo := strings.ToLower(strings.TrimSpace(mr.RepoName))
+				wantBranch := strings.TrimSpace(mr.SourceBranch)
+				if isGenericReviewBranch(wantBranch) {
+					wantBranch = ""
+				}
+				var bestIdx = -1
+				bestScore := 0
+				for i := range tasks {
+					t := &tasks[i]
+					score := 0
+					if wantSerial != "" {
+						if strings.EqualFold(strings.TrimSpace(t.ExternalID), wantSerial) {
+							score = 100
+						} else if strings.EqualFold(taskFieldValue(t.Fields, "serialNumber", "单号", "工作项编号", "编号"), wantSerial) {
+							score = 100
+						} else if strings.Contains(strings.ToUpper(t.Title), wantSerial) {
+							score = 80
+						} else {
+							for _, sc := range t.SplitChildren {
+								if strings.EqualFold(strings.TrimSpace(sc.YunxiaoSerial), wantSerial) {
+									score = 70
+									break
+								}
+							}
+						}
+					}
+					if score < 90 && wantMRID != "" && t.DevOps != nil && strings.TrimSpace(t.DevOps.MRID) == wantMRID {
+						repoLow := strings.ToLower(strings.TrimSpace(t.DevOps.RepoName))
+						if wantRepo == "" || repoLow == "" || repoLow == wantRepo || strings.HasSuffix(repoLow, "/"+wantRepo) {
+							score = 95
+						}
+					}
+					if score < 60 && wantBranch != "" && strings.EqualFold(strings.TrimSpace(t.BranchName), wantBranch) {
+						score = 60
+					}
+					if score > bestScore {
+						bestScore = score
+						bestIdx = i
+					}
+				}
+				if bestIdx >= 0 {
+					if full, gErr := m.store.GetTask(ctx, tasks[bestIdx].ID); gErr == nil && full != nil {
+						matchedTask = full
+					} else {
+						cp := tasks[bestIdx]
+						matchedTask = &cp
+					}
+				}
+			}
+		}
+	}
+
+	var lc LinkedWorkitemContext
+	if matchedTask != nil {
+		item.LinkedTaskID = matchedTask.ID
+		lc.TaskID = matchedTask.ID
+		lc.Title = strings.TrimSpace(matchedTask.Title)
+		lc.Assignee = strings.TrimSpace(matchedTask.SourceAssignee)
+		lc.URL = strings.TrimSpace(matchedTask.SourceURL)
+		lc.StatusName = fallbackStr(taskFieldValue(matchedTask.Fields, "statusName", "status", "来源状态", "状态"), "")
+		lc.Category = taskFieldValue(matchedTask.Fields, "workitemType", "工作项类型", "类型")
+		if ser := strings.TrimSpace(serial); ser != "" {
+			lc.Serial = ser
+		} else if ext := strings.TrimSpace(matchedTask.ExternalID); workitemSerRe.MatchString(ext) {
+			lc.Serial = ext
+			item.LinkedWorkitemSerial = ext
+		} else if fSer := taskFieldValue(matchedTask.Fields, "serialNumber", "单号", "工作项编号", "编号"); fSer != "" {
+			lc.Serial = fSer
+			item.LinkedWorkitemSerial = lc.Serial
+		}
+		descParts := make([]string, 0, 2)
+		if d := strings.TrimSpace(matchedTask.Description); d != "" {
+			descParts = append(descParts, d)
+		}
+		if en := strings.TrimSpace(matchedTask.ExtraNotes); en != "" {
+			descParts = append(descParts, "补充说明："+truncateRunes(en, 300))
+		}
+		lc.Description = strings.Join(descParts, "\n")
+	}
+
+	// If no local StarHelm task matched (e.g. colleague's workitem assigned to them), query Yunxiao Projex directly.
+	if (lc.Title == "" || lc.Description == "") && m.codeup != nil {
+		if lookupCli, ok := m.codeup.(WorkitemLookupClient); ok {
+			lookupKey := fallbackStr(serial, urlWorkitemID)
+			if lookupKey != "" {
+				if remoteCtx, found := lookupCli.LookupWorkitem(ctx, cfg, orgID, lookupKey); found {
+					if lc.Serial == "" && remoteCtx.Serial != "" {
+						lc.Serial = remoteCtx.Serial
+						item.LinkedWorkitemSerial = remoteCtx.Serial
+					}
+					if lc.Title == "" && remoteCtx.Title != "" {
+						lc.Title = remoteCtx.Title
+					}
+					if lc.Description == "" && remoteCtx.Description != "" {
+						lc.Description = remoteCtx.Description
+					}
+					if lc.URL == "" && remoteCtx.URL != "" {
+						lc.URL = remoteCtx.URL
+					}
+					if lc.StatusName == "" {
+						lc.StatusName = remoteCtx.StatusName
+					}
+					if lc.Category == "" {
+						lc.Category = remoteCtx.Category
+					}
+					if lc.Assignee == "" {
+						lc.Assignee = remoteCtx.Assignee
+					}
+				}
+			}
+		}
+	}
+
+	if lc.Title != "" {
+		item.LinkedWorkitemTitle = lc.Title
+	}
+	if lc.URL != "" {
+		item.LinkedWorkitemURL = lc.URL
+	}
+	if sum := summarizeLinkedDescription(lc.Description, 220); sum != "" {
+		item.LinkedWorkitemSummary = sum
+	}
+	return formatLinkedWorkitemPromptInfo(lc)
+}
+
+// LinkTask manually binds (or clears) a local StarHelm task or Yunxiao workitem serial on a CodeReviewItem,
+// immediately resolving its title, summary, and link for reviewer context.
+func (m *Manager) LinkTask(ctx context.Context, reviewID, taskID, workitemSerial string) (domain.CodeReviewItem, error) {
+	id := strings.TrimSpace(reviewID)
+	if id == "" {
+		return domain.CodeReviewItem{}, errors.New("评审 ID 不能为空")
+	}
+	it, err := m.store.GetCodeReview(ctx, id)
+	if err != nil {
+		return domain.CodeReviewItem{}, err
+	}
+	if it == nil {
+		return domain.CodeReviewItem{}, errors.New("评审记录不存在")
+	}
+
+	taskID = strings.TrimSpace(taskID)
+	workitemSerial = strings.ToUpper(strings.TrimSpace(workitemSerial))
+	if taskID == "" && workitemSerial == "" {
+		it.LinkedTaskID = ""
+		it.LinkedWorkitemSerial = ""
+		it.LinkedWorkitemTitle = ""
+		it.LinkedWorkitemURL = ""
+		it.LinkedWorkitemSummary = ""
+		it.UpdatedAt = time.Now().UTC()
+		if err := m.store.UpsertCodeReview(ctx, *it); err != nil {
+			return domain.CodeReviewItem{}, err
+		}
+		m.emitChanged(it.ID)
+		return *it, nil
+	}
+
+	it.LinkedTaskID = taskID
+	it.LinkedWorkitemSerial = workitemSerial
+	it.LinkedWorkitemTitle = ""
+	it.LinkedWorkitemURL = ""
+	it.LinkedWorkitemSummary = ""
+
+	cfg, _ := m.store.LoadSettings(ctx)
+	orgID := fallbackStr(strings.TrimSpace(it.OrgID), strings.TrimSpace(cfg.YunxiaoOrgID))
+	mr := CodeupMR{
+		OrgID:        orgID,
+		RepoID:       it.RepoID,
+		RepoName:     it.RepoName,
+		LocalID:      it.LocalID,
+		Title:        it.Title,
+		Description:  it.Description,
+		SourceBranch: it.SourceBranch,
+	}
+	_ = m.resolveLinkedTaskContext(ctx, cfg, orgID, it, mr)
+	it.UpdatedAt = time.Now().UTC()
+	if err := m.store.UpsertCodeReview(ctx, *it); err != nil {
+		return domain.CodeReviewItem{}, err
+	}
+	m.emitChanged(it.ID)
+	return *it, nil
+}
+
+// GenerateChangeBrief generates or refreshes ONLY the ChangeBrief and linked task/workitem context
+// for any MR (including historical passed/commented/closed MRs) without changing its review status,
+// verdict, findings, summary, or round counter.
+func (m *Manager) GenerateChangeBrief(ctx context.Context, reviewID string) (domain.CodeReviewItem, error) {
+	id := strings.TrimSpace(reviewID)
+	if id == "" {
+		return domain.CodeReviewItem{}, errors.New("评审 ID 不能为空")
+	}
+	it, err := m.store.GetCodeReview(ctx, id)
+	if err != nil {
+		return domain.CodeReviewItem{}, err
+	}
+	if it == nil {
+		return domain.CodeReviewItem{}, errors.New("评审记录不存在")
+	}
+	if it.Status == domain.CRStatusQueued || it.Status == domain.CRStatusReviewing {
+		return *it, errors.New("该 MR 正在评审中，评审完成后会自动生成改动解读")
+	}
+	if m.runAIFn == nil {
+		return *it, errors.New("AI 引擎尚未就绪")
+	}
+
+	cfg, err := m.store.LoadSettings(ctx)
+	if err != nil {
+		return *it, err
+	}
+	crCfg := cfg.EffectiveCodeReviewConfig()
+	orgID := fallbackStr(strings.TrimSpace(it.OrgID), strings.TrimSpace(cfg.YunxiaoOrgID))
+	if orgID == "" && m.codeup != nil {
+		if ident, iErr := m.codeup.ResolveIdentity(ctx, cfg); iErr == nil {
+			orgID = ident.OrgID
+		}
+	}
+
+	mr := CodeupMR{
+		OrgID:        orgID,
+		RepoID:       it.RepoID,
+		RepoName:     it.RepoName,
+		RepoPath:     it.RepoPath,
+		LocalID:      it.LocalID,
+		Title:        it.Title,
+		Description:  it.Description,
+		WebURL:       it.URL,
+		State:        it.MRState,
+		AuthorID:     it.AuthorID,
+		AuthorName:   it.AuthorName,
+		SourceBranch: it.SourceBranch,
+		TargetBranch: it.TargetBranch,
+	}
+	linkedInfo := m.resolveLinkedTaskContext(ctx, cfg, orgID, it, mr)
+
+	// Obtain best available diff: prefer fresh CompareDiff from Codeup (for complete coverage),
+	// falling back cleanly to cached DiffPreview if the MR branch was cleaned up or offline.
+	diffText := strings.TrimSpace(it.DiffPreview)
+	fileStats := append([]domain.CodeReviewDiffFileStat(nil), it.Files...)
+	totalAdd, totalDel := it.AddedLines, it.DeletedLines
+	repoRef := fallbackStr(it.RepoID, it.RepoPath)
+	if m.codeup != nil && orgID != "" && repoRef != "" && it.LocalID != "" {
+		fromSHA := strings.TrimSpace(it.BaseCommitSHA)
+		toSHA := strings.TrimSpace(it.HeadCommitSHA)
+		if fromSHA == "" || toSHA == "" {
+			if pss, pErr := m.codeup.ListPatchSets(ctx, cfg, orgID, repoRef, it.LocalID); pErr == nil && len(pss) > 0 {
+				fromPS, toPS := resolveLatestPatchSetPair(pss)
+				if fromSHA == "" {
+					fromSHA = fromPS.CommitID
+				}
+				if toSHA == "" {
+					toSHA = toPS.CommitID
+				}
+			}
+		}
+		if fromSHA != "" && toSHA != "" {
+			if diffFiles, dErr := m.codeup.CompareDiff(ctx, cfg, orgID, repoRef, fromSHA, toSHA); dErr == nil && len(diffFiles) > 0 {
+				ann := AnnotateUnifiedDiff(diffFiles, 48000, 0)
+				if strings.TrimSpace(ann.AnnotatedText) != "" {
+					diffText = ann.AnnotatedText
+				}
+				if len(ann.FileStats) > 0 {
+					fileStats = ann.FileStats
+					totalAdd = ann.TotalAdded
+					totalDel = ann.TotalDeleted
+				}
+			}
+		}
+	}
+
+	var stations []domain.StationProbe
+	if m.stationsFn != nil {
+		stations = m.stationsFn()
+	}
+	prefStation := strings.TrimSpace(crCfg.Station)
+	strictEngine := prefStation != "" && !strings.EqualFold(prefStation, "auto")
+	if !strictEngine {
+		prefStation = ""
+	}
+
+	sysPrompt, userPrompt := BuildChangeBriefPrompt(ReviewPromptInput{
+		MR:                 mr,
+		AnnotatedDiff:      diffText,
+		FileStats:          fileStats,
+		TotalAdded:         totalAdd,
+		TotalDeleted:       totalDel,
+		LinkedWorkitemInfo: linkedInfo,
+	})
+
+	aiCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	defer cancel()
+	raw, _, aiErr := m.runAIFn(aiCtx, cfg, stations, sources.HelperAIOptions{
+		PreferredEngine:  prefStation,
+		SubAgent:         strings.TrimSpace(crCfg.SubAgent),
+		StrictEngine:     strictEngine,
+		Model:            strings.TrimSpace(crCfg.Model),
+		SystemPrompt:     sysPrompt,
+		UserPrompt:       userPrompt,
+		Temperature:      0,
+		Timeout:          120 * time.Second,
+		BackgroundBudget: false,
+		Effort:           strings.TrimSpace(crCfg.Effort),
+		ExecMode:         agents.HeadlessModeEphemeral,
+	})
+	if aiErr != nil {
+		return *it, fmt.Errorf("生成改动解读失败：%w", aiErr)
+	}
+	brief := ParseChangeBriefOutput(raw)
+	if brief == "" {
+		return *it, errors.New("AI 返回了空的改动解读，请重试")
+	}
+
+	// Re-read latest item before saving so concurrent status/comment edits are never clobbered.
+	latest, lErr := m.store.GetCodeReview(ctx, id)
+	if lErr == nil && latest != nil {
+		latest.ChangeBrief = brief
+		if it.LinkedTaskID != "" {
+			latest.LinkedTaskID = it.LinkedTaskID
+		}
+		if it.LinkedWorkitemSerial != "" {
+			latest.LinkedWorkitemSerial = it.LinkedWorkitemSerial
+		}
+		if it.LinkedWorkitemTitle != "" {
+			latest.LinkedWorkitemTitle = it.LinkedWorkitemTitle
+		}
+		if it.LinkedWorkitemURL != "" {
+			latest.LinkedWorkitemURL = it.LinkedWorkitemURL
+		}
+		if it.LinkedWorkitemSummary != "" {
+			latest.LinkedWorkitemSummary = it.LinkedWorkitemSummary
+		}
+		if len(latest.History) > 0 && strings.TrimSpace(latest.History[len(latest.History)-1].ChangeBrief) == "" {
+			latest.History[len(latest.History)-1].ChangeBrief = brief
+		}
+		latest.UpdatedAt = time.Now().UTC()
+		if err := m.store.UpsertCodeReview(ctx, *latest); err != nil {
+			return *latest, err
+		}
+		m.emitChanged(latest.ID)
+		return *latest, nil
+	}
+	it.ChangeBrief = brief
+	it.UpdatedAt = time.Now().UTC()
+	if err := m.store.UpsertCodeReview(ctx, *it); err != nil {
+		return *it, err
+	}
+	m.emitChanged(it.ID)
+	return *it, nil
 }
 
 func isAllDigits(s string) bool {

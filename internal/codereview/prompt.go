@@ -48,6 +48,7 @@ type ParsedReviewFinding struct {
 type ParsedReviewOutput struct {
 	Verdict            string // pass | issues
 	Summary            string
+	ChangeBrief        string // Reviewer-facing Markdown (+ optional Mermaid flowchart) change overview (never posted to Yunxiao)
 	Findings           []ParsedReviewFinding
 	InspectedLocalRepo string
 }
@@ -73,15 +74,27 @@ func BuildReviewPrompt(in ReviewPromptInput) (sysPrompt, userPrompt string, allo
 	}
 	b.WriteString("4. 有问题精准定位：如果发现实质问题，`verdict` 填 `\"issues\"`。每条问题区分 `severity`：`blocker`（必须修改，会影响正确性/稳定性/数据安全/兼容性）或 `suggestion`（有价值的改进建议，不强制阻塞）。\n")
 	b.WriteString("5. 精确引用行号：下方 Diff 每一行已预先标注新文件行号（如 `L142: + ...`）。`filePath` 必须使用 Diff 中的相对路径，`line` 必须直接填 `L` 后面的整数行号（如 `142`），不要自己重算偏移。\n")
+	b.WriteString("6. 同步输出 `changeBrief`（仅展示给评审人本人帮助快速看懂本次提交，**不会**发到云效，因此与简短的 `summary` 分开）：\n")
+	b.WriteString("   - 使用清晰、自然、直白的中文 Markdown（禁用空话和 AI 套话），控制在 250~750 字内，让评审人快速判断改动目的、设计优劣和业务逻辑是否合理：\n")
+	b.WriteString("   - `### 改动目的`：结合关联需求/缺陷、MR 说明与代码改动，1~2 句说清这次提交要解决什么问题；若未关联需求，也根据代码如实说明。\n")
+	b.WriteString("   - `### 核心改动点`：按功能/模块归类列出实际改动（带上关键相对文件名，用反引号包裹，如 `` `FooService.java` ``，不要流水账罗列文件名）。\n")
+	b.WriteString("   - `### 设计方案要点`：提炼实现思路、接口/数据结构/表结构/配置/缓存/事务/并发/向后兼容等关键决策；若改动很简短可精炼为一两条。\n")
+	b.WriteString("   - `### 业务逻辑与流转`：用业务语言讲清主流程、关键判断分支和边界行为。**仅当涉及多步流转、状态变化或跨模块链路时**，可附一段简洁的 ` ```mermaid ` 流程图（严格使用 `flowchart LR` 或 `flowchart TD`，节点不超过 10 个，节点文案简短且不写 HTML 标签）；简单改动不要强行画图。\n")
+	b.WriteString("   - `### 设计方案评审`：站在技术负责人视角客观评价本次设计方案的优缺点，分成两小点：\n")
+	b.WriteString("     - **优点**：具体指出设计合理、复用得当、解耦清晰、性能/并发/安全/兼容性做得好的地方（禁止空泛夸奖）。\n")
+	b.WriteString("     - **缺点与权衡**：客观指出潜在局限、隐含假设、边界风险、维护或扩展成本，以及是否存在更稳妥的替代方案；若是小修小补，直接评估是否治本、有无副作用。\n")
+	if in.PreviousRound != nil {
+		b.WriteString("   - `### 本轮新增改动`：简要说明相对上一轮评审后新推送了哪些修改。\n")
+	}
 
 	if allowReadOnlyTools {
-		b.WriteString("6. 【本地仓库只读查证预算（必须严格遵守）】本地已存在该仓库只读副本（" + in.LocalRepoPath + "），你最多只能执行 **2 轮只读查看（总计不超过 4 次 read_file/Grep/Glob）**：\n")
+		b.WriteString("7. 【本地仓库只读查证预算（必须严格遵守）】本地已存在该仓库只读副本（" + in.LocalRepoPath + "），你最多只能执行 **2 轮只读查看（总计不超过 4 次 read_file/Grep/Glob）**：\n")
 		b.WriteString("   - 仅在需要核实上下游调用方、DTO/协议定义或边界逻辑时直接读取 1~3 个关联源码文件（跳过 AGENTS.md / CLAUDE.md / codex-steering / 无关文档）；\n")
 		b.WriteString("   - 严禁执行任何终端 shell 命令、严禁修改文件、严禁调用 subagent/swarm/workflow/schedule；查证完立刻输出 JSON。\n")
 	}
 
 	b.WriteString("\n严格 JSON 输出格式：\n")
-	b.WriteString(`{"verdict":"pass|issues","summary":"简短自然的整体评审意见（1~3句）","inspectedLocalRepo":"可选：若查了本地仓库填仓库名","findings":[{"severity":"blocker|suggestion","filePath":"相对文件路径","line":142,"title":"一句话问题标题","detail":"直接说明问题原因与可能后果（1~2句）","suggestion":"具体改法（简明，可留空）"}]}` + "\n\n")
+	b.WriteString(`{"verdict":"pass|issues","summary":"简短自然的整体评审意见（1~3句，直接发往云效）","changeBrief":"给评审人看的 Markdown 改动解读（含改动目的、核心改动点、设计方案要点、业务逻辑与流转、设计方案评审[优缺点与权衡]，必要时含 flowchart mermaid）","inspectedLocalRepo":"可选：若查了本地仓库填仓库名","findings":[{"severity":"blocker|suggestion","filePath":"相对文件路径","line":142,"title":"一句话问题标题","detail":"直接说明问题原因与可能后果（1~2句）","suggestion":"具体改法（简明，可留空）"}]}` + "\n\n")
 
 	b.WriteString("【MR 基本信息】\n")
 	b.WriteString(fmt.Sprintf("- 仓库：%s\n", fallbackStr(in.MR.RepoName, in.MR.RepoID)))
@@ -257,12 +270,16 @@ func MergeBatchReviewOutputs(outputs []ParsedReviewOutput) ParsedReviewOutput {
 	var mergedFindings []ParsedReviewFinding
 	var issueSummaries []string
 	var passSummaries []string
+	var briefs []string
 	inspectedRepo := ""
 	anyIssues := false
 
 	for _, out := range outputs {
 		if inspectedRepo == "" && strings.TrimSpace(out.InspectedLocalRepo) != "" {
 			inspectedRepo = strings.TrimSpace(out.InspectedLocalRepo)
+		}
+		if cb := strings.TrimSpace(out.ChangeBrief); cb != "" {
+			briefs = append(briefs, cb)
 		}
 		if out.Verdict == "issues" || len(out.Findings) > 0 {
 			anyIssues = true
@@ -298,6 +315,7 @@ func MergeBatchReviewOutputs(outputs []ParsedReviewOutput) ParsedReviewOutput {
 
 	res := ParsedReviewOutput{
 		Verdict:            "pass",
+		ChangeBrief:        mergeBatchChangeBriefs(briefs),
 		Findings:           mergedFindings,
 		InspectedLocalRepo: inspectedRepo,
 	}
@@ -428,10 +446,114 @@ func (fi *flexInt) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
+func mergeBatchChangeBriefs(briefs []string) string {
+	if len(briefs) == 0 {
+		return ""
+	}
+	if len(briefs) == 1 {
+		return strings.TrimSpace(briefs[0])
+	}
+	// Merge same-named Markdown sections across parallel batches so large MRs stay cohesive without repeating headings.
+	type sec struct {
+		heading string
+		lines   []string
+	}
+	var order []string
+	secMap := map[string]*sec{}
+	addToSec := func(h, line string) {
+		key := strings.TrimSpace(h)
+		s, ok := secMap[key]
+		if !ok {
+			s = &sec{heading: key}
+			secMap[key] = s
+			order = append(order, key)
+		}
+		s.lines = append(s.lines, line)
+	}
+	seenBullet := map[string]bool{}
+	hasMermaid := false
+	for _, b := range briefs {
+		curHeading := ""
+		inFence := false
+		isMermaidFence := false
+		skipFence := false
+		for _, rawLn := range strings.Split(strings.ReplaceAll(strings.TrimSpace(b), "\r\n", "\n"), "\n") {
+			tr := strings.TrimSpace(rawLn)
+			if strings.HasPrefix(tr, "```") {
+				if !inFence {
+					inFence = true
+					isMermaidFence = strings.HasPrefix(strings.ToLower(tr), "```mermaid")
+					skipFence = isMermaidFence && hasMermaid
+					if isMermaidFence && !hasMermaid {
+						hasMermaid = true
+					}
+					if !skipFence {
+						addToSec(curHeading, rawLn)
+					}
+				} else {
+					if !skipFence {
+						addToSec(curHeading, rawLn)
+					}
+					inFence = false
+					isMermaidFence = false
+					skipFence = false
+				}
+				continue
+			}
+			if inFence {
+				if !skipFence {
+					addToSec(curHeading, rawLn)
+				}
+				continue
+			}
+			if strings.HasPrefix(tr, "### ") || strings.HasPrefix(tr, "## ") {
+				curHeading = tr
+				if _, ok := secMap[curHeading]; !ok {
+					secMap[curHeading] = &sec{heading: curHeading}
+					order = append(order, curHeading)
+				}
+				continue
+			}
+			if tr == "" {
+				continue
+			}
+			dedupKey := curHeading + "|" + tr
+			if seenBullet[dedupKey] {
+				continue
+			}
+			seenBullet[dedupKey] = true
+			// Avoid duplicating the opening purpose prose across every batch.
+			if strings.Contains(curHeading, "改动目的") && secMap[curHeading] != nil && len(secMap[curHeading].lines) >= 2 {
+				continue
+			}
+			addToSec(curHeading, rawLn)
+		}
+	}
+	var sb strings.Builder
+	for _, h := range order {
+		s := secMap[h]
+		if s == nil || len(s.lines) == 0 {
+			continue
+		}
+		if sb.Len() > 0 {
+			sb.WriteString("\n\n")
+		}
+		if s.heading != "" {
+			sb.WriteString(s.heading)
+			sb.WriteByte('\n')
+		}
+		sb.WriteString(strings.Join(s.lines, "\n"))
+	}
+	return strings.TrimSpace(sb.String())
+}
+
 func tryUnmarshalReviewJSON(raw string) (ParsedReviewOutput, bool) {
 	var payload struct {
 		Verdict            string `json:"verdict"`
 		Summary            string `json:"summary"`
+		ChangeBrief        string `json:"changeBrief"`
+		ChangeBriefSnake   string `json:"change_brief"`
+		Overview           string `json:"overview"`
 		InspectedLocalRepo string `json:"inspectedLocalRepo"`
 		Findings           []struct {
 			Severity   string  `json:"severity"`
@@ -449,11 +571,13 @@ func tryUnmarshalReviewJSON(raw string) (ParsedReviewOutput, bool) {
 		return ParsedReviewOutput{}, false
 	}
 	vLow := strings.ToLower(strings.TrimSpace(payload.Verdict))
-	if vLow == "" && strings.TrimSpace(payload.Summary) == "" && len(payload.Findings) == 0 {
+	brief := SanitizeReviewComment(fallbackStr(fallbackStr(payload.ChangeBrief, payload.ChangeBriefSnake), payload.Overview))
+	if vLow == "" && strings.TrimSpace(payload.Summary) == "" && brief == "" && len(payload.Findings) == 0 {
 		return ParsedReviewOutput{}, false
 	}
 	out := ParsedReviewOutput{
 		Summary:            strings.TrimSpace(payload.Summary),
+		ChangeBrief:        brief,
 		InspectedLocalRepo: strings.TrimSpace(payload.InspectedLocalRepo),
 	}
 	for _, f := range payload.Findings {
@@ -506,6 +630,83 @@ func tryUnmarshalReviewJSON(raw string) (ParsedReviewOutput, bool) {
 		}
 	}
 	return out, true
+}
+
+// BuildChangeBriefPrompt builds a focused prompt to generate only the reviewer-facing ChangeBrief
+// (useful for backfilling historical / already-submitted MRs without altering their review verdict or status).
+func BuildChangeBriefPrompt(in ReviewPromptInput) (sysPrompt, userPrompt string) {
+	sysPrompt = "你是一位务实、经验丰富的技术负责人助手。请根据提供的云效 MR 信息、关联需求上下文与代码变更，输出清晰、自然、直白的中文 Markdown 改动解读，帮助评审人快速判断改动目的、设计方案和业务逻辑是否合理。直接输出 Markdown 正文（禁止 AI 套话和空泛评价）。"
+
+	var b strings.Builder
+	b.WriteString("请为下面这个云效代码合并请求（MR）生成「改动解读」，控制在 250~750 字，按以下结构输出：\n")
+	b.WriteString("- `### 改动目的`：结合关联需求/缺陷、MR 说明与代码改动，1~2 句说清这次提交解决什么问题；未关联需求时据代码如实说明。\n")
+	b.WriteString("- `### 核心改动点`：按功能/模块归类列出具体改动，带关键相对文件名（用反引号包裹，如 `` `FooService.java` ``），不要平铺文件名流水账。\n")
+	b.WriteString("- `### 设计方案要点`：提炼接口、数据结构、表结构、配置、缓存、事务、并发或兼容性等关键设计思路。\n")
+	b.WriteString("- `### 业务逻辑与流转`：用直白的业务语言说明主流程、关键判断分支和边界行为；仅当涉及多步流转、状态变化或跨模块链路时，附一段简洁的 ` ```mermaid ` 流程图（严格用 `flowchart LR` 或 `flowchart TD`，节点不超过 10 个，文案简短且不写 HTML 标签）；简单改动不强行画图。\n")
+	b.WriteString("- `### 设计方案评审`：站在技术负责人视角客观评价本次设计方案的优缺点，分成两小点：\n")
+	b.WriteString("  - **优点**：具体指出设计合理、复用得当、解耦清晰、性能/并发/安全/兼容性做得好的地方（禁止空泛夸奖）。\n")
+	b.WriteString("  - **缺点与权衡**：客观指出潜在局限、隐含假设、边界风险、维护或扩展成本，以及是否存在更稳妥的替代方案；若是小修小补，直接评估是否治本、有无副作用。\n\n")
+
+	b.WriteString("【MR 基本信息】\n")
+	b.WriteString(fmt.Sprintf("- 仓库：%s #%s\n", fallbackStr(in.MR.RepoName, in.MR.RepoID), in.MR.LocalID))
+	b.WriteString(fmt.Sprintf("- 标题：%s\n", in.MR.Title))
+	if in.MR.AuthorName != "" {
+		b.WriteString(fmt.Sprintf("- 提交人：%s\n", in.MR.AuthorName))
+	}
+	if in.MR.SourceBranch != "" || in.MR.TargetBranch != "" {
+		b.WriteString(fmt.Sprintf("- 分支：%s -> %s\n", in.MR.SourceBranch, in.MR.TargetBranch))
+	}
+	if len(in.FileStats) > 0 || in.TotalAdded > 0 || in.TotalDeleted > 0 {
+		b.WriteString(fmt.Sprintf("- 变更规模：%d 个文件，+%d / -%d 行\n", len(in.FileStats), in.TotalAdded, in.TotalDeleted))
+	}
+	if desc := strings.TrimSpace(in.MR.Description); desc != "" {
+		b.WriteString("- MR 说明：\n" + truncateRunes(desc, 1500) + "\n")
+	}
+	if info := strings.TrimSpace(in.LinkedWorkitemInfo); info != "" {
+		b.WriteString("- 关联需求/缺陷上下文：\n" + truncateRunes(info, 1200) + "\n")
+	}
+	if len(in.FileStats) > 0 {
+		b.WriteString("\n【变更文件清单】\n")
+		maxList := len(in.FileStats)
+		if maxList > 40 {
+			maxList = 40
+		}
+		for _, fs := range in.FileStats[:maxList] {
+			b.WriteString(fmt.Sprintf("- %s (+%d / -%d)\n", fs.Path, fs.Added, fs.DeletedLn))
+		}
+		if len(in.FileStats) > maxList {
+			b.WriteString(fmt.Sprintf("... 其余 %d 个文件略\n", len(in.FileStats)-maxList))
+		}
+	}
+	b.WriteString("\n【代码变更 Diff】\n")
+	if strings.TrimSpace(in.AnnotatedDiff) != "" {
+		b.WriteString(truncateRunes(in.AnnotatedDiff, 48000))
+	} else {
+		b.WriteString("（未获取到完整 Diff，请结合 MR 标题、说明、文件清单与关联需求如实概括。）")
+	}
+	b.WriteByte('\n')
+	return sysPrompt, b.String()
+}
+
+// ParseChangeBriefOutput accepts either raw Markdown or JSON containing changeBrief/overview.
+func ParseChangeBriefOutput(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if parsed, ok := ParseReviewAIJSON(s); ok && strings.TrimSpace(parsed.ChangeBrief) != "" {
+		return SanitizeReviewComment(parsed.ChangeBrief)
+	}
+	// Strip outer ```markdown ... ``` wrapper if the model wrapped the whole answer.
+	if strings.HasPrefix(s, "```") {
+		if nl := strings.IndexByte(s, '\n'); nl > 0 {
+			head := strings.ToLower(strings.TrimSpace(s[3:nl]))
+			if (head == "" || head == "markdown" || head == "md") && strings.HasSuffix(s, "```") {
+				s = strings.TrimSpace(s[nl+1 : len(s)-3])
+			}
+		}
+	}
+	return SanitizeReviewComment(s)
 }
 
 func fallbackStr(a, b string) string {

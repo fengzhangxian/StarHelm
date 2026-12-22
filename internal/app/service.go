@@ -7988,6 +7988,40 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		return map[string]any{"item": item}, nil
 
+	case "linkCodeReviewTask":
+		var p struct {
+			ID             string `json:"id"`
+			TaskID         string `json:"taskId"`
+			WorkitemSerial string `json:"workitemSerial"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.ID) == "" {
+			return nil, errors.New("评审 ID 不能为空")
+		}
+		mgr := s.ensureCodeReviewManager()
+		item, err := mgr.LinkTask(ctx, p.ID, p.TaskID, p.WorkitemSerial)
+		if err != nil {
+			return nil, err
+		}
+		items, stats, _ := mgr.ListReviews(ctx)
+		return map[string]any{"item": item, "items": items, "stats": stats}, nil
+
+	case "generateCodeReviewBrief":
+		var p struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.ID) == "" {
+			return nil, errors.New("评审 ID 不能为空")
+		}
+		mgr := s.ensureCodeReviewManager()
+		gCtx, cancel := context.WithTimeout(ctx, 130*time.Second)
+		defer cancel()
+		item, err := mgr.GenerateChangeBrief(gCtx, p.ID)
+		if err != nil {
+			return nil, err
+		}
+		items, stats, _ := mgr.ListReviews(ctx)
+		return map[string]any{"item": item, "items": items, "stats": stats}, nil
+
 	case "submitCodeReview":
 		var req domain.SubmitCodeReviewRequest
 		if err := json.Unmarshal(raw, &req); err != nil || strings.TrimSpace(req.ID) == "" {
