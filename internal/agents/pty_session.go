@@ -2026,12 +2026,18 @@ func (s *ptySession) persistScreenSnapshot(force bool) {
 				dockStr = dStr
 				dockSafe = dSafe
 			}
+		} else if prevMainHash != "" && !inSlashWindow {
+			// Guard against transient Windows file-lock / atomic-rewrite misses on JSONL transcripts:
+			// keep the previously rendered SSOT conversation intact instead of flashing boot/VT text with ReplaceScreen=true.
+			return
 		}
 	}
 	if composed == "" && SupportsTier1Transcript(s.spec.StationID) && !inSlashWindow {
-		// Prevent raw ConPTY TUI boot banners & hard-wrapped lines from flashing before the JSONL transcript binds:
-		// show a clean SSOT-formatted prompt + live dock unless the PTY needs direct user interaction (trust/login/question).
 		if bootScr, bDock, bSafe, ok := composeTier1BootSSOTScreen(s.spec.Prompt, vtPlain); ok {
+			// Resumed Tier-1 session waiting for its JSONL transcript to bind: never clobber existing history with a 1-line boot frame.
+			if strings.TrimSpace(s.spec.ResumeSessionID) != "" {
+				return
+			}
 			composed = bootScr
 			dockStr = bDock
 			dockSafe = bSafe
@@ -2058,13 +2064,14 @@ func (s *ptySession) persistScreenSnapshot(force bool) {
 	if vtPlain != "" {
 		summary = extractOrcaCurrentActivity(strings.Split(vtPlain, "\n"))
 	}
+	replaceScreen := mainHash != "" || strings.TrimSpace(s.spec.ResumeSessionID) == ""
 	s.emitEvent(AgentEvent{
 		Kind:          EventTermScreen,
 		Screen:        composed,
 		MainHash:      mainHash,
 		DockScreen:    dockStr,
 		DockOnlySafe:  dockSafe,
-		ReplaceScreen: true,
+		ReplaceScreen: replaceScreen,
 		PrependScroll: false,
 		Summary:       summary,
 	})

@@ -5624,6 +5624,7 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 	var resumeLookupInFlight atomic.Bool
 	transientWarned := false
 	didInitialBackfill := false
+	everUsedSSOT := false
 	var lastLatestCursor int64
 	inPicker := false
 	lastScreenChangeAt := time.Now()
@@ -6069,6 +6070,7 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 							initMainHash = mHash
 							initDockScreen = dockStr
 							initDockOnlySafe = dockSafe
+							everUsedSSOT = true
 						}
 						ssotCancel()
 					}
@@ -6219,6 +6221,7 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 					emitDockOnlySafe = dockSafe
 					replaceScreen = true
 					usedSSOT = true
+					everUsedSSOT = true
 				}
 				ssotCancel()
 			}
@@ -6237,6 +6240,17 @@ func (o *orcaSession) watchTerminal(termID string, info orcaLaunchInfo, baseUpda
 				}
 			}
 			if !usedSSOT {
+				if !inPicker && everUsedSSOT {
+					// Once SSOT transcript streaming is active, never overwrite or stitch a raw viewport frame on a
+					// transient transcript read miss/timeout; keep lastEmittedScreen intact for the next tick.
+					screenEmitMu.Lock()
+					latestLiveFrame = frame
+					latestRawTail = append([]string(nil), resp.Result.Terminal.Tail...)
+					latestInPicker = false
+					screenEmitMu.Unlock()
+					lastScreen = frame
+					continue
+				}
 				emitPayload = frame
 				if !inPicker {
 					emitPayload = CleanOrcaStartupPreamble(frame)

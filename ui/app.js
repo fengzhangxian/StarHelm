@@ -4012,6 +4012,22 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const nextSt = taskObj.st !== undefined ? taskObj.st : prev.st;
     const clearedCP = nextSt !== 'needs_me' && nextSt !== 'paused';
     let merged;
+    const preserveLiveScreenMeta = (src, dst) => {
+      if (!src || !dst) return;
+      if (src._rawScreenLines !== undefined) dst._rawScreenLines = src._rawScreenLines;
+      if (src._screenSeq !== undefined) dst._screenSeq = src._screenSeq;
+      if (src._incParseCache !== undefined) dst._incParseCache = src._incParseCache;
+      if (src._liveScreenDirty !== undefined) dst._liveScreenDirty = src._liveScreenDirty;
+      if (Number.isFinite(src._deltaKeepFrom)) dst._deltaKeepFrom = src._deltaKeepFrom;
+      if (src._liveMainHash !== undefined) {
+        dst._liveMainHash = src._liveMainHash;
+        if (src._liveDockScreen !== undefined && src._liveDockForMainHash === src._liveMainHash) {
+          dst._liveDockScreen = src._liveDockScreen;
+          dst._liveDockForMainHash = src._liveDockForMainHash;
+        }
+      }
+    };
+    const keepPrevLiveScreen = (taskObj.liveScreen === undefined || taskObj.liveScreen === '') && nextSt !== 'inbox' && Boolean(prev.liveScreen);
     if (opts.partial === true) {
       merged = {
         ...prev,
@@ -4021,8 +4037,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         activeCheckpoint: clearedCP
           ? (taskObj.activeCheckpoint || null)
           : (taskObj.activeCheckpoint !== undefined ? taskObj.activeCheckpoint : prev.activeCheckpoint),
-        liveScreen: taskObj.liveScreen !== undefined ? taskObj.liveScreen : prev.liveScreen,
+        liveScreen: keepPrevLiveScreen ? prev.liveScreen : (taskObj.liveScreen !== undefined ? taskObj.liveScreen : prev.liveScreen),
       };
+      if (merged.liveScreen === prev.liveScreen) preserveLiveScreenMeta(prev, merged);
     } else if (opts.preserveHydrated === true) {
       merged = {
         ...taskObj,
@@ -4031,24 +4048,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         activeCheckpoint: clearedCP
           ? (taskObj.activeCheckpoint || null)
           : (taskObj.activeCheckpoint !== undefined ? taskObj.activeCheckpoint : prev.activeCheckpoint),
-        liveScreen: taskObj.liveScreen !== undefined ? taskObj.liveScreen : prev.liveScreen,
+        liveScreen: keepPrevLiveScreen ? prev.liveScreen : (taskObj.liveScreen !== undefined ? taskObj.liveScreen : prev.liveScreen),
       };
       if (prev._detailHydrated) merged._detailHydrated = true;
-      if (merged.liveScreen === prev.liveScreen) {
-        if (prev._rawScreenLines !== undefined) merged._rawScreenLines = prev._rawScreenLines;
-        if (prev._screenSeq !== undefined) merged._screenSeq = prev._screenSeq;
-        if (prev._incParseCache !== undefined) merged._incParseCache = prev._incParseCache;
-        if (prev._liveMainHash !== undefined) merged._liveMainHash = prev._liveMainHash;
-      }
+      if (merged.liveScreen === prev.liveScreen) preserveLiveScreenMeta(prev, merged);
     } else {
       merged = { ...taskObj };
       if (clearedCP && !merged.activeCheckpoint) merged.activeCheckpoint = null;
-      if (merged.liveScreen === prev.liveScreen) {
-        if (prev._rawScreenLines !== undefined) merged._rawScreenLines = prev._rawScreenLines;
-        if (prev._screenSeq !== undefined) merged._screenSeq = prev._screenSeq;
-        if (prev._incParseCache !== undefined) merged._incParseCache = prev._incParseCache;
-        if (prev._liveMainHash !== undefined) merged._liveMainHash = prev._liveMainHash;
-      }
+      if (keepPrevLiveScreen) merged.liveScreen = prev.liveScreen;
+      if (merged.liveScreen === prev.liveScreen) preserveLiveScreenMeta(prev, merged);
       if (merged.steps !== undefined || prev._detailHydrated) merged._detailHydrated = true;
     }
     const statusChanged = prev.st !== merged.st;
@@ -4621,6 +4629,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
       if (!pt) continue;
       const prevScr = getTaskLiveScreenText(pt);
+      const keepActiveScrAcrossBlankSnap = Boolean(
+        prevScr && !nt.liveScreen
+        && nt.st !== 'inbox' && nt.st !== 'archived' && nt.st !== 'done' && nt.st !== 'cancelled'
+      );
+      if (keepActiveScrAcrossBlankSnap) {
+        nt.liveScreen = prevScr;
+      }
       if (prevScr && nt.liveScreen === prevScr) {
         if (pt._liveMainHash) {
           nt._liveMainHash = pt._liveMainHash;
@@ -13428,7 +13443,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         }
         if (res?.task) {
           optPromo?.commit();
-          applyTaskDelta(res.task, res.stateVersion);
+          applyTaskDelta(res.task, res.stateVersion, { preserveHydrated: true });
         } else if (isFollowUpPrompt) {
           if (optPromo) optPromo.extend(4000);
           const curTk = (ui.snap?.tasks || []).find(x => x.id === taskId);
