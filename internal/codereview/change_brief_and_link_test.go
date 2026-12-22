@@ -179,12 +179,12 @@ func TestHistoricalMRGenerateChangeBriefAndLinkTask(t *testing.T) {
 	if !strings.Contains(capturedPrompt, "WTFP-1987") || !strings.Contains(capturedPrompt, "默认关闭未满 14 岁采集") {
 		t.Fatalf("expected linked task context in AI prompt, got:\n%s", capturedPrompt)
 	}
-	if !strings.Contains(capturedPrompt, "### 设计方案评审") {
-		t.Fatalf("expected design evaluation section in ChangeBrief prompt, got:\n%s", capturedPrompt)
+	if !strings.Contains(capturedPrompt, "### 设计方案评审") || !strings.Contains(capturedPrompt, "### 上线风险与方案依赖") {
+		t.Fatalf("expected design evaluation and release risk/dependency sections in ChangeBrief prompt, got:\n%s", capturedPrompt)
 	}
 	_, revPrompt, _ := BuildReviewPrompt(ReviewPromptInput{MR: CodeupMR{RepoName: "bffoona", LocalID: "312", Title: "test"}})
-	if !strings.Contains(revPrompt, "### 设计方案评审") {
-		t.Fatalf("expected design evaluation section in Review prompt")
+	if !strings.Contains(revPrompt, "### 设计方案评审") || !strings.Contains(revPrompt, "### 上线风险与方案依赖") {
+		t.Fatalf("expected design evaluation and release risk/dependency sections in Review prompt")
 	}
 	cleaned := summarizeLinkedDescription("**前置条件：**\n![图片](https://devops.aliyun.com/file?id=1)\n[需求文档](https://example.com) **首页加载慢**", 120)
 	if strings.Contains(cleaned, "**") || strings.Contains(cleaned, "https://") || !strings.Contains(cleaned, "首页加载慢") {

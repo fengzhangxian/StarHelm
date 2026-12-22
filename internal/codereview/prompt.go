@@ -75,7 +75,7 @@ func BuildReviewPrompt(in ReviewPromptInput) (sysPrompt, userPrompt string, allo
 	b.WriteString("4. 有问题精准定位：如果发现实质问题，`verdict` 填 `\"issues\"`。每条问题区分 `severity`：`blocker`（必须修改，会影响正确性/稳定性/数据安全/兼容性）或 `suggestion`（有价值的改进建议，不强制阻塞）。\n")
 	b.WriteString("5. 精确引用行号：下方 Diff 每一行已预先标注新文件行号（如 `L142: + ...`）。`filePath` 必须使用 Diff 中的相对路径，`line` 必须直接填 `L` 后面的整数行号（如 `142`），不要自己重算偏移。\n")
 	b.WriteString("6. 同步输出 `changeBrief`（仅展示给评审人本人帮助快速看懂本次提交，**不会**发到云效，因此与简短的 `summary` 分开）：\n")
-	b.WriteString("   - 使用清晰、自然、直白的中文 Markdown（禁用空话和 AI 套话），控制在 250~750 字内，让评审人快速判断改动目的、设计优劣和业务逻辑是否合理：\n")
+	b.WriteString("   - 使用清晰、自然、直白的中文 Markdown（禁用空话和 AI 套话），控制在 300~900 字内，让评审人快速判断改动目的、设计优劣、业务逻辑以及上线风险和依赖：\n")
 	b.WriteString("   - `### 改动目的`：结合关联需求/缺陷、MR 说明与代码改动，1~2 句说清这次提交要解决什么问题；若未关联需求，也根据代码如实说明。\n")
 	b.WriteString("   - `### 核心改动点`：按功能/模块归类列出实际改动（带上关键相对文件名，用反引号包裹，如 `` `FooService.java` ``，不要流水账罗列文件名）。\n")
 	b.WriteString("   - `### 设计方案要点`：提炼实现思路、接口/数据结构/表结构/配置/缓存/事务/并发/向后兼容等关键决策；若改动很简短可精炼为一两条。\n")
@@ -83,6 +83,9 @@ func BuildReviewPrompt(in ReviewPromptInput) (sysPrompt, userPrompt string, allo
 	b.WriteString("   - `### 设计方案评审`：站在技术负责人视角客观评价本次设计方案的优缺点，分成两小点：\n")
 	b.WriteString("     - **优点**：具体指出设计合理、复用得当、解耦清晰、性能/并发/安全/兼容性做得好的地方（禁止空泛夸奖）。\n")
 	b.WriteString("     - **缺点与权衡**：客观指出潜在局限、隐含假设、边界风险、维护或扩展成本，以及是否存在更稳妥的替代方案；若是小修小补，直接评估是否治本、有无副作用。\n")
+	b.WriteString("   - `### 上线风险与方案依赖`：帮助评审人把控上线窗口与发布协同，分成两小点：\n")
+	b.WriteString("     - **上线风险**：标明风险等级（低/中/高）并聚焦发布与灰度期的真实隐患，如存量数据或旧客户端兼容、缓存/索引切换抖动、配置缺失或热更新边界、SQL 锁表或慢查询、回滚难度及上线后需盯防的关键指标；低风险改动简短说明即可，不危言耸听。\n")
+	b.WriteString("     - **方案依赖**：列明上线前后的前置条件或跨端协同项（如 SQL/索引迁移、Apollo 配置新增或修改、上下游服务/前端/App 配套发布顺序、历史数据回刷或索引重建等）；若无外部依赖，直接写「无外部依赖」。\n")
 	if in.PreviousRound != nil {
 		b.WriteString("   - `### 本轮新增改动`：简要说明相对上一轮评审后新推送了哪些修改。\n")
 	}
@@ -94,7 +97,7 @@ func BuildReviewPrompt(in ReviewPromptInput) (sysPrompt, userPrompt string, allo
 	}
 
 	b.WriteString("\n严格 JSON 输出格式：\n")
-	b.WriteString(`{"verdict":"pass|issues","summary":"简短自然的整体评审意见（1~3句，直接发往云效）","changeBrief":"给评审人看的 Markdown 改动解读（含改动目的、核心改动点、设计方案要点、业务逻辑与流转、设计方案评审[优缺点与权衡]，必要时含 flowchart mermaid）","inspectedLocalRepo":"可选：若查了本地仓库填仓库名","findings":[{"severity":"blocker|suggestion","filePath":"相对文件路径","line":142,"title":"一句话问题标题","detail":"直接说明问题原因与可能后果（1~2句）","suggestion":"具体改法（简明，可留空）"}]}` + "\n\n")
+	b.WriteString(`{"verdict":"pass|issues","summary":"简短自然的整体评审意见（1~3句，直接发往云效）","changeBrief":"给评审人看的 Markdown 改动解读（含改动目的、核心改动点、设计方案要点、业务逻辑与流转、设计方案评审[优缺点与权衡]、上线风险与方案依赖，必要时含 flowchart mermaid）","inspectedLocalRepo":"可选：若查了本地仓库填仓库名","findings":[{"severity":"blocker|suggestion","filePath":"相对文件路径","line":142,"title":"一句话问题标题","detail":"直接说明问题原因与可能后果（1~2句）","suggestion":"具体改法（简明，可留空）"}]}` + "\n\n")
 
 	b.WriteString("【MR 基本信息】\n")
 	b.WriteString(fmt.Sprintf("- 仓库：%s\n", fallbackStr(in.MR.RepoName, in.MR.RepoID)))
@@ -638,14 +641,17 @@ func BuildChangeBriefPrompt(in ReviewPromptInput) (sysPrompt, userPrompt string)
 	sysPrompt = "你是一位务实、经验丰富的技术负责人助手。请根据提供的云效 MR 信息、关联需求上下文与代码变更，输出清晰、自然、直白的中文 Markdown 改动解读，帮助评审人快速判断改动目的、设计方案和业务逻辑是否合理。直接输出 Markdown 正文（禁止 AI 套话和空泛评价）。"
 
 	var b strings.Builder
-	b.WriteString("请为下面这个云效代码合并请求（MR）生成「改动解读」，控制在 250~750 字，按以下结构输出：\n")
+	b.WriteString("请为下面这个云效代码合并请求（MR）生成「改动解读」，控制在 300~900 字，按以下结构输出：\n")
 	b.WriteString("- `### 改动目的`：结合关联需求/缺陷、MR 说明与代码改动，1~2 句说清这次提交解决什么问题；未关联需求时据代码如实说明。\n")
 	b.WriteString("- `### 核心改动点`：按功能/模块归类列出具体改动，带关键相对文件名（用反引号包裹，如 `` `FooService.java` ``），不要平铺文件名流水账。\n")
 	b.WriteString("- `### 设计方案要点`：提炼接口、数据结构、表结构、配置、缓存、事务、并发或兼容性等关键设计思路。\n")
 	b.WriteString("- `### 业务逻辑与流转`：用直白的业务语言说明主流程、关键判断分支和边界行为；仅当涉及多步流转、状态变化或跨模块链路时，附一段简洁的 ` ```mermaid ` 流程图（严格用 `flowchart LR` 或 `flowchart TD`，节点不超过 10 个，文案简短且不写 HTML 标签）；简单改动不强行画图。\n")
 	b.WriteString("- `### 设计方案评审`：站在技术负责人视角客观评价本次设计方案的优缺点，分成两小点：\n")
 	b.WriteString("  - **优点**：具体指出设计合理、复用得当、解耦清晰、性能/并发/安全/兼容性做得好的地方（禁止空泛夸奖）。\n")
-	b.WriteString("  - **缺点与权衡**：客观指出潜在局限、隐含假设、边界风险、维护或扩展成本，以及是否存在更稳妥的替代方案；若是小修小补，直接评估是否治本、有无副作用。\n\n")
+	b.WriteString("  - **缺点与权衡**：客观指出潜在局限、隐含假设、边界风险、维护或扩展成本，以及是否存在更稳妥的替代方案；若是小修小补，直接评估是否治本、有无副作用。\n")
+	b.WriteString("- `### 上线风险与方案依赖`：帮助评审人把控上线窗口与发布协同，分成两小点：\n")
+	b.WriteString("  - **上线风险**：标明风险等级（低/中/高）并聚焦发布与灰度期的真实隐患，如存量数据或旧客户端兼容、缓存/索引切换抖动、配置缺失或热更新边界、SQL 锁表或慢查询、回滚难度及上线后需盯防的关键指标；低风险改动简短说明即可，不危言耸听。\n")
+	b.WriteString("  - **方案依赖**：列明上线前后的前置条件或跨端协同项（如 SQL/索引迁移、Apollo 配置新增或修改、上下游服务/前端/App 配套发布顺序、历史数据回刷或索引重建等）；若无外部依赖，直接写「无外部依赖」。\n\n")
 
 	b.WriteString("【MR 基本信息】\n")
 	b.WriteString(fmt.Sprintf("- 仓库：%s #%s\n", fallbackStr(in.MR.RepoName, in.MR.RepoID), in.MR.LocalID))
