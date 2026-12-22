@@ -2014,17 +2014,101 @@ func (s *Service) persistRemoteTaskScreenAsync(taskID, screen string, seq, fetch
 	}()
 }
 
-func (s *Service) getRemoteTaskScreen(ctx context.Context, remote *remoteTaskOwner) map[string]any {
+func isRemoteScreenStreamEligible(tk *domain.Task) bool {
+	if tk == nil {
+		return true
+	}
+	switch tk.Status {
+	case domain.StatusInbox, domain.StatusDone, domain.StatusCancelled, domain.StatusArchived:
+		return false
+	default:
+		return true
+	}
+}
+
+func (s *Service) stopRemoteScreenStream() {
+	if connMgr := s.currentConnectManager(); connMgr != nil {
+		connMgr.StopRemoteTaskScreenWatch()
+	}
+}
+
+func (s *Service) ensureRemoteScreenStream(ctx context.Context, remote *remoteTaskOwner) {
+	if s == nil || remote == nil || strings.TrimSpace(remote.OwnerHostID) == "" || strings.TrimSpace(remote.TaskID) == "" {
+		return
+	}
+	if !isRemoteScreenStreamEligible(remote.Task) {
+		s.stopRemoteScreenStream()
+		return
+	}
+	connMgr := s.currentConnectManager()
+	if connMgr == nil {
+		return
+	}
+	localTaskID := strings.TrimSpace(remote.TaskID)
+	syncKey := strings.TrimSpace(remote.SyncKey)
+	connMgr.WatchRemoteTaskScreen(ctx, remote.OwnerHostID, localTaskID, localTaskID, syncKey, func(tid string, payload map[string]any) {
+		if s.ctrl != nil {
+			s.ctrl.PushEvent("task:screen", payload)
+		}
+		// Debounced persistence of full remote frames to local SQLite (at most once every 3s)
+		// so offline fallback stays fresh without adding SQLite write latency to 30ms live frames.
+		isDelta, _ := payload["delta"].(bool)
+		isDockOnly, _ := payload["dockOnly"].(bool)
+		scr, _ := payload["screen"].(string)
+		if !isDelta && !isDockOnly && strings.TrimSpace(scr) != "" && s.store != nil {
+			now := time.Now()
+			shouldPersist := false
+			s.remoteScreenPersistMu.Lock()
+			if s.remoteStreamPersistAt == nil {
+				s.remoteStreamPersistAt = make(map[string]time.Time)
+			}
+			if now.Sub(s.remoteStreamPersistAt[tid]) >= 3*time.Second {
+				s.remoteStreamPersistAt[tid] = now
+				shouldPersist = true
+			}
+			s.remoteScreenPersistMu.Unlock()
+			if shouldPersist {
+				seq := extractUint64Field(payload, "seq")
+				fetchToken := s.remoteScreenFetchCounter.Add(1)
+				s.persistRemoteTaskScreenAsync(tid, scr, seq, fetchToken, true)
+			}
+		}
+	})
+}
+
+func (s *Service) syncRemoteScreenStreamForFocus(ctx context.Context, taskID string) {
+	tid := strings.TrimSpace(taskID)
+	if tid == "" {
+		s.stopRemoteScreenStream()
+		return
+	}
+	if remote, ok := s.resolveRemoteTaskOwner(ctx, tid); ok && isRemoteScreenStreamEligible(remote.Task) {
+		s.ensureRemoteScreenStream(ctx, remote)
+		return
+	}
+	s.stopRemoteScreenStream()
+}
+
+func (s *Service) getRemoteTaskScreen(ctx context.Context, remote *remoteTaskOwner, sinceSeqArg ...uint64) map[string]any {
+	var sinceSeq uint64
+	if len(sinceSeqArg) > 0 {
+		sinceSeq = sinceSeqArg[0]
+	}
+	s.ensureRemoteScreenStream(ctx, remote)
 	rCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 
 	fetchToken := s.remoteScreenFetchCounter.Add(1)
 	connMgr := s.currentConnectManager()
+	streamActive := connMgr != nil && connMgr.RemoteScreenStreamActive(remote.TaskID)
 	payload := map[string]any{
 		"taskId": remote.TaskID,
 	}
 	if remote.SyncKey != "" {
 		payload["syncKey"] = remote.SyncKey
+	}
+	if sinceSeq > 0 {
+		payload["sinceSeq"] = sinceSeq
 	}
 
 	resp, err := connMgr.CallPeerAction(rCtx, remote.OwnerHostID, "mobile.getTaskScreen", payload, "")
@@ -2033,6 +2117,7 @@ func (s *Service) getRemoteTaskScreen(ctx context.Context, remote *remoteTaskOwn
 		dockScreen := ""
 		var seq uint64
 		live := false
+		unchanged := false
 		if mp, ok := resp.Data.(map[string]any); ok {
 			if sv, ok := mp["screen"].(string); ok {
 				screen = sv
@@ -2044,24 +2129,32 @@ func (s *Service) getRemoteTaskScreen(ctx context.Context, remote *remoteTaskOwn
 			if lv, ok := mp["live"].(bool); ok {
 				live = lv
 			}
+			if uv, ok := mp["unchanged"].(bool); ok {
+				unchanged = uv
+			}
 		}
 		if !live && remote.Task != nil && (remote.Task.Status == domain.StatusRunning || remote.Task.Status == domain.StatusNeedsMe) {
 			live = true
 		}
-		if s.store != nil && strings.TrimSpace(screen) != "" && strings.TrimSpace(remote.TaskID) != "" {
+		if !unchanged && s.store != nil && strings.TrimSpace(screen) != "" && strings.TrimSpace(remote.TaskID) != "" {
 			s.persistRemoteTaskScreenAsync(remote.TaskID, screen, seq, fetchToken, live)
 		}
-		return map[string]any{
-			"taskId":          remote.TaskID,
-			"screen":          screen,
-			"dockScreen":      dockScreen,
-			"seq":             seq,
-			"live":            live,
-			"remoteHostId":    remote.OwnerHostID,
-			"remoteHostName":  remote.OwnerName,
-			"remoteReachable": true,
-			"remoteError":     "",
+		out := map[string]any{
+			"taskId":             remote.TaskID,
+			"screen":             screen,
+			"dockScreen":         dockScreen,
+			"seq":                seq,
+			"live":               live,
+			"remoteHostId":       remote.OwnerHostID,
+			"remoteHostName":     remote.OwnerName,
+			"remoteReachable":    true,
+			"remoteError":        "",
+			"remoteStreamActive": streamActive,
 		}
+		if unchanged {
+			out["unchanged"] = true
+		}
+		return out
 	}
 
 	// Owner host offline or unreachable: cleanly fall back to local persisted snapshot.
@@ -2076,15 +2169,16 @@ func (s *Service) getRemoteTaskScreen(ctx context.Context, remote *remoteTaskOwn
 		}
 	}
 	return map[string]any{
-		"taskId":          remote.TaskID,
-		"screen":          scr,
-		"dockScreen":      "",
-		"seq":             seq,
-		"live":            false,
-		"remoteHostId":    remote.OwnerHostID,
-		"remoteHostName":  remote.OwnerName,
-		"remoteReachable": false,
-		"remoteError":     errMsg,
+		"taskId":             remote.TaskID,
+		"screen":             scr,
+		"dockScreen":         "",
+		"seq":                seq,
+		"live":               false,
+		"remoteHostId":       remote.OwnerHostID,
+		"remoteHostName":     remote.OwnerName,
+		"remoteReachable":    false,
+		"remoteError":        errMsg,
+		"remoteStreamActive": false,
 	}
 }
 

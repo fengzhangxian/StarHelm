@@ -588,11 +588,51 @@
           </div>
           <div class="s-field et-desc-field" id="etDescField">
             <label for="etDesc"><span>详细描述 / 正文</span></label>
-            <textarea id="etDesc" class="native-ta" placeholder="任务描述、背景或验收要求..."></textarea>
+            <div class="md-editor-shell et-md-shell" data-et-editor="et-desc">
+              <div class="md-toolbar" data-md-scope="et-desc">
+                <div class="md-tb-grp">
+                  <button class="md-tb-btn" type="button" data-md-act="bold" data-md-scope="et-desc" title="加粗 (Ctrl+B)">B</button>
+                  <button class="md-tb-btn is-italic" type="button" data-md-act="italic" data-md-scope="et-desc" title="斜体 (Ctrl+I)">I</button>
+                  <button class="md-tb-btn is-strike" type="button" data-md-act="strike" data-md-scope="et-desc" title="删除线">S</button>
+                  <span class="md-tb-sep"></span>
+                  <button class="md-tb-btn" type="button" data-md-act="h3" data-md-scope="et-desc" title="标题">H</button>
+                  <button class="md-tb-btn" type="button" data-md-act="ul" data-md-scope="et-desc" title="无序列表">• 列表</button>
+                  <button class="md-tb-btn" type="button" data-md-act="ol" data-md-scope="et-desc" title="有序列表">1. 序号</button>
+                  <button class="md-tb-btn" type="button" data-md-act="quote" data-md-scope="et-desc" title="引用块">&gt; 引用</button>
+                  <span class="md-tb-sep"></span>
+                  <button class="md-tb-btn is-mono" type="button" data-md-act="code" data-md-scope="et-desc" title="行内代码">&lt;/&gt;</button>
+                  <button class="md-tb-btn is-mono" type="button" data-md-act="codeblock" data-md-scope="et-desc" title="代码块">{ }</button>
+                  <button class="md-tb-btn" type="button" data-md-act="link" data-md-scope="et-desc" title="插入超链接">链接</button>
+                </div>
+                <button class="md-tb-btn" type="button" data-md-mode-toggle="et-desc" title="切换到 Markdown 源码模式">源码</button>
+              </div>
+              <div class="md-wysiwyg is-et-desc is-empty" id="etDescWysiwyg" contenteditable="true" data-placeholder="任务描述、背景或验收要求..."></div>
+              <textarea id="etDesc" class="native-ta et-md-src" placeholder="任务描述、背景或验收要求..." style="display:none"></textarea>
+            </div>
           </div>
           <div class="s-field et-notes-field" id="etNotesField">
             <label for="etExtraNotes"><span>本地补充备注</span></label>
-            <textarea id="etExtraNotes" class="native-ta" placeholder="记录个人排查思路或给 AI 的额外约束..."></textarea>
+            <div class="md-editor-shell et-md-shell" data-et-editor="et-notes">
+              <div class="md-toolbar" data-md-scope="et-notes">
+                <div class="md-tb-grp">
+                  <button class="md-tb-btn" type="button" data-md-act="bold" data-md-scope="et-notes" title="加粗 (Ctrl+B)">B</button>
+                  <button class="md-tb-btn is-italic" type="button" data-md-act="italic" data-md-scope="et-notes" title="斜体 (Ctrl+I)">I</button>
+                  <button class="md-tb-btn is-strike" type="button" data-md-act="strike" data-md-scope="et-notes" title="删除线">S</button>
+                  <span class="md-tb-sep"></span>
+                  <button class="md-tb-btn" type="button" data-md-act="h3" data-md-scope="et-notes" title="标题">H</button>
+                  <button class="md-tb-btn" type="button" data-md-act="ul" data-md-scope="et-notes" title="无序列表">• 列表</button>
+                  <button class="md-tb-btn" type="button" data-md-act="ol" data-md-scope="et-notes" title="有序列表">1. 序号</button>
+                  <button class="md-tb-btn" type="button" data-md-act="quote" data-md-scope="et-notes" title="引用块">&gt; 引用</button>
+                  <span class="md-tb-sep"></span>
+                  <button class="md-tb-btn is-mono" type="button" data-md-act="code" data-md-scope="et-notes" title="行内代码">&lt;/&gt;</button>
+                  <button class="md-tb-btn is-mono" type="button" data-md-act="codeblock" data-md-scope="et-notes" title="代码块">{ }</button>
+                  <button class="md-tb-btn" type="button" data-md-act="link" data-md-scope="et-notes" title="插入超链接">链接</button>
+                </div>
+                <button class="md-tb-btn" type="button" data-md-mode-toggle="et-notes" title="切换到 Markdown 源码模式">源码</button>
+              </div>
+              <div class="md-wysiwyg is-et-notes is-empty" id="etNotesWysiwyg" contenteditable="true" data-placeholder="记录个人排查思路或给 AI 的额外约束..."></div>
+              <textarea id="etExtraNotes" class="native-ta et-md-src" placeholder="记录个人排查思路或给 AI 的额外约束..." style="display:none"></textarea>
+            </div>
           </div>
           <div class="s-field et-att-field" id="etAttField">
             <div class="cp-drop-zone nl-att-zone" id="etDropZone" data-drop-scope="edittask">

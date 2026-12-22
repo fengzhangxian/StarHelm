@@ -1102,6 +1102,7 @@
     }
     return aid === 'liveModel' || aid === 'liveEffort' || aid === 'liveMode' || aid === 'liveSandbox' ||
       aid === 'rwStationSel' || aid === 'rwFeedbackInput' || aid === 'taskCommentWysiwyg' || aid === 'cmtEditWysiwyg' ||
+      aid === 'etDescWysiwyg' || aid === 'etNotesWysiwyg' ||
       aid === 'taskCommentInput' || aid === 'cmtEditInput' || aid === 'cpAnswerInput' || aid === 'wbEditInput';
   };
   const formatLocalYMD = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -1171,9 +1172,11 @@
 
   function isLikelyLocalFilePath(raw) {
     const s = String(raw || '').trim();
-    if (!s || s.length > 260 || /\s|[;|&$`<>]/.test(s) || /^https?:\/\//i.test(s)) return false;
-    const { filePart } = parseLocalFileRef(s);
+    if (!s || s.length > 260 || /\s|[;|&$`<>?*]/.test(s) || /^https?:\/\//i.test(s)) return false;
+    const { filePart, baseName } = parseLocalFileRef(s);
     if (!LOCAL_FILE_EXT_RE.test(filePart)) return false;
+    // Reject shorthand like `FooMapper.java/.xml` where baseName is only a bare extension (`.xml`)
+    if (!baseName || /^\.[A-Za-z0-9]{1,10}$/.test(baseName)) return false;
     if (!/[\\/]/.test(filePart) && BRAND_JS_RE.test(filePart)) return false;
     return /[\\/]/.test(filePart) || /^[A-Za-z0-9_-]+\.[A-Za-z0-9]{1,10}$/.test(filePart);
   }
@@ -1189,6 +1192,61 @@
       return `<button type="button" class="md-file-pill is-img" data-open-local-image="${esc(filePart)}"${tidAttr} title="${esc(fullTip)}（点击预览图片）">${PILL_IMG_ICO}<span>${esc(shortLbl)}</span></button>`;
     }
     return `<button type="button" class="md-file-pill" data-open-local-file="${esc(filePart)}"${tidAttr} title="${esc(fullTip)}（点击打开本地文件）">${PILL_FILE_ICO}<span>${esc(shortLbl)}</span></button>`;
+  }
+
+  // Unified StarHelm theme-native vector icons replacing jarring OS color emojis in terminal & markdown prose.
+  const SH_STATUS_EMOJI_MAP = {
+    '✅': { cls: 'sh-status-ico is-ok', svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9.2"/><path d="m8.6 12.2 2.3 2.3 4.7-4.8"/></svg>' },
+    '✔️': { cls: 'sh-status-ico is-ok', svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>' },
+    '✔': { cls: 'sh-status-ico is-ok', svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>' },
+    '☑️': { cls: 'sh-status-ico is-ok', svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="3.5" width="17" height="17" rx="4"/><path d="m8.4 12.2 2.4 2.4 4.8-4.9"/></svg>' },
+    '❌': { cls: 'sh-status-ico is-err', svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9.2"/><path d="m15 9-6 6M9 9l6 6"/></svg>' },
+    '❎': { cls: 'sh-status-ico is-err', svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="3.5" width="17" height="17" rx="4"/><path d="m15 9-6 6M9 9l6 6"/></svg>' },
+    '✖️': { cls: 'sh-status-ico is-err', svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>' },
+    '✖': { cls: 'sh-status-ico is-err', svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>' },
+    '🚫': { cls: 'sh-status-ico is-err', svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9.2"/><path d="m5.5 5.5 13 13"/></svg>' },
+    '⛔': { cls: 'sh-status-ico is-err', svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9.2"/><path d="M8 12h8"/></svg>' },
+    '⚠️': { cls: 'sh-status-ico is-warn', svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.3 3.9 2.3 18a2 2 0 0 0 1.7 3h16a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4.5"/><path d="M12 17.2h.01"/></svg>' },
+    '⚠': { cls: 'sh-status-ico is-warn', svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.3 3.9 2.3 18a2 2 0 0 0 1.7 3h16a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4.5"/><path d="M12 17.2h.01"/></svg>' },
+    '⏳': { cls: 'sh-status-ico is-warn', svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 2h12M6 22h12M7 2v4.2a4 4 0 0 0 1.5 3.1L12 12l3.5-2.7A4 4 0 0 0 17 6.2V2M7 22v-4.2a4 4 0 0 1 1.5-3.1L12 12l3.5 2.7a4 4 0 0 1 1.5 3.1V22"/></svg>' },
+    '⌛': { cls: 'sh-status-ico is-warn', svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 2h12M6 22h12M7 2v4.2a4 4 0 0 0 1.5 3.1L12 12l3.5-2.7A4 4 0 0 0 17 6.2V2M7 22v-4.2a4 4 0 0 1 1.5-3.1L12 12l3.5 2.7a4 4 0 0 1 1.5 3.1V22"/></svg>' },
+    'ℹ️': { cls: 'sh-status-ico is-info', svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9.2"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>' },
+    'ℹ': { cls: 'sh-status-ico is-info', svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9.2"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>' },
+    '🟢': { cls: 'sh-status-dot is-ok' },
+    '🔴': { cls: 'sh-status-dot is-err' },
+    '🟠': { cls: 'sh-status-dot is-warn' },
+    '🟡': { cls: 'sh-status-dot is-warn' },
+    '🔵': { cls: 'sh-status-dot is-info' },
+    '⚪': { cls: 'sh-status-dot is-muted' },
+    '📌': { cls: 'sh-status-ico is-info', svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>' },
+    '💡': { cls: 'sh-status-ico is-warn', svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"/><path d="M9 18h6"/><path d="M10 22h4"/></svg>' },
+    '🔍': { cls: 'sh-status-ico is-muted', svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7.5"/><path d="m20 20-3.8-3.8"/></svg>' },
+    '🔧': { cls: 'sh-status-ico is-muted', svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>' },
+    '🛠️': { cls: 'sh-status-ico is-muted', svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>' },
+    '🛠': { cls: 'sh-status-ico is-muted', svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>' },
+    '🚀': { cls: 'sh-status-ico is-info', svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z"/><path d="M12 15l-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"/><path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0"/><path d="M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5"/></svg>' },
+    '🔒': { cls: 'sh-status-ico is-muted', svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>' },
+    '📋': { cls: 'sh-status-ico is-muted', svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/></svg>' },
+    '📝': { cls: 'sh-status-ico is-muted', svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>' },
+    '🤖': { cls: 'sh-status-ico is-muted', svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="8" width="16" height="12" rx="3"/><path d="M12 4v4"/><circle cx="9.5" cy="14" r="1"/><circle cx="14.5" cy="14" r="1"/></svg>' },
+    '💾': { cls: 'sh-status-ico is-muted', svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 3h11l5 5v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z"/><path d="M17 21v-7H7v7"/><path d="M7 3v5h8"/></svg>' },
+    '🔄': { cls: 'sh-status-ico is-muted', svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-15.5-6.3L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 15.5 6.3L21 16"/><path d="M16 16h5v5"/></svg>' },
+    '📅': { cls: 'sh-status-ico is-muted', svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg>' },
+    '⏱️': { cls: 'sh-status-ico is-muted', svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 1.5"/><path d="M9 2h6"/></svg>' },
+    '⏱': { cls: 'sh-status-ico is-muted', svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 1.5"/><path d="M9 2h6"/></svg>' },
+  };
+  const SH_STATUS_EMOJI_RE = /(?:✅|✔️|✔|☑️|❌|❎|✖️|✖|🚫|⛔|⚠️|⚠|⏳|⌛|ℹ️|ℹ|🟢|🔴|🟠|🟡|🔵|⚪|📌|💡|🔍|🔧|🛠️|🛠|🚀|🔒|📋|📝|🤖|💾|🔄|📅|⏱️|⏱)/g;
+  function replaceStatusEmojisWithSVGs(htmlStr, stashFn) {
+    if (!htmlStr || !SH_STATUS_EMOJI_RE.test(htmlStr)) return htmlStr;
+    SH_STATUS_EMOJI_RE.lastIndex = 0;
+    return htmlStr.replace(SH_STATUS_EMOJI_RE, ch => {
+      const spec = SH_STATUS_EMOJI_MAP[ch];
+      if (!spec) return ch;
+      const html = spec.svg
+        ? `<span class="${spec.cls}" data-raw-emoji="${esc(ch)}" aria-label="${esc(ch)}">${spec.svg}</span>`
+        : `<span class="${spec.cls}" data-raw-emoji="${esc(ch)}" aria-label="${esc(ch)}"></span>`;
+      return typeof stashFn === 'function' ? stashFn(html) : html;
+    });
   }
 
   function renderMdInline(raw, taskId, opts) {
@@ -1390,8 +1448,12 @@
     }
     // Bold, Italic, Strikethrough (word-boundary safe for V20261205__idx.sql & __init__.py!)
     s = formatEmphasis(s);
-    // Highlight @mentions (skip email addresses like a@b.com by requiring boundary before @)
-    s = s.replace(/(^|[\s(>：:，,。；;（])(@[\u4e00-\u9fa5A-Za-z0-9_.\-]{1,24})/g, '$1<span class="md-mention">$2</span>');
+    // Replace jarring OS color status emojis with uniform StarHelm vector icons (read-only render only)
+    if (!isPlain) {
+      s = replaceStatusEmojisWithSVGs(s);
+    }
+    // Highlight @mentions (skip email addresses like a@b.com by requiring non-ASCII-word boundary before @)
+    s = s.replace(/(^|[\s(>：:，,。；;（\u4e00-\u9fa5])(@[\u4e00-\u9fa5A-Za-z0-9_.\-]{1,24})/g, '$1<span class="md-mention">$2</span>');
     s = s.replace(/\u0000LINK(\d+)\u0000/g, (_, i) => linkTokens[Number(i)] || '');
     s = s.replace(/\u0000IMG(\d+)\u0000/g, (_, i) => imgTokens[Number(i)] || '');
     s = s.replace(/\u0000CODE(\d+)\u0000/g, (_, i) => codeTokens[Number(i)] || '');
@@ -6577,8 +6639,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       dueBtn.classList.toggle('has-items', dueCnt > 0);
     }
     if (pinBtn) {
-      pinBtn.classList.toggle('active', !inSmart && Boolean(ui.quickPinnedOnly));
+      const pinActive = !inSmart && Boolean(ui.quickPinnedOnly);
+      pinBtn.classList.toggle('active', pinActive);
       pinBtn.classList.toggle('has-items', pinCnt > 0);
+      pinBtn.style.display = (pinCnt > 0 || pinActive) ? '' : 'none';
     }
     if (unsplitBtn) {
       unsplitBtn.classList.toggle('active', !inSmart && ui.splitFilter === 'unsplit');
@@ -9001,6 +9065,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         : `<button type="button" class="t-path is-clickable" data-open-local-file="${esc(filePart)}" title="点击打开文件：${esc(filePart)}">${candidate}</button>`;
       return `${pre}${stash(html)}`;
     });
+    s = replaceStatusEmojisWithSVGs(s, stash);
     return s.replace(/\u0000ATOK(\d+)\u0000/g, (_, i) => tokens[Number(i)] || '');
   }
 
@@ -9232,6 +9297,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         : `<button type="button" class="t-path is-clickable" data-open-local-file="${esc(filePart)}" title="点击打开文件：${esc(filePart)}">${candidate}</button>`;
       return `${pre}${stash(html)}`;
     });
+    // 5.5. Unified StarHelm vector status icons BEFORE bold/italic stashing so emojis inside **bold** headings/tables also convert!
+    s = replaceStatusEmojisWithSVGs(s, stash);
     // 6. Markdown bold-italic (***text***), bold (**text** / __text__), strikethrough (~~text~~), and italic (*text*)
     //    Stash tags so highlightParens can NEVER wrap across HTML tag boundaries!
     s = s.replace(/\*\*\*((?:(?!\*\*\*)[^\n])+?)\*\*\*/g, (_, bi) => stash(`<strong class="t-strong"><em>${bi.trim()}</em></strong>`));
@@ -9239,7 +9306,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     s = s.replace(/(^|[\s(（\[「『:：,，])__((?:(?!__)[^\n\s](?:[^\n]*?[^\n\s])?))__(?=[\s)）\]」』.,;:!?。，；：！？]|$)/g, (_, pre, bold) => `${pre}${stash(`<strong class="t-strong">${bold}</strong>`)}`);
     s = s.replace(/~~([^~\n]+?)~~/g, (_, del) => stash(`<del class="t-strike">${del}</del>`));
     s = s.replace(/(^|[\s(（\[「『:：,，\u4e00-\u9fff])\*(?![.,/\\])([^\s*\n](?:[^*\n]*?[^\s*\n])?)\*(?=[\s)）\]」』.,;:!?。，；：！？\u4e00-\u9fff]|$)/g, (_, pre, em) => `${pre}${stash(`<em>${em}</em>`)}`);
-    // 7. Status badges (safe: URLs & file paths are already tokenized!)
+    // 7. Status badges (safe: URLs, code & file paths are already tokenized!)
     s = s.replace(/\b(PASS|PASSED|SUCCESS|OK)\b/g, (_, w) => stash(`<span class="t-badge-ok">${w}</span>`));
     s = s.replace(/\b(FAIL|FAILED|ERROR|EXCEPTION)\b/g, (_, w) => stash(`<span class="t-badge-err">${w}</span>`));
     s = s.replace(/\b(WARN|WARNING)\b/g, (_, w) => stash(`<span class="t-badge-warn">${w}</span>`));
@@ -9975,7 +10042,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   function renderTermPillsHTML(pillRows) {
     if (!pillRows || !pillRows.length) return '';
     return pillRows.map(row => `<div class="term-pl-row">${row.map(p => {
-      const inner = esc(p.text).replace(/\s*[│|]\s*/g, '<span class="term-pl-sep">│</span>');
+      const inner = replaceStatusEmojisWithSVGs(esc(p.text)).replace(/\s*[│|]\s*/g, '<span class="term-pl-sep">│</span>');
       return `<span class="term-pl-pill ${p.cls}">${inner}</span>`;
     }).join('')}</div>`).join('');
   }
@@ -12616,11 +12683,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       <div class="term-shell${ui.termExpanded ? ' is-expanded' : ''}${ui.termCompactMode ? ' is-compact-term' : ''}" id="termShell" data-term-task="${esc(t.id)}"${canInteract ? ` data-drop-scope="term:${esc(t.id)}"` : ''}>
         <div class="term-hd">
           <div class="term-hd-l">
-            <span class="term-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="term-hd-ico" aria-hidden="true"><svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg></span>
             <span class="term-title" title="${esc(t.workspacePath || titleLabel)}">${esc(titleLabel)}</span>
             <span class="term-live-badge ${liveBadgeIdle ? 'is-idle' : ''}">${esc(liveBadgeText)}</span>
           </div>
           <div class="term-hd-r">
+            ${remoteState && remoteState.reachable ? `
+            <button type="button" class="term-btn is-remote-act" data-sync-refresh-remote-screen="${esc(t.id)}" title="立即从「${esc(remoteState.hostName)}」刷新远程画面">刷新</button>
+            <button type="button" class="term-btn is-remote-act" data-sync-handoff-task="${esc(t.id)}" title="将任务所有权与最新工作区增量包切换到本机执行">接管到本机</button>
+            <span class="term-hd-sep" aria-hidden="true"></span>` : ''}
             <button type="button" class="term-btn term-btn-ico" data-term-jump="prev" title="上一轮提问 / 回到顶部" aria-label="上一轮提问或回到顶部"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg></button>
             <button type="button" class="term-btn term-btn-ico" data-term-jump="next" title="下一轮提问 / 回到底部" aria-label="下一轮提问或回到底部"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></svg></button>
             <button type="button" class="term-btn${ui.termCompactMode ? ' is-active' : ''}" id="btnToggleTermCompact" title="精简视图：隐藏思考过程与工具调用，只看对话与结论">${ui.termCompactMode ? '精简中' : '精简'}</button>
@@ -13545,7 +13616,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             ...(Number(res.seq) > 0 ? { seq: Number(res.seq) } : {}),
           });
         }
-        window.StarHelmSync?.nudgeRemoteScreenRefresh?.(taskId, 450);
+        window.StarHelmSync?.nudgeRemoteScreenRefresh?.(taskId, 80);
       } catch (err) {
         optPromo?.rollback();
         removeOptimisticTermEcho(taskId, opts.echoId || '', opts.text || '');
@@ -14374,6 +14445,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         const alt = node.getAttribute('data-inline-alt') || node.getAttribute('data-lb-title') || img?.getAttribute('alt') || '图片';
         return url ? `![${alt}](${url})` : '';
       }
+      if (node.classList?.contains('sh-status-ico') || node.classList?.contains('sh-status-dot')) {
+        return node.getAttribute('data-raw-emoji') || node.getAttribute('aria-label') || '';
+      }
       if (node.classList?.contains('md-img-loading') || node.classList?.contains('md-img-cap') || node.classList?.contains('t3-code-hd')) return '';
       if (node.classList?.contains('md-file-pill')) {
         const rawRef = node.getAttribute('data-open-local-file') || node.getAttribute('data-open-local-image') || '';
@@ -14501,11 +14575,73 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     el.classList.toggle('is-empty', !txt && !hasMedia);
   }
 
+  function getEtEditorEls(scope) {
+    const isDesc = scope === 'et-desc';
+    const shell = document.querySelector(`#editTaskModal .et-md-shell[data-et-editor="${scope}"]`);
+    return {
+      shell,
+      isDesc,
+      wysiwyg: $(isDesc ? '#etDescWysiwyg' : '#etNotesWysiwyg'),
+      textarea: $(isDesc ? '#etDesc' : '#etExtraNotes'),
+      modeBtn: shell?.querySelector(`[data-md-mode-toggle="${scope}"]`),
+      isSrc: Boolean(isDesc ? ui.etSourceDesc : ui.etSourceNotes),
+    };
+  }
+
+  function getEtEditorMarkdown(scope) {
+    const { wysiwyg, textarea, isSrc } = getEtEditorEls(scope);
+    if (isSrc) return textarea ? String(textarea.value || '') : '';
+    if (wysiwyg) return htmlToMarkdown(wysiwyg);
+    return textarea ? String(textarea.value || '') : '';
+  }
+
+  function applyEtEditorModeVisibility(scope) {
+    const { wysiwyg, textarea, modeBtn, isSrc } = getEtEditorEls(scope);
+    if (wysiwyg) wysiwyg.style.display = isSrc ? 'none' : '';
+    if (textarea) textarea.style.display = isSrc ? '' : 'none';
+    if (modeBtn) {
+      modeBtn.classList.toggle('active', isSrc);
+      modeBtn.textContent = isSrc ? '预览模式' : '源码';
+      modeBtn.title = isSrc ? '切换回所见即所得预览编辑模式' : '切换到 Markdown 源码模式';
+    }
+  }
+
+  function setEtEditorContent(scope, mdText, taskId) {
+    const raw = String(mdText || '');
+    const { wysiwyg, textarea } = getEtEditorEls(scope);
+    if (textarea) textarea.value = raw;
+    if (wysiwyg) {
+      wysiwyg.innerHTML = raw.trim() ? renderMarkdown(raw, taskId || ui.editTaskId || '', { plain: true }) : '';
+      syncWysiwygEmptyClass(wysiwyg);
+    }
+    applyEtEditorModeVisibility(scope);
+  }
+
+  function toggleEtEditorMode(scope) {
+    const currentMd = getEtEditorMarkdown(scope);
+    if (scope === 'et-desc') ui.etSourceDesc = !ui.etSourceDesc;
+    else ui.etSourceNotes = !ui.etSourceNotes;
+    setEtEditorContent(scope, currentMd, ui.editTaskId);
+    const { wysiwyg, textarea, isSrc } = getEtEditorEls(scope);
+    const target = isSrc ? textarea : wysiwyg;
+    if (target) target.focus();
+  }
+
   function refreshToolbarActiveStates() {
     const activeEl = document.activeElement;
     if (!activeEl || !activeEl.classList?.contains('md-wysiwyg')) return;
-    const scope = activeEl.id === 'cmtEditWysiwyg' ? 'edit' : 'main';
-    const tb = getActiveCommentRoot().querySelector(`.md-toolbar[data-md-scope="${scope}"]`);
+    let scope = 'main';
+    let root = getActiveCommentRoot();
+    if (activeEl.id === 'cmtEditWysiwyg') {
+      scope = 'edit';
+    } else if (activeEl.id === 'etDescWysiwyg') {
+      scope = 'et-desc';
+      root = $('#editTaskModal') || document;
+    } else if (activeEl.id === 'etNotesWysiwyg') {
+      scope = 'et-notes';
+      root = $('#editTaskModal') || document;
+    }
+    const tb = root.querySelector(`.md-toolbar[data-md-scope="${scope}"]`);
     if (!tb) return;
     const check = (act, cmd) => {
       let on = false;
@@ -14543,11 +14679,20 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }
 
   function applyMdFormat(scope, act) {
-    const root = getActiveCommentRoot();
+    const isEtScope = scope === 'et-desc' || scope === 'et-notes';
+    const root = isEtScope ? ($('#editTaskModal') || document) : getActiveCommentRoot();
     const cmtTid = getActiveCommentTaskId();
-    const isSrc = scope === 'edit' ? ui.cmtSourceEdit : ui.cmtSourceMain;
+    const isSrc = scope === 'et-desc'
+      ? Boolean(ui.etSourceDesc)
+      : scope === 'et-notes'
+        ? Boolean(ui.etSourceNotes)
+        : (scope === 'edit' ? ui.cmtSourceEdit : ui.cmtSourceMain);
     if (isSrc) {
-      const targetId = scope === 'edit' ? 'cmtEditInput' : 'taskCommentInput';
+      const targetId = scope === 'et-desc'
+        ? 'etDesc'
+        : scope === 'et-notes'
+          ? 'etExtraNotes'
+          : (scope === 'edit' ? 'cmtEditInput' : 'taskCommentInput');
       const el = root.querySelector('#' + targetId);
       if (!el) return;
       el.focus();
@@ -14594,15 +14739,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
       el.value = val.slice(0, start) + ins + val.slice(end);
       el.setSelectionRange(curStart, curEnd);
-      autoSizeMdTextarea(el);
-      if (scope === 'main' && cmtTid) ui.drafts['cmt:' + cmtTid] = el.value;
-      if (scope === 'main') syncCommentSubmitBtn(el);
-      if (scope === 'edit' && ui.editingComment) ui.editingComment.content = el.value;
+      if (!isEtScope) {
+        autoSizeMdTextarea(el);
+        if (scope === 'main' && cmtTid) ui.drafts['cmt:' + cmtTid] = el.value;
+        if (scope === 'main') syncCommentSubmitBtn(el);
+        if (scope === 'edit' && ui.editingComment) ui.editingComment.content = el.value;
+      }
       return;
     }
 
     // Default WYSIWYG rich preview editing mode!
-    const wId = scope === 'edit' ? 'cmtEditWysiwyg' : 'taskCommentWysiwyg';
+    const wId = scope === 'et-desc'
+      ? 'etDescWysiwyg'
+      : scope === 'et-notes'
+        ? 'etNotesWysiwyg'
+        : (scope === 'edit' ? 'cmtEditWysiwyg' : 'taskCommentWysiwyg');
     const ed = root.querySelector('#' + wId);
     if (!ed) return;
     ed.focus();
@@ -14646,9 +14797,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
     syncWysiwygEmptyClass(ed);
     const md = htmlToMarkdown(ed);
-    if (scope === 'main' && ui.selectedId) ui.drafts['cmt:' + ui.selectedId] = md;
-    if (scope === 'main') syncCommentSubmitBtn(ed);
-    if (scope === 'edit' && ui.editingComment) ui.editingComment.content = md;
+    if (scope === 'et-desc') {
+      const ta = $('#etDesc');
+      if (ta) ta.value = md;
+    } else if (scope === 'et-notes') {
+      const ta = $('#etExtraNotes');
+      if (ta) ta.value = md;
+    } else {
+      if (scope === 'main' && ui.selectedId) ui.drafts['cmt:' + ui.selectedId] = md;
+      if (scope === 'main') syncCommentSubmitBtn(ed);
+      if (scope === 'edit' && ui.editingComment) ui.editingComment.content = md;
+    }
     refreshToolbarActiveStates();
   }
 
@@ -15923,8 +16082,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         </div>
       </div>` : '';
 
+    const curStreamView = getTaskStreamView(t);
+    const isTermFocus = curStreamView === 'term';
+    const isChatFocus = curStreamView === 'steps';
     const remoteOwner = getRemoteTaskOwnerInfo(t);
-    const remoteBanner = window.StarHelmSync?.renderRemoteControlBanner?.(t, ui.snap) || '';
+    const remoteBannerState = window.StarHelmSync?.getRemoteBannerState?.(t, ui.snap) || null;
+    const suppressRedundantRemoteBanner = Boolean(isTermFocus && remoteBannerState && remoteBannerState.reachable);
+    const remoteBanner = suppressRedundantRemoteBanner ? '' : (window.StarHelmSync?.renderRemoteControlBanner?.(t, ui.snap) || '');
     const isDesktopBay = t.bay === 'orca' || t.bay === 't3code';
     const isOrcaChatSession = t.bay === 'orca' && String(t.sessionId || '').startsWith('orca_session_id:');
     const isTerminalTask = t.st === 'done' || t.st === 'cancelled' || t.st === 'archived';
@@ -16172,9 +16336,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const stagedList = ui.composerStaged[t.id] || [];
     const files = t.files || [];
     const atts = t.attachments || [];
-    const curStreamView = getTaskStreamView(t);
-    const isTermFocus = curStreamView === 'term';
-    const isChatFocus = curStreamView === 'steps';
     const cmtCount = taskCommentsList(t).length;
     const mediaCount = (t.sourceMedia || []).length;
     const extrasTitle = `需求内容 · 来源属性 · 评论 (${cmtCount})${mediaCount ? ` · 附件图 (${mediaCount})` : ''}`;
@@ -16202,11 +16363,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <span class="sb-title is-editable" data-inline-edit="title" data-inline-task="${esc(t.id)}" title="${esc(t.title)}（双击直接修改标题）">${esc(t.title)}</span>
           ${isSampleTask(t) ? '<span class="sample-badge">新手示例</span>' : ''}
           <span class="sb-tag ${tagCls}">${esc(t.st === 'archived' ? (t.srcLbl || t.bayName) : (t.bayName || t.srcLbl))} · ${esc(t.st === 'archived' ? (isHandedOffTask(t) ? `已转交给 ${handedOffTargetName(t)}` : '已归档') : (t.stalled ? '疑似停滞 >10m' : (t.phase || (t.st === 'review' ? tLbl('review') : t.st === 'needs_me' ? tLbl('needsMe') : ST_LBL[t.st]) || t.st)))}</span>
-          ${remoteBanner ? '' : (window.StarHelmSync?.renderRemoteHostBadge?.(t, ui.snap, { compact: true }) || '')}
+          ${(remoteBanner || suppressRedundantRemoteBanner) ? '' : (window.StarHelmSync?.renderRemoteHostBadge?.(t, ui.snap, { compact: true }) || '')}
           ${activeHeaderTimeChip}
         </div>
         <div class="sb-actions">
-          ${remoteBanner ? '' : (window.StarHelmSync?.renderHandoffButton?.(t, ui.snap) || '')}
+          ${(remoteBanner || suppressRedundantRemoteBanner) ? '' : (window.StarHelmSync?.renderHandoffButton?.(t, ui.snap) || '')}
           ${focusReopenInfo && t.st !== 'failed' ? `<button class="btn primary" data-reopen-task="${esc(t.id)}" data-reopen-target="" title="${esc(focusReopenInfo.tip)}">↩ 恢复到${esc(focusReopenInfo.label)}</button>` : ''}
           ${t.st === 'archived' && isHandedOffTask(t)
             ? `<button class="btn primary" data-reclaim-handoff="${esc(t.id)}" title="将云效处理人改回自己并立即回到待派发">↩ 收回给我</button><button class="btn" data-inline-pop="assignee" data-inline-task="${esc(t.id)}" title="改派给其他处理人">改派他人</button>`
@@ -16514,19 +16675,39 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           if (!rInfo && !syncOn) return '';
           if (rInfo) {
             const stateTxt = !rInfo.online ? '离线' : (rInfo.reachable ? '在线' : '未开直连');
-            return `<div class="insp-kv"><span>执行主机</span><strong class="insp-host-val"><span class="insp-host-chip is-${!rInfo.online ? 'offline' : (rInfo.reachable ? 'online' : 'amber')}" title="${esc(rInfo.title)}"><i class="rhb-dot" aria-hidden="true"></i>${esc(rInfo.hostName)} (${stateTxt})</span>${rInfo.kind === 'owner' ? `<button type="button" class="insp-handoff-btn" data-sync-handoff-task="${esc(t.id)}" title="将任务所有权与最新工作区增量包切换到本机执行">接管到本机</button>` : ''}</strong></div>`;
+            const showInlineHandoff = rInfo.kind === 'owner' && !(getTaskStreamView(t) === 'term' && rInfo.reachable);
+            return `<div class="insp-kv"><span>执行主机</span><strong class="insp-host-val"><span class="insp-host-chip is-${!rInfo.online ? 'offline' : (rInfo.reachable ? 'online' : 'amber')}" title="${esc(rInfo.title)}"><i class="rhb-dot" aria-hidden="true"></i>${esc(rInfo.hostName)} (${stateTxt})</span>${showInlineHandoff ? `<button type="button" class="insp-handoff-btn" data-sync-handoff-task="${esc(t.id)}" title="将任务所有权与最新工作区增量包切换到本机执行">接管到本机</button>` : ''}</strong></div>`;
           }
           const selfName = window.StarHelmSync?.resolveCustomHostName?.(ui.snap?.syncStatus?.hostId, ui.snap, ui.snap?.syncStatus?.hostName || '本机') || String(ui.snap?.syncStatus?.hostName || '本机').trim();
           return `<div class="insp-kv"><span>执行主机</span><strong>本机 (${esc(selfName)})</strong></div>`;
         })()}
-        <div class="insp-kv"><span>${devMode ? '智能体' : 'AI 助手'}</span><strong>${esc(t.bayName || '-')}</strong></div>
-        <div class="insp-kv"><span>运行模型</span><strong style="font-family:var(--font-mono);font-size:11px">${esc(t.model || '跟随默认')}</strong></div>
-        ${showCodeAttr ? `
-        <div class="insp-kv"><span>推理强度</span><strong>${esc(EFFORT_LBL[t.effort || ''] || t.effort || '默认')}</strong></div>
-        <div class="insp-kv"><span>审批模式</span><strong>${esc(isDesktopBay ? '由桌面端原生管理' : (MODE_LBL[t.mode] || t.mode || '自主执行（跳过审批）'))}</strong></div>
-        <div class="insp-kv"><span>终端沙箱</span><strong>${esc(isDesktopBay ? '由桌面端原生管理' : (SANDBOX_LBL[t.sandbox || ''] || t.sandbox || '跟随模式'))}</strong></div>
-        <div class="insp-kv"><span>工作区</span><strong title="${esc(t.workspacePath || '')}">${esc(t.repo || '-')}</strong></div>` : ''}
-        ${t.source !== 'local' ? `<div class="insp-kv"><span>回写状态</span><strong>${esc(WB_LBL[t.writebackStatus] || t.writebackStatus || '未回写')}</strong></div>` : ''}
+        ${(() => {
+          const summaryBits = [
+            t.bayName || '',
+            t.model || '',
+            showCodeAttr ? (EFFORT_LBL[t.effort || ''] || t.effort || '') : '',
+          ].filter(Boolean);
+          const summaryTxt = summaryBits.length ? summaryBits.join(' · ') : '默认配置';
+          const isOpen = Boolean(ui.inspExecExpanded);
+          return `
+        <details class="insp-tech-details" id="inspTechDetails"${isOpen ? ' open' : ''}>
+          <summary class="insp-tech-summary">
+            <span class="insp-tech-summary-lbl">运行配置</span>
+            <span class="insp-tech-summary-val" title="${esc(summaryTxt)}">${esc(summaryTxt)}</span>
+            <svg class="insp-tech-chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
+          </summary>
+          <div class="insp-tech-body">
+            <div class="insp-kv"><span>${devMode ? '智能体' : 'AI 助手'}</span><strong>${esc(t.bayName || '-')}</strong></div>
+            <div class="insp-kv"><span>运行模型</span><strong style="font-family:var(--font-mono);font-size:11px">${esc(t.model || '跟随默认')}</strong></div>
+            ${showCodeAttr ? `
+            <div class="insp-kv"><span>推理强度</span><strong>${esc(EFFORT_LBL[t.effort || ''] || t.effort || '默认')}</strong></div>
+            <div class="insp-kv"><span>审批模式</span><strong>${esc(isDesktopBay ? '由桌面端原生管理' : (MODE_LBL[t.mode] || t.mode || '自主执行（跳过审批）'))}</strong></div>
+            <div class="insp-kv"><span>终端沙箱</span><strong>${esc(isDesktopBay ? '由桌面端原生管理' : (SANDBOX_LBL[t.sandbox || ''] || t.sandbox || '跟随模式'))}</strong></div>
+            <div class="insp-kv"><span>工作区</span><strong title="${esc(t.workspacePath || '')}">${esc(t.repo || '-')}</strong></div>` : ''}
+            ${t.source !== 'local' ? `<div class="insp-kv"><span>回写状态</span><strong>${esc(WB_LBL[t.writebackStatus] || t.writebackStatus || '未回写')}</strong></div>` : ''}
+          </div>
+        </details>`;
+        })()}
         ${showCodeAttr && t.workspacePath && !getRemoteTaskOwnerInfo(t) ? `<button class="btn" data-open-dir="${esc(t.workspacePath)}" style="height:26px;font-size:11.5px;margin-top:4px;justify-content:center">${ICONS.folder}打开工作目录</button>` : ''}
         ${t.sourceUrl ? `<button class="btn" data-open-url="${esc(t.sourceUrl)}" style="height:26px;font-size:11.5px;margin-top:4px;justify-content:center">${ICONS.ext}打开原任务链接</button>` : ''}
       </div>
@@ -24154,7 +24335,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             if (hit) { assigneeId = hit.id || hit.username || hit.name; assigneeName = hit.name; }
           }
           const tagsRaw = ($('#etTags')?.value || '').split(/[,，]/).map(s => s.trim()).filter(Boolean);
-          const rawEditDesc = String($('#etDesc').value || '').trim();
+          const rawEditDesc = getEtEditorMarkdown('et-desc').trim();
           const finalEditDesc = ui.editHiddenAnchors
             ? (rawEditDesc ? `${rawEditDesc}\n\n${ui.editHiddenAnchors}` : ui.editHiddenAnchors)
             : rawEditDesc;
@@ -24162,7 +24343,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             taskId: tid,
             title: $('#etTitle').value,
             description: finalEditDesc,
-            extraNotes: $('#etExtraNotes')?.value || '',
+            extraNotes: getEtEditorMarkdown('et-notes'),
             startAt: $('#etStart')?.value || '',
             due: $('#etDue')?.value || '',
             priority: Number($('#etPrio')?.value || 0),
@@ -24540,6 +24721,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const mdModeBtn = e.target.closest('[data-md-mode-toggle]');
     if (mdModeBtn) {
       const sc = mdModeBtn.dataset.mdModeToggle;
+      if (sc === 'et-desc' || sc === 'et-notes') {
+        toggleEtEditorMode(sc);
+        return;
+      }
       const cmtTid = getActiveCommentTaskId();
       if (sc === 'edit') {
         if (ui.editingComment) ui.editingComment.content = getEditorMarkdown('edit', ui.editingComment.taskId);
@@ -26609,6 +26794,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         optPromo?.commit();
         $('#traceSpine')?.querySelectorAll('.is-optimistic, .t3-pending-pill').forEach(el => el.remove());
         applyLeanOrSnapshot(res);
+        window.StarHelmSync?.nudgeRemoteScreenRefresh?.(tid, 80);
         if (staged.length) toast(`已发送补充内容（含 ${staged.length} 个只读附件）`);
       } catch (err) {
         optPromo?.rollback();
@@ -26822,6 +27008,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           const res = await callBackend('replyCheckpoint', { taskId: tid, options: [cpo.dataset.opt], answer: '', lean: true });
           optPromo?.commit();
           applyLeanOrSnapshot(res);
+          window.StarHelmSync?.nudgeRemoteScreenRefresh?.(tid, 80);
           toast('已回送决定，任务恢复执行');
         } catch (err) {
           optPromo?.rollback();
@@ -26942,6 +27129,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             : await callBackend('reviewRework', { taskId: tid, feedback: msg, stationId: '', lean: true });
           optPromo?.commit();
           applyLeanOrSnapshot(res);
+          window.StarHelmSync?.nudgeRemoteScreenRefresh?.(tid, 80);
           toast('已唤醒原会话，正在执行追加的子任务');
         } catch (err) {
           optPromo?.rollback();
@@ -28004,6 +28192,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (ui.editingComment) ui.editingComment.content = htmlToMarkdown(e.target);
       refreshToolbarActiveStates();
     }
+    if (e.target.id === 'etDescWysiwyg') {
+      syncWysiwygEmptyClass(e.target);
+      const ta = $('#etDesc');
+      if (ta) ta.value = htmlToMarkdown(e.target);
+      refreshToolbarActiveStates();
+    }
+    if (e.target.id === 'etNotesWysiwyg') {
+      syncWysiwygEmptyClass(e.target);
+      const ta = $('#etExtraNotes');
+      if (ta) ta.value = htmlToMarkdown(e.target);
+      refreshToolbarActiveStates();
+    }
     if (e.target.id === 'sbSearch') {
       if (e.isComposing || ui.imeComposing) return;
       const val = e.target.value;
@@ -28037,12 +28237,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if ((e.target.id === 'taskCommentInput' || e.target.id === 'taskCommentWysiwyg') && ['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) {
       syncMentionMenuFromCaret(e.target);
     }
-    if (e.target.id === 'taskCommentWysiwyg' || e.target.id === 'cmtEditWysiwyg') refreshToolbarActiveStates();
+    if (e.target.id === 'taskCommentWysiwyg' || e.target.id === 'cmtEditWysiwyg' || e.target.id === 'etDescWysiwyg' || e.target.id === 'etNotesWysiwyg') refreshToolbarActiveStates();
   });
   document.addEventListener('click', e => {
     if (e.target.id === 'taskCommentInput' || e.target.id === 'taskCommentWysiwyg') syncMentionMenuFromCaret(e.target);
     if (e.target.closest?.('.md-wysiwyg')) refreshToolbarActiveStates();
   });
+  document.addEventListener('toggle', e => {
+    if (e.target && e.target.id === 'inspTechDetails') {
+      ui.inspExecExpanded = Boolean(e.target.open);
+    }
+  }, true);
   document.addEventListener('change', async e => {
     if (e.target && e.target.matches && e.target.matches('[data-set-cfont]')) {
       const key = e.target.dataset.setCfont || '';
@@ -28847,7 +29052,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     $('#etModalTitle').textContent = `编辑任务 · ${cleanSrcLbl}`;
     $('#etTitle').value = t.title || '';
     ui.editHiddenAnchors = extractInternalDingTalkAnchors(t.description || '');
-    $('#etDesc').value = stripInternalDingTalkAnchors(t.description || '');
+    ui.etSourceDesc = false;
+    ui.etSourceNotes = false;
+    setEtEditorContent('et-desc', stripInternalDingTalkAnchors(t.description || ''), t.id);
     $('#etStart').value = t.startAt || '';
     $('#etDue').value = t.due || '';
     syncDateTimeInputWrap($('#etStart'));
@@ -28857,7 +29064,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     $('#etProgress').value = String(t.progress || 0);
     $('#etProgVal').textContent = `${t.progress || 0}%`;
     $('#etAssignee').value = t.sourceAssignee || '';
-    $('#etExtraNotes').value = t.extraNotes || '';
+    setEtEditorContent('et-notes', t.extraNotes || '', t.id);
     const applyMetaToEditForm = meta => {
       ui.editTaskMeta = meta;
       const stSel = $('#etStatus');
@@ -30179,6 +30386,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.cpModalTaskId = '';
       closeModalLayer($('#checkpointModal'));
       applyLeanOrSnapshot(res);
+      window.StarHelmSync?.nudgeRemoteScreenRefresh?.(t.id, 80);
       toast('已提交决定与补充材料，任务恢复执行');
     } catch (err) {
       optPromo?.rollback();
@@ -30725,23 +30933,37 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const inWysiwyg = e.target?.closest?.('.md-wysiwyg');
     if (inWysiwyg && (!topModal || topModal.contains(inWysiwyg))) {
       // ALWAYS prevent raw text/html paste injection in contenteditable WYSIWYG editors
-      e.preventDefault();
       const imgItems = [...(e.clipboardData?.items || [])].filter(it => it.kind === 'file');
       const plain = e.clipboardData?.getData('text/plain');
+      const isEtWys = inWysiwyg.id === 'etDescWysiwyg' || inWysiwyg.id === 'etNotesWysiwyg';
       if (imgItems.length && !plain) {
-        toast('评论框请使用任务附件区添加图片或文件');
+        if (isEtWys) {
+          // Let #editTaskModal's file/screenshot paste handler below attach the image cleanly!
+        } else {
+          e.preventDefault();
+          toast('评论框请使用任务附件区添加图片或文件');
+          return;
+        }
+      } else {
+        e.preventDefault();
+        if (typeof plain === 'string' && plain.length) {
+          document.execCommand('insertText', false, plain);
+          syncWysiwygEmptyClass(inWysiwyg);
+          if (inWysiwyg.id === 'taskCommentWysiwyg' && ui.selectedId) {
+            ui.drafts['cmt:' + ui.selectedId] = htmlToMarkdown(inWysiwyg);
+            syncCommentSubmitBtn(inWysiwyg);
+          } else if (inWysiwyg.id === 'cmtEditWysiwyg' && ui.editingComment) {
+            ui.editingComment.content = htmlToMarkdown(inWysiwyg);
+          } else if (inWysiwyg.id === 'etDescWysiwyg') {
+            const ta = $('#etDesc');
+            if (ta) ta.value = htmlToMarkdown(inWysiwyg);
+          } else if (inWysiwyg.id === 'etNotesWysiwyg') {
+            const ta = $('#etExtraNotes');
+            if (ta) ta.value = htmlToMarkdown(inWysiwyg);
+          }
+        }
         return;
       }
-      if (typeof plain === 'string' && plain.length) {
-        document.execCommand('insertText', false, plain);
-        syncWysiwygEmptyClass(inWysiwyg);
-        if (inWysiwyg.id === 'taskCommentWysiwyg' && ui.selectedId) {
-          ui.drafts['cmt:' + ui.selectedId] = htmlToMarkdown(inWysiwyg);
-          syncCommentSubmitBtn(inWysiwyg);
-        }
-        if (inWysiwyg.id === 'cmtEditWysiwyg' && ui.editingComment) ui.editingComment.content = htmlToMarkdown(inWysiwyg);
-      }
-      return;
     }
     const items = [...(e.clipboardData?.items || [])];
     const files = items.filter(it => it.kind === 'file').map(it => it.getAsFile()).filter(Boolean);
@@ -32516,6 +32738,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (mentionState.items.length) { e.preventDefault(); insertMentionMember(mentionState.activeIdx); return; }
       }
       if (e.key === 'Escape') { e.preventDefault(); closeMentionMenu(); return; }
+    }
+    if (topModal?.id === 'editTaskModal') {
+      const etId = e.target?.id || '';
+      const etSc = (etId === 'etDescWysiwyg' || etId === 'etDesc') ? 'et-desc'
+        : ((etId === 'etNotesWysiwyg' || etId === 'etExtraNotes') ? 'et-notes' : '');
+      if (etSc) {
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') { e.preventDefault(); applyMdFormat(etSc, 'bold'); return; }
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'i') { e.preventDefault(); applyMdFormat(etSc, 'italic'); return; }
+      }
     }
     if (inMainCmt || inEditCmt) {
       const sc = inEditCmt ? 'edit' : 'main';
@@ -36468,6 +36699,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     if (event === 'task:screen' && payload && payload.taskId && ui.snap?.tasks) {
+      if (payload.remoteStream) {
+        window.StarHelmSync?.onRemoteStreamFrame?.(payload);
+      }
       const t = getTaskById(payload.taskId);
       if (t) {
         const wasStalled = Boolean(t.stalled);

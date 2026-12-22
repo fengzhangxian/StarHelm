@@ -99,14 +99,16 @@ type mobileSession struct {
 	bindReqNonce bool
 	expiresAt    time.Time
 
-	mu        sync.Mutex
-	lastC2S   uint64
-	nextS2C   uint64
-	wsCancel  context.CancelFunc
-	wsSendCh  chan connectproto.MobileWSEvent
-	connected bool
-	wsUsed    bool
-	wsDone    chan struct{}
+	mu             sync.Mutex
+	lastC2S        uint64
+	nextS2C        uint64
+	wsCancel       context.CancelFunc
+	wsSendCh       chan connectproto.MobileWSEvent
+	connected      bool
+	wsUsed         bool
+	wsDone         chan struct{}
+	watchedTaskID  string
+	needFullScreen bool
 }
 
 type idempotencyEntry struct {
@@ -196,8 +198,11 @@ type Manager struct {
 	syncCoord            domain.SyncCoordinator
 	OnMobileDevicePaired func(ctx context.Context, dev domain.PairedMobileDevice)
 	onRelayStateChanged  func(connected bool)
+	onRemoteWatchChanged func(taskIDs []string)
 	peerClientMu         sync.Mutex
 	peerClient           *PeerClient
+	peerScreenMu         sync.Mutex
+	peerScreen           *peerScreenWatcher
 	flushTaskBlobsFn     func(ctx context.Context, taskID string)
 
 	wakeTunnelCh chan struct{}
@@ -514,11 +519,43 @@ func (m *Manager) OnSettingsChanged(ctx context.Context) {
 	m.applyFromSettings(ctx)
 }
 
+// SetOnRemoteWatchChanged registers a callback invoked whenever remote desktop peers
+// start, switch, or stop watching live terminal streams on this host.
+func (m *Manager) SetOnRemoteWatchChanged(fn func(taskIDs []string)) {
+	m.mu.Lock()
+	m.onRemoteWatchChanged = fn
+	m.mu.Unlock()
+}
+
+func (m *Manager) notifyRemoteWatchChanged() {
+	m.mu.RLock()
+	cb := m.onRemoteWatchChanged
+	if cb == nil {
+		m.mu.RUnlock()
+		return
+	}
+	seen := make(map[string]bool)
+	var ids []string
+	for _, s := range m.sessions {
+		s.mu.Lock()
+		active := s.connected
+		tid := s.watchedTaskID
+		s.mu.Unlock()
+		if active && tid != "" && !seen[tid] {
+			seen[tid] = true
+			ids = append(ids, tid)
+		}
+	}
+	m.mu.RUnlock()
+	cb(ids)
+}
+
 // Close shuts down local listener, outbound relay tunnel, and all active mobile WebSockets cleanly.
 func (m *Manager) Close() {
 	if m.closed.Swap(true) {
 		return
 	}
+	m.StopRemoteTaskScreenWatch()
 	m.stopServices()
 }
 
@@ -2602,7 +2639,73 @@ func (m *Manager) handleBridgeWS(w http.ResponseWriter, r *http.Request) {
 	sess.connected = true
 	sess.lastC2S = 0
 	sess.nextS2C = 0
+	sess.watchedTaskID = ""
+	sess.needFullScreen = false
 	sess.mu.Unlock()
+
+	applyPeerWatch := func(reqCtx context.Context, rawTaskID, rawSyncKey string) {
+		tid := strings.TrimSpace(rawTaskID)
+		sk := strings.TrimSpace(rawSyncKey)
+		resolved := ""
+		if tid != "" || sk != "" {
+			resolved = m.resolveTaskIDFromPayload(reqCtx, tid, sk)
+		}
+		sess.mu.Lock()
+		sess.watchedTaskID = resolved
+		sess.needFullScreen = false
+		sess.mu.Unlock()
+		m.notifyRemoteWatchChanged()
+
+		ackEv := connectproto.MobileWSEvent{
+			Type: "watch_ack",
+			Payload: map[string]any{
+				"taskId": resolved,
+				"active": resolved != "",
+			},
+			TsMs: m.nowMs(),
+		}
+		select {
+		case sendCh <- ackEv:
+		default:
+		}
+		if resolved != "" && m.screenFn != nil {
+			sCtx, sCancel := context.WithTimeout(reqCtx, 2*time.Second)
+			scr, seq := m.screenFn(sCtx, resolved)
+			sCancel()
+			if scr != "" {
+				const maxPeerFullScreenBytes = 512 * 1024
+				if len(scr) > maxPeerFullScreenBytes {
+					scr = trimMobileScreenTail(scr, maxPeerFullScreenBytes)
+				}
+				initEv := connectproto.MobileWSEvent{
+					Seq:   0,
+					Type:  "event",
+					Event: "task:screen",
+					Payload: map[string]any{
+						"taskId": resolved,
+						"screen": scr,
+						"seq":    seq,
+					},
+					TsMs: m.nowMs(),
+				}
+				select {
+				case sendCh <- initEv:
+				default:
+					sess.mu.Lock()
+					sess.needFullScreen = true
+					sess.mu.Unlock()
+				}
+			}
+		}
+	}
+
+	if normalizePeerRole(sess.role) == PeerRoleDesktopPeer {
+		qTaskID := strings.TrimSpace(r.URL.Query().Get("watchTaskId"))
+		qSyncKey := strings.TrimSpace(r.URL.Query().Get("watchSyncKey"))
+		if qTaskID != "" || qSyncKey != "" {
+			applyPeerWatch(wsCtx, qTaskID, qSyncKey)
+		}
+	}
 
 	// Close the replay-to-live handoff drop window: if any event published between
 	// missedEventsSince() and sess.wsSendCh attachment, notify the client to resync.
@@ -2635,12 +2738,18 @@ func (m *Manager) handleBridgeWS(w http.ResponseWriter, r *http.Request) {
 		case <-time.After(1 * time.Second):
 		}
 		sess.mu.Lock()
+		wasWatching := sess.watchedTaskID != ""
 		if sess.wsSendCh == sendCh {
 			sess.connected = false
 			sess.wsSendCh = nil
 			sess.wsCancel = nil
+			sess.watchedTaskID = ""
+			sess.needFullScreen = false
 		}
 		sess.mu.Unlock()
+		if wasWatching {
+			m.notifyRemoteWatchChanged()
+		}
 		_ = wsConn.CloseNow()
 		m.emitChanged()
 	}()
@@ -2729,10 +2838,22 @@ func (m *Manager) handleBridgeWS(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var ev connectproto.MobileWSEvent
-		if json.Unmarshal(pt, &ev) == nil && ev.Type == "ping" {
-			select {
-			case sendCh <- connectproto.MobileWSEvent{Type: "pong", TsMs: m.nowMs()}:
-			default:
+		if json.Unmarshal(pt, &ev) == nil {
+			switch ev.Type {
+			case "ping":
+				select {
+				case sendCh <- connectproto.MobileWSEvent{Type: "pong", TsMs: m.nowMs()}:
+				default:
+				}
+			case "watch_task":
+				if normalizePeerRole(sess.role) == PeerRoleDesktopPeer {
+					var wt, wsk string
+					if mp, ok := ev.Payload.(map[string]any); ok {
+						wt, _ = mp["taskId"].(string)
+						wsk, _ = mp["syncKey"].(string)
+					}
+					applyPeerWatch(wsCtx, wt, wsk)
+				}
 			}
 		}
 	}
@@ -2740,14 +2861,15 @@ func (m *Manager) handleBridgeWS(w http.ResponseWriter, r *http.Request) {
 
 // --- Event Broadcast, 100ms Terminal Frame Coalescing & Offline Push Dispatch ---
 
-// BroadcastDesktopEvent forwards desktop scheduler/codereview events to all connected mobile sessions.
-// High-frequency terminal screen events are coalesced in 100ms windows to preserve mobile battery & 60fps UI.
+// BroadcastDesktopEvent forwards desktop scheduler/codereview events to all connected mobile sessions
+// and streams low-latency live terminal deltas directly to watching same-space desktop peers.
+// High-frequency mobile terminal screen events are coalesced in 100ms windows to preserve mobile battery & 60fps UI.
 func (m *Manager) BroadcastDesktopEvent(event string, payload any) {
 	m.mu.RLock()
 	running := m.running
 	peerOnly := m.peerRelayOnly
 	m.mu.RUnlock()
-	if !running || peerOnly {
+	if !running {
 		return
 	}
 	if event == "task:screen" || event == "pty:data" {
@@ -2759,6 +2881,12 @@ func (m *Manager) BroadcastDesktopEvent(event string, payload any) {
 			tid = mp["taskId"]
 		}
 		if tid != "" {
+			if event == "task:screen" {
+				m.forwardScreenToDesktopPeers(tid, payload)
+			}
+			if peerOnly {
+				return
+			}
 			if m.countActiveMobileWSSessions() == 0 {
 				return
 			}
@@ -2775,7 +2903,120 @@ func (m *Manager) BroadcastDesktopEvent(event string, payload any) {
 			return
 		}
 	}
+	if peerOnly {
+		return
+	}
 	m.publishEvent(event, payload)
+}
+
+func (m *Manager) forwardScreenToDesktopPeers(taskID string, payload any) {
+	m.mu.RLock()
+	var watchers []*mobileSession
+	for _, s := range m.sessions {
+		if normalizePeerRole(s.role) != PeerRoleDesktopPeer {
+			continue
+		}
+		s.mu.Lock()
+		match := s.connected && s.wsSendCh != nil && s.watchedTaskID == taskID
+		s.mu.Unlock()
+		if match {
+			watchers = append(watchers, s)
+		}
+	}
+	m.mu.RUnlock()
+	if len(watchers) == 0 {
+		return
+	}
+
+	const maxPeerScreenBytes = 512 * 1024
+	var directPayload any
+	switch mp := payload.(type) {
+	case map[string]any:
+		if scr, ok := mp["screen"].(string); ok && len(scr) > maxPeerScreenBytes {
+			cp := make(map[string]any, len(mp))
+			for k, v := range mp {
+				cp[k] = v
+			}
+			cp["screen"] = trimMobileScreenTail(scr, maxPeerScreenBytes)
+			directPayload = cp
+		} else {
+			directPayload = mp
+		}
+	case map[string]string:
+		cp := make(map[string]any, len(mp))
+		for k, v := range mp {
+			if k == "screen" && len(v) > maxPeerScreenBytes {
+				cp[k] = trimMobileScreenTail(v, maxPeerScreenBytes)
+			} else {
+				cp[k] = v
+			}
+		}
+		directPayload = cp
+	default:
+		return
+	}
+
+	var fullPayload map[string]any
+	loadFullPayload := func() map[string]any {
+		if fullPayload != nil {
+			return fullPayload
+		}
+		if m.screenFn == nil {
+			return nil
+		}
+		sCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		scr, seq := m.screenFn(sCtx, taskID)
+		cancel()
+		if scr == "" {
+			return nil
+		}
+		if len(scr) > maxPeerScreenBytes {
+			scr = trimMobileScreenTail(scr, maxPeerScreenBytes)
+		}
+		fullPayload = map[string]any{
+			"taskId": taskID,
+			"screen": scr,
+			"seq":    seq,
+		}
+		return fullPayload
+	}
+
+	nowMs := m.nowMs()
+	for _, s := range watchers {
+		s.mu.Lock()
+		ch := s.wsSendCh
+		active := s.connected && s.watchedTaskID == taskID
+		needFull := s.needFullScreen
+		s.mu.Unlock()
+		if !active || ch == nil {
+			continue
+		}
+		outPayload := directPayload
+		if needFull {
+			if fp := loadFullPayload(); fp != nil {
+				outPayload = fp
+			}
+		}
+		ev := connectproto.MobileWSEvent{
+			Seq:     0,
+			Type:    "event",
+			Event:   "task:screen",
+			Payload: outPayload,
+			TsMs:    nowMs,
+		}
+		select {
+		case ch <- ev:
+			if needFull {
+				s.mu.Lock()
+				s.needFullScreen = false
+				s.mu.Unlock()
+			}
+		default:
+			s.mu.Lock()
+			s.needFullScreen = true
+			s.mu.Unlock()
+		}
+	}
 }
 
 func trimMobileScreenTail(scr string, maxBytes int) string {
@@ -2920,7 +3161,9 @@ func (m *Manager) publishEvent(event string, payload any) {
 	m.mu.RLock()
 	sessions := make([]*mobileSession, 0, len(m.sessions))
 	for _, s := range m.sessions {
-		sessions = append(sessions, s)
+		if normalizePeerRole(s.role) == PeerRoleMobile {
+			sessions = append(sessions, s)
+		}
 	}
 	m.mu.RUnlock()
 

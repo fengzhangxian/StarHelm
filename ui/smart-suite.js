@@ -253,6 +253,7 @@
     splitMembersIncompleteIdx: -1,
     splitMembersRolesOpenIdx: -1,
     splitRefineChipsOpen: false,
+    splitAdvConfigOpen: false,
     splitWbCompactOrigOpen: false,
     splitHandoffOpen: false,
     splitHandoffAssigneeId: '',
@@ -3376,7 +3377,7 @@
           </div>`)) + mergedTasksHtml;
 
     const defaultsBar = isReqMode && savedDefaults.length
-      ? `<div class="sm-split-defaults-bar">
+      ? `<div class="sm-split-defaults-bar is-in-adv">
           <span class="sm-muted sm-split-def-lbl">默认负责人</span>
           <div class="sm-split-def-chips">
             ${savedDefaults.map(([rKey, a]) => {
@@ -3589,49 +3590,79 @@
           </div>
         </div>
         ${rolesDrawerHtml}` : ''}
-        <div class="sm-split-engine-row">
-          <label class="sm-split-ctrl">
-            <span>工位</span>
-            <select class="native-sel sm-split-station-sel" data-sm-split-station="1"${isJobBusy ? ' disabled' : ''}>
-              <option value=""${!S.splitStation ? ' selected' : ''}>自动（跟随默认）</option>
-              ${helperStations.map(st => `<option value="${esc(st.id)}"${String(S.splitStation || '') === String(st.id) ? ' selected' : ''}>${esc(st.name || st.id)}</option>`).join('')}
-              ${S.splitStation && !curStationObj ? `<option value="${esc(S.splitStation)}" selected>${esc(S.splitStation)}</option>` : ''}
-            </select>
-          </label>
-          ${curSubAgents.length ? `
-          <label class="sm-split-ctrl">
-            <span>子体</span>
-            <select class="native-sel sm-split-subagent-sel" data-sm-split-sub-agent="1"${isJobBusy ? ' disabled' : ''}>
-              <option value=""${!S.splitSubAgent ? ' selected' : ''}>跟随默认</option>
-              ${curSubAgents.map(a => `<option value="${esc(a.id)}"${String(S.splitSubAgent || '').toLowerCase() === a.id.toLowerCase() ? ' selected' : ''}>${esc(a.name)}</option>`).join('')}
-            </select>
-          </label>` : ''}
-          <label class="sm-split-ctrl">
-            <span>模型</span>
-            <input type="text" class="native-input sm-split-model-inp" list="smSplitModelList" data-sm-split-model="1" value="${esc(S.splitModel || '')}" placeholder="${curModels.length ? esc(curModels[0]) : '工位默认'}"${isJobBusy ? ' disabled' : ''} />
-            <datalist id="smSplitModelList">${curModels.map(m => `<option value="${esc(m)}"></option>`).join('')}</datalist>
-          </label>
-          ${showEffort ? `
-          <label class="sm-split-ctrl">
-            <span>思考</span>
-            <select class="native-sel sm-split-effort-sel" data-sm-split-effort="1"${isJobBusy ? ' disabled' : ''}>
-              <option value=""${!S.splitEffort ? ' selected' : ''}>默认</option>
-              <option value="low"${S.splitEffort === 'low' ? ' selected' : ''}>低</option>
-              <option value="medium"${S.splitEffort === 'medium' ? ' selected' : ''}>中</option>
-              <option value="high"${S.splitEffort === 'high' ? ' selected' : ''}>高</option>
-            </select>
-          </label>` : ''}
-          ${hasRepos ? `
-          <div class="sm-split-code-grp">
-            <label class="sm-split-chk" title="拆单前只读核查本地代码与调用链，不修改代码">
-              <input type="checkbox" data-sm-split-inspect-code="1"${S.splitInspectCode ? ' checked' : ''}${isJobBusy ? ' disabled' : ''} />
-              <span>读代码查证</span>
-            </label>
-            ${S.splitInspectCode ? `<button type="button" class="sm-split-repo-trigger${codeInspectReady ? ' is-ready' : ' is-required'}${S.splitRepoPickerOpen ? ' is-open' : ''}" data-sm-split-toggle-repos="1"${isJobBusy ? ' disabled' : ''}><span>${esc(repoTriggerLabel)}</span><span class="sm-split-caret">▾</span></button>` : ''}
+        ${(() => {
+          const advParts = [curStationObj?.name || S.splitStation || '自动'];
+          if (S.splitModel) advParts.push(S.splitModel);
+          if (showEffort && S.splitEffort) {
+            advParts.push({ low: '低思考', medium: '中思考', high: '高思考' }[S.splitEffort] || S.splitEffort);
+          }
+          if (hasRepos) {
+            if (!S.splitInspectCode) advParts.push('不查代码');
+            else if (S.splitCodeInspectMode === 'repos' && selectedRepoNames.length > 0) advParts.push(`${selectedRepoNames.length}仓查证`);
+            else if (!codeInspectReady) advParts.push('待选仓库');
+          }
+          if (isReqMode && savedDefaults.length > 0) advParts.push(`${savedDefaults.length}项预设`);
+          const advTitle = isReqMode ? '引擎与默认负责人' : '引擎与代码查证';
+          const advNeedsAttn = Boolean(hasRepos && S.splitInspectCode && !codeInspectReady);
+          return `
+        <div class="sm-split-adv-wrap${S.splitAdvConfigOpen ? ' is-open' : ''}">
+          <div class="sm-split-adv-bar">
+            <button type="button" class="sm-split-adv-toggle${S.splitAdvConfigOpen ? ' is-open' : ''}${advNeedsAttn ? ' is-warn' : ''}" data-sm-split-toggle-adv="1" aria-expanded="${S.splitAdvConfigOpen ? 'true' : 'false'}" title="展开或收起执行工位、模型、思考强度、代码查证与默认负责人预设">
+              <span class="sm-split-adv-label">${advTitle}</span>
+              <span class="sm-split-adv-sep">·</span>
+              <span class="sm-split-adv-summary">${esc(advParts.join(' · '))}</span>
+              <span class="sm-split-adv-arrow" aria-hidden="true">${S.splitAdvConfigOpen ? '▾' : '▸'}</span>
+            </button>
+            ${hasResults ? `<button type="button" class="sb-mini-act" data-sm-split-toggle-cfg="1" style="margin-left:auto">收起 ▴</button>` : ''}
+          </div>
+          ${S.splitAdvConfigOpen ? `
+          <div class="sm-split-adv-panel">
+            <div class="sm-split-engine-row">
+              <label class="sm-split-ctrl">
+                <span>工位</span>
+                <select class="native-sel sm-split-station-sel" data-sm-split-station="1"${isJobBusy ? ' disabled' : ''}>
+                  <option value=""${!S.splitStation ? ' selected' : ''}>自动（跟随默认）</option>
+                  ${helperStations.map(st => `<option value="${esc(st.id)}"${String(S.splitStation || '') === String(st.id) ? ' selected' : ''}>${esc(st.name || st.id)}</option>`).join('')}
+                  ${S.splitStation && !curStationObj ? `<option value="${esc(S.splitStation)}" selected>${esc(S.splitStation)}</option>` : ''}
+                </select>
+              </label>
+              ${curSubAgents.length ? `
+              <label class="sm-split-ctrl">
+                <span>子体</span>
+                <select class="native-sel sm-split-subagent-sel" data-sm-split-sub-agent="1"${isJobBusy ? ' disabled' : ''}>
+                  <option value=""${!S.splitSubAgent ? ' selected' : ''}>跟随默认</option>
+                  ${curSubAgents.map(a => `<option value="${esc(a.id)}"${String(S.splitSubAgent || '').toLowerCase() === a.id.toLowerCase() ? ' selected' : ''}>${esc(a.name)}</option>`).join('')}
+                </select>
+              </label>` : ''}
+              <label class="sm-split-ctrl">
+                <span>模型</span>
+                <input type="text" class="native-input sm-split-model-inp" list="smSplitModelList" data-sm-split-model="1" value="${esc(S.splitModel || '')}" placeholder="${curModels.length ? esc(curModels[0]) : '工位默认'}"${isJobBusy ? ' disabled' : ''} />
+                <datalist id="smSplitModelList">${curModels.map(m => `<option value="${esc(m)}"></option>`).join('')}</datalist>
+              </label>
+              ${showEffort ? `
+              <label class="sm-split-ctrl">
+                <span>思考</span>
+                <select class="native-sel sm-split-effort-sel" data-sm-split-effort="1"${isJobBusy ? ' disabled' : ''}>
+                  <option value=""${!S.splitEffort ? ' selected' : ''}>默认</option>
+                  <option value="low"${S.splitEffort === 'low' ? ' selected' : ''}>低</option>
+                  <option value="medium"${S.splitEffort === 'medium' ? ' selected' : ''}>中</option>
+                  <option value="high"${S.splitEffort === 'high' ? ' selected' : ''}>高</option>
+                </select>
+              </label>` : ''}
+              ${hasRepos ? `
+              <div class="sm-split-code-grp">
+                <label class="sm-split-chk" title="拆单前只读核查本地代码与调用链，不修改代码">
+                  <input type="checkbox" data-sm-split-inspect-code="1"${S.splitInspectCode ? ' checked' : ''}${isJobBusy ? ' disabled' : ''} />
+                  <span>读代码查证</span>
+                </label>
+                ${S.splitInspectCode ? `<button type="button" class="sm-split-repo-trigger${codeInspectReady ? ' is-ready' : ' is-required'}${S.splitRepoPickerOpen ? ' is-open' : ''}" data-sm-split-toggle-repos="1"${isJobBusy ? ' disabled' : ''}><span>${esc(repoTriggerLabel)}</span><span class="sm-split-caret">▾</span></button>` : ''}
+              </div>` : ''}
+            </div>
+            ${repoPickerHtml}
+            ${defaultsBar}
           </div>` : ''}
-          ${hasResults ? `<button type="button" class="sb-mini-act" data-sm-split-toggle-cfg="1" style="margin-left:auto">收起 ▴</button>` : ''}
-        </div>`}
-        ${!hideTopConfig ? repoPickerHtml : ''}
+        </div>`;
+        })()}`}
         ${turnsBarHtml}
         <textarea id="smSplitExtraPrompt" class="native-ta sm-split-prompt-ta" rows="${hasResults ? '2' : '3'}" data-sm-split-extra-prompt="1" placeholder="${hasResults ? '输入追问或微调意见（Ctrl+Enter 执行）…' : '补充拆单要求、接口约定或范围边界（Ctrl+Enter 执行）…'}"${isJobBusy ? ' disabled' : ''}>${esc(S.splitExtraPrompt || '')}</textarea>
         ${quickRefineChipsHtml}
@@ -3683,7 +3714,23 @@
       if (clarificationCardHtml) {
         resultsHtml = `${splitErrBanner}${clarificationCardHtml}<div class="sm-clarify-empty-foot"><span class="sm-muted">${clarReport?.policyApplied === 'analyze_only' ? '已完成需求预审，尚未生成子任务草稿' : '当前处于需求澄清阶段，确认口径或按默认假设继续后生成子任务'}</span><button type="button" class="sm-split-role-clear" data-sm-split-add="1" style="color:var(--accent-hi,var(--accent))">+ 手动添加子单</button></div>`;
       } else {
-        resultsHtml = `${splitErrBanner}<div class="sm-empty sm-split-ready-empty"><span>暂无拆单方案</span><button type="button" class="sm-split-role-clear" data-sm-split-add="1" style="margin-left:8px;color:var(--accent-hi,var(--accent))">+ 手动添加</button></div>`;
+        const emptyHint = isReqMode
+          ? '点击下方一键生成多端协作子单，或手动添加子任务'
+          : '点击下方一键生成本地可执行步骤，或手动添加子任务';
+        const emptySvg = '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M8.5 6h7"/><path d="M6 8.5V14a4 4 0 0 0 4 4h5.5"/></svg>';
+        resultsHtml = `${splitErrBanner}
+        <div class="sm-swb-empty-wrap">
+          <div class="sm-swb-empty-card">
+            <div class="sm-swb-empty-ico" aria-hidden="true">${emptySvg}</div>
+            <div class="sm-swb-empty-title">准备拆解当前需求</div>
+            <div class="sm-swb-empty-hint">${esc(emptyHint)}</div>
+            <div class="sm-swb-empty-actions">
+              <button type="button" class="btn sm-swb-empty-btn sm-swb-empty-accent" data-sm-split-regen="ai">${SM_ICONS.spark}<span>开始 AI 拆单</span></button>
+              <button type="button" class="btn sm-swb-empty-btn" data-sm-split-regen="rule">${SM_ICONS.zap}<span>规则快拆</span></button>
+              <button type="button" class="btn sm-swb-empty-btn" data-sm-split-add="1"><span>+ 手动添加子任务</span></button>
+            </div>
+          </div>
+        </div>`;
       }
     } else {
       const isSelfOnlyProposal = isReqMode && S.splitItems.length > 0 && S.splitItems.every(it => it.ownerScope === 'self');
@@ -4015,7 +4062,7 @@
     }
 
     return {
-      bodyHtml: `${yxBanner}${defaultsBar}${existingHint}${relatedTasksHtml}${composerHtml}${resultsHtml}`,
+      bodyHtml: `${yxBanner}${existingHint}${relatedTasksHtml}${composerHtml}${resultsHtml}`,
       stats,
       isReqMode,
       isJobBusy,
@@ -4076,7 +4123,7 @@
                     : ''))
             : ''}
           <button type="button" class="btn" data-sm-close-modal="taskSplitModal">取消</button>
-          <button type="button" class="btn primary" id="smSplitApplyBtn" data-sm-split-apply="1"${isJobBusy || !stats.validCount ? ' disabled' : ''}>${stats.yxPlanCount > 0 ? `拆分建单 (${stats.validCount})` : `确认拆分 (${stats.validCount})`}</button>
+          ${(S.splitItems.length > 0 || isJobBusy) ? `<button type="button" class="btn primary" id="smSplitApplyBtn" data-sm-split-apply="1"${isJobBusy || !stats.validCount ? ' disabled' : ''}>${stats.yxPlanCount > 0 ? `拆分建单 (${stats.validCount})` : `确认拆分 (${stats.validCount})`}</button>` : ''}
         </div>
       </div>`;
 
@@ -4825,12 +4872,21 @@
       if (sep <= 0) return;
       const tid = key.slice(0, sep);
       const mid = key.slice(sep + 1);
+      const applySmThumb = (el, url) => {
+        el.src = url;
+        el.style.display = 'block';
+        el.dataset.hydrated = '1';
+        const card = el.closest('.sm-swb-att-img-card');
+        if (card) {
+          card.classList.add('is-loaded', 'is-thumb-loaded');
+          const ph = card.querySelector('.md-img-loading');
+          if (ph) ph.style.display = 'none';
+        }
+      };
       if (cache[key]) {
         const hit = cache[key];
         setBoundedCache(cache, key, hit, 32);
-        img.src = hit;
-        img.dataset.hydrated = '1';
-        img.closest('.sm-swb-att-img-card')?.classList.add('is-loaded');
+        applySmThumb(img, hit);
         return;
       }
       if (pending.has(key)) return;
@@ -4851,14 +4907,53 @@
           const url = String(res?.dataUrl || '').trim();
           if (!url) return;
           setBoundedCache(cache, key, url, 32);
-          document.querySelectorAll(`img[data-sm-thumb="${CSS.escape(key)}"]`).forEach(el => {
-            el.src = url;
-            el.dataset.hydrated = '1';
-            el.closest('.sm-swb-att-img-card')?.classList.add('is-loaded');
-          });
+          document.querySelectorAll(`img[data-sm-thumb="${CSS.escape(key)}"]`).forEach(el => applySmThumb(el, url));
         })
         .catch(() => {
           pending.delete(key);
+        });
+    });
+
+    const attCache = S.splitAttThumbCache || (S.splitAttThumbCache = Object.create(null));
+    const attPending = S.splitAttThumbPending || (S.splitAttThumbPending = new Set());
+    const coreAttCache = C()?.ui?.attThumbCache;
+    root.querySelectorAll('img[data-att-thumb]').forEach(img => {
+      if (img.dataset.hydrated === '1' && img.getAttribute('src')) return;
+      const key = img.dataset.attThumb || '';
+      const sep = key.indexOf(':');
+      if (sep <= 0) return;
+      const tid = key.slice(0, sep);
+      const attId = key.slice(sep + 1);
+      const applyAttThumb = (el, url) => {
+        el.src = url;
+        el.style.display = 'block';
+        el.dataset.hydrated = '1';
+        const card = el.closest('.sm-swb-att-img-card');
+        if (card) {
+          card.classList.add('is-loaded', 'is-thumb-loaded');
+          const ph = card.querySelector('.md-img-loading');
+          if (ph) ph.style.display = 'none';
+        }
+      };
+      const hit = attCache[key] || coreAttCache?.[attId] || '';
+      if (hit) {
+        setBoundedCache(attCache, key, hit, 40);
+        applyAttThumb(img, hit);
+        return;
+      }
+      if (attPending.has(key)) return;
+      attPending.add(key);
+      callBackend('readAttachmentPreview', { taskId: tid, attachmentId: attId })
+        .then(res => {
+          attPending.delete(key);
+          const url = String(res?.dataUrl || '').trim();
+          if (!url) return;
+          setBoundedCache(attCache, key, url, 40);
+          if (coreAttCache) coreAttCache[attId] = url;
+          document.querySelectorAll(`img[data-att-thumb="${CSS.escape(key)}"]`).forEach(el => applyAttThumb(el, url));
+        })
+        .catch(() => {
+          attPending.delete(key);
         });
     });
   }
@@ -4871,6 +4966,14 @@
     const sb = splitSourceBadge(t, null);
     const catTxt = String(t.sourceCategory || '').trim();
     const catCls = /缺陷|bug/i.test(catTxt) ? 'is-bug' : (/需求|req/i.test(catTxt) ? 'is-req' : '');
+    const projOrChan = (() => {
+      const p = String(t.sourceProject || '').trim();
+      const c = String(t.sourceChannel || '').trim();
+      const catLow = catTxt.toLowerCase();
+      if (p && (!catLow || p.toLowerCase() !== catLow)) return p;
+      if (c && (!catLow || c.toLowerCase() !== catLow)) return c;
+      return '';
+    })();
     const comments = Array.isArray(t.comments) ? t.comments : [];
     const attachments = Array.isArray(t.attachments) ? t.attachments : [];
     const media = Array.isArray(t.sourceMedia) ? t.sourceMedia : [];
@@ -4881,7 +4984,7 @@
     const creator = String(t.sourceRequester || t.sourceCreator || '').trim();
     const canPostponeOrig = Boolean(dueInfo && dueInfo.cls === 'is-overdue' && t.st !== 'done' && t.st !== 'cancelled' && t.st !== 'archived');
     const metaChips = [
-      (t.sourceProject || t.sourceChannel) ? `<span class="sm-swb-meta-chip">${esc(t.sourceProject || t.sourceChannel)}</span>` : '',
+      projOrChan ? `<span class="sm-swb-meta-chip">${esc(projOrChan)}</span>` : '',
       creator ? `<span class="sm-swb-meta-chip">提出：${esc(creator)}</span>` : '',
       dueInfo ? `<span class="sm-swb-meta-chip ${dueInfo.cls}">截止：${esc(dueInfo.full)}</span>` : '',
       canPostponeOrig ? `<button type="button" class="ri-postpone-btn" data-sm-swb-postpone="${esc(t.id)}" title="一键顺延至今日">顺延至今日</button>` : '',
@@ -4913,44 +5016,54 @@
           kind: 'att',
           id: a.id || '',
           name: a.name || '附件',
-          path: a.storedPath || '',
-          url: '',
-          isImg: isQcImageName(a.name || a.storedPath, a.mimeType),
+          path: a.storedPath || a.localPath || a.path || '',
+          url: a.url || '',
+          isImg: isQcImageName(a.name || a.storedPath || a.localPath || a.path, a.mimeType),
         })),
         ...media.map(m => ({
           kind: 'media',
           id: m.id || '',
           name: m.name || '远端附件',
-          path: m.localPath || '',
+          path: m.localPath || m.storedPath || '',
           url: m.url || m.remoteUrl || '',
-          isImg: Boolean(m.isImage || m.kind === 'image' || isQcImageName(m.name || m.url || m.remoteUrl, m.mimeType)),
+          isImg: Boolean(m.isImage || m.kind === 'image' || isQcImageName(m.name || m.url || m.remoteUrl || m.localPath, m.mimeType)),
         })),
       ];
       const imgAtts = attItems.filter(a => a.isImg);
       const fileAtts = attItems.filter(a => !a.isImg);
+      const attImgPhSvg = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="m21 15-5-5L5 20"/></svg>';
       const imgGalleryHtml = imgAtts.length
         ? `<div class="sm-swb-att-gallery">
             ${imgAtts.map(a => {
               if (a.path) {
                 return `<button type="button" class="sm-swb-att-img-card" data-inline-local-path="${esc(a.path)}" data-open-local-image="${esc(a.path)}" data-file-task="${esc(t.id)}" data-inline-alt="${esc(a.name)}" title="点击放大预览：${esc(a.name)}">
                   <span class="sm-swb-att-img-stage">
-                    <img data-inline-local-img="1" alt="${esc(a.name)}" />
-                    <span class="sm-swb-att-img-zoom">🔍 预览</span>
+                    <span class="sm-swb-att-img-ph md-img-loading" aria-hidden="true">${attImgPhSvg}</span>
+                    <img data-inline-local-img="${esc(a.path)}" alt="${esc(a.name)}" style="display:none" />
+                    <span class="sm-swb-att-img-zoom">预览</span>
                   </span>
                   <span class="sm-swb-att-img-cap">${esc(a.name)}</span>
                 </button>`;
               }
               if (a.kind === 'media' && a.id) {
-                return `<button type="button" class="sm-swb-att-img-card" data-open-sm-img="${esc(a.id)}" data-sm-task="${esc(t.id)}" title="点击放大预览：${esc(a.name)}">
+                return `<button type="button" class="sm-swb-att-img-card" data-open-sm-img="${esc(a.id)}" data-sm-task="${esc(t.id)}" data-inline-alt="${esc(a.name)}" title="点击放大预览：${esc(a.name)}">
                   <span class="sm-swb-att-img-stage">
-                    <img data-sm-thumb="${esc(t.id + ':' + a.id)}" alt="${esc(a.name)}" />
-                    <span class="sm-swb-att-img-zoom">🔍 预览</span>
+                    <span class="sm-swb-att-img-ph md-img-loading" aria-hidden="true">${attImgPhSvg}</span>
+                    <img data-sm-thumb="${esc(t.id + ':' + a.id)}" alt="${esc(a.name)}" style="display:none" />
+                    <span class="sm-swb-att-img-zoom">预览</span>
                   </span>
                   <span class="sm-swb-att-img-cap">${esc(a.name)}</span>
                 </button>`;
               }
               if (a.kind === 'att' && a.id) {
-                return `<button type="button" class="sm-swb-att-chip" data-preview-att="${esc(a.id)}" data-preview-task="${esc(t.id)}" data-preview-name="${esc(a.name)}" data-preview-path="${esc(a.path)}" title="点击预览：${esc(a.name)}">🖼 ${esc(a.name)}</button>`;
+                return `<button type="button" class="sm-swb-att-img-card" data-preview-att="${esc(a.id)}" data-preview-task="${esc(t.id)}" data-preview-name="${esc(a.name)}" data-preview-path="${esc(a.path)}" title="点击放大预览：${esc(a.name)}">
+                  <span class="sm-swb-att-img-stage">
+                    <span class="sm-swb-att-img-ph md-img-loading" aria-hidden="true">${attImgPhSvg}</span>
+                    <img data-att-thumb="${esc(t.id + ':' + a.id)}" alt="${esc(a.name)}" style="display:none" />
+                    <span class="sm-swb-att-img-zoom">预览</span>
+                  </span>
+                  <span class="sm-swb-att-img-cap">${esc(a.name)}</span>
+                </button>`;
               }
               return a.url
                 ? `<button type="button" class="sm-swb-att-chip" data-open-url="${esc(a.url)}" title="${esc(a.name)}">🖼 ${esc(a.name)}</button>`
@@ -5032,6 +5145,7 @@
         midSec.innerHTML = renderSplitOriginalPaneHtml(getTaskById(S.splitTaskId));
         const midEl = midSec.querySelector('.sm-swb-mid-body');
         if (midEl) hydrateSplitMedia(midEl);
+        C()?.hydrateInlineImages?.(stage);
         if (midEl && prevMidScroll > 0) midEl.scrollTop = prevMidScroll;
       }
       return;
@@ -5050,6 +5164,15 @@
         rightPaneHtml = `<div class="sm-swb-right-empty"><div class="sm-empty">选择左侧需求开始拆单</div></div>`;
       } else {
         const { bodyHtml, stats, isReqMode, isJobBusy, totalSplitCnt, isSplitChild, curJob } = renderSplitEditorBodyHtml(curTask);
+        const hasDraftItems = S.splitItems.length > 0;
+        const isEmptyIdleFooter = !hasDraftItems && !isJobBusy;
+        const noSplitActsHtml = totalSplitCnt === 0
+          ? (curTask?.splitReviewed
+              ? `<button type="button" class="btn sm-mini-btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="0"${isJobBusy ? ' disabled' : ''}>${SM_ICONS.undo}<span>取消不拆</span></button>`
+              : (!isSplitChild
+                  ? `${curTask?.source === 'yunxiao' ? `<button type="button" class="btn sm-mini-btn${S.splitHandoffOpen ? ' active' : ''}" data-sm-split-handoff-toggle="1"${isJobBusy ? ' disabled' : ''} title="不创建子任务，将原云效单直接转派给指定同事并移入已转交"><span>转派原单 ▾</span></button>` : ''}<button type="button" class="btn sm-mini-btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="1" data-sm-reviewed-note="评估后无需拆子单，直接用原需求单"${isJobBusy ? ' disabled' : ''} title="不创建子任务，保留在自己名下用原单推进">${SM_ICONS.check}<span>不拆·自研</span></button>`
+                  : ''))
+          : '';
         rightPaneHtml = `
         <div class="sm-swb-right-hd">
           <div class="sm-swb-right-hd-l">
@@ -5067,23 +5190,18 @@
           </div>
         </div>
         <div class="sm-swb-right-body">${bodyHtml}</div>
-        <div class="sm-swb-right-ft" style="position:relative">
+        ${(!isEmptyIdleFooter || noSplitActsHtml) ? `
+        <div class="sm-swb-right-ft${isEmptyIdleFooter ? ' is-slim' : ''}" style="position:relative">
           ${renderSplitHandoffPopoverHtml(false)}
           <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1">
-            <button type="button" class="btn sm-mini-btn" data-sm-split-add="1" title="手动新增一条子任务"${isJobBusy ? ' disabled' : ''}>+ 子任务</button>
-            <span id="smSplitSummaryHint" class="sm-muted${(stats.unassignedOtherCount > 0 || stats.hasCycle) ? ' is-warn' : ''}" title="${esc(stats.summaryTitle || stats.summaryHint || '')}" style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;${stats.summaryHint ? '' : 'display:none'}">${esc(stats.summaryHint)}</span>
+            ${!isEmptyIdleFooter ? `<button type="button" class="btn sm-mini-btn" data-sm-split-add="1" title="手动新增一条子任务"${isJobBusy ? ' disabled' : ''}>+ 子任务</button>` : `<span class="sm-muted sm-swb-ft-quiet">评估后无需拆分？可直接保留原单推进</span>`}
+            <span id="smSplitSummaryHint" class="sm-muted${(stats.unassignedOtherCount > 0 || stats.hasCycle) ? ' is-warn' : ''}" title="${esc(stats.summaryTitle || stats.summaryHint || '')}" style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;${stats.summaryHint && !isEmptyIdleFooter ? '' : 'display:none'}">${esc(stats.summaryHint)}</span>
           </div>
           <div style="display:flex;gap:7px;flex-shrink:0">
-            ${totalSplitCnt === 0
-              ? (curTask?.splitReviewed
-                  ? `<button type="button" class="btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="0"${isJobBusy ? ' disabled' : ''}>${SM_ICONS.undo}<span>取消不拆</span></button>`
-                  : (!isSplitChild
-                      ? `${curTask?.source === 'yunxiao' ? `<button type="button" class="btn${S.splitHandoffOpen ? ' active' : ''}" data-sm-split-handoff-toggle="1"${isJobBusy ? ' disabled' : ''} title="不创建子任务，将原云效单直接转派给指定同事并移入已转交"><span>转派原单 ▾</span></button>` : ''}<button type="button" class="btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="1" data-sm-reviewed-note="评估后无需拆子单，直接用原需求单"${isJobBusy ? ' disabled' : ''} title="不创建子任务，保留在自己名下用原单推进">${SM_ICONS.check}<span>不拆·自研</span></button>`
-                      : ''))
-              : ''}
-            <button type="button" class="btn primary" id="smSplitApplyBtn" data-sm-split-apply="1"${isJobBusy || !stats.validCount ? ' disabled' : ''}>${curJob?.status === 'applying' ? '建单中…' : (stats.yxPlanCount > 0 ? `拆分建单 (${stats.validCount})` : `确认拆分 (${stats.validCount})`)}</button>
+            ${noSplitActsHtml}
+            ${!isEmptyIdleFooter ? `<button type="button" class="btn primary" id="smSplitApplyBtn" data-sm-split-apply="1"${isJobBusy || !stats.validCount ? ' disabled' : ''}>${curJob?.status === 'applying' ? '建单中…' : (stats.yxPlanCount > 0 ? `拆分建单 (${stats.validCount})` : `确认拆分 (${stats.validCount})`)}</button>` : ''}
           </div>
-        </div>`;
+        </div>` : ''}`;
       }
       return { curTask, rightPaneHtml, nextRightSig: computeRightPaneSig(rightPaneHtml) };
     };
@@ -5455,11 +5573,11 @@
         </div>`
         : (tab === 'unsplit'
           ? `<div class="sm-swb-sel-bar">
-            <label class="sm-split-chk">
+            <label class="sm-split-chk sm-swb-util-chk">
               <input type="checkbox" data-sm-swb-select-all="1"${allVisibleSelected ? ' checked' : ''}${visibleCheckableIds.length === 0 ? ' disabled' : ''} />
               <span>全选当前 (${visibleCheckableIds.length})</span>
             </label>
-            ${jobs.length > 0 ? `<button type="button" class="sb-mini-act" data-sm-swb-tab="queue" style="margin-left:auto">${activeJobCnt ? `拆单中 ${activeJobCnt}` : (readyJobCnt ? `待审 ${readyJobCnt}` : `进度 ${jobs.length}`)} →</button>` : ''}
+            ${jobs.length > 0 ? `<button type="button" class="sm-swb-util-link" data-sm-swb-tab="queue" style="margin-left:auto">${activeJobCnt ? `拆单中 ${activeJobCnt}` : (readyJobCnt ? `待审 ${readyJobCnt}` : `进度 ${jobs.length}`)} →</button>` : ''}
           </div>`
           : '');
 
@@ -5628,6 +5746,7 @@
     });
     if (midEl) hydrateSplitMedia(midEl);
     if (rightEl) hydrateSplitMedia(rightEl);
+    C()?.hydrateInlineImages?.(stage);
     if (leftEl && prevLeftScroll > 0) leftEl.scrollTop = prevLeftScroll;
     syncSwbStickyHeaders(leftEl);
     if (midEl && prevMidScroll > 0) midEl.scrollTop = prevMidScroll;
@@ -8629,6 +8748,11 @@
     }
     if (target.closest('[data-sm-split-toggle-chips]')) {
       S.splitRefineChipsOpen = !S.splitRefineChipsOpen;
+      renderTaskSplitModal();
+      return;
+    }
+    if (target.closest('[data-sm-split-toggle-adv]')) {
+      S.splitAdvConfigOpen = !S.splitAdvConfigOpen;
       renderTaskSplitModal();
       return;
     }

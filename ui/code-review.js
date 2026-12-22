@@ -206,6 +206,25 @@
       .trim();
   }
 
+  const LINKED_EMPTY_SECTION_LABEL_SRC = '(?:前置条件|复现步骤|预期结果|实际结果|问题描述|需求背景|背景|修改说明|改动说明|验收标准|影响范围|补充说明|备注)';
+  const LINKED_EMPTY_LINE_RE = new RegExp(`^\\s*#{0,6}\\s*(?:\\*{1,2}|_{1,2})?${LINKED_EMPTY_SECTION_LABEL_SRC}(?:\\*{1,2}|_{1,2})?\\s*[：:]?\\s*$`, 'gm');
+  const LINKED_EMPTY_INLINE_RE = new RegExp(`(^|[\\s。；;，,、|])${LINKED_EMPTY_SECTION_LABEL_SRC}\\s*[：:]\\s*(?:[-—–·、，,；;]\\s*)*(?=(?:${LINKED_EMPTY_SECTION_LABEL_SRC}\\s*[：:]|$))`, 'g');
+
+  function cleanLinkedTaskPreview(raw) {
+    const pre = String(raw || '').replace(LINKED_EMPTY_LINE_RE, '');
+    let s = stripMdPreview(pre);
+    if (!s) return '';
+    for (let i = 0; i < 16; i++) {
+      const next = s.replace(LINKED_EMPTY_INLINE_RE, '$1').replace(/\s+/g, ' ').trim();
+      if (next === s) break;
+      s = next;
+    }
+    s = s.replace(/^[\s\-—–·•:：;；,，、|]+|[\s\-—–·•:：;；,，、|]+$/g, '').trim();
+    const realChars = s.replace(/[\s\-—–·•:：;；,，.。!！?？()（）\[\]【】/\\|]+/g, '');
+    if (realChars.length < 4) return '';
+    return s;
+  }
+
   function renderMdSafe(raw) {
     const txt = String(raw || '').trim();
     if (!txt) return '';
@@ -1213,6 +1232,43 @@
     return `<div class="cr-diff-box">${out.join('')}</div>`;
   }
 
+  function resolveReviewerHostName(item, opts = {}) {
+    const hid = String(item?.reviewerHostId || '').trim();
+    if (!hid) return '';
+    const snap = opts.snap || C()?.ui?.snap;
+    const selfHost = String(snap?.syncStatus?.hostId || snap?.connectStatus?.hostId || '').trim();
+    if (selfHost && hid.toLowerCase() === selfHost.toLowerCase()) return '';
+    if (typeof window.StarHelmSync?.resolveCustomHostName === 'function') {
+      const peers = Array.isArray(snap?.syncStatus?.peers) ? snap.syncStatus.peers : [];
+      const peer = peers.find(p => String(p?.hostId || '').trim().toLowerCase() === hid.toLowerCase());
+      const resolved = window.StarHelmSync.resolveCustomHostName(hid, snap, peer?.hostName || '');
+      if (resolved) return String(resolved).trim();
+    }
+    if (typeof window.StarHelmSync?.resolveHostNameById === 'function') {
+      const resolved = window.StarHelmSync.resolveHostNameById(hid, snap);
+      if (resolved) return String(resolved).trim();
+    }
+    const ss = snap?.syncStatus;
+    const aliases = ss?.memberAliases && typeof ss.memberAliases === 'object' ? ss.memberAliases : null;
+    if (aliases) {
+      for (const [k, v] of Object.entries(aliases)) {
+        if (String(k || '').trim().toLowerCase() === hid.toLowerCase() && String(v || '').trim()) {
+          return String(v).trim();
+        }
+      }
+    }
+    if (Array.isArray(ss?.members)) {
+      const m = ss.members.find(x => String(x?.hostId || '').trim().toLowerCase() === hid.toLowerCase());
+      if (m?.customName) return String(m.customName).trim();
+      if (m?.hostName) return String(m.hostName).trim();
+    }
+    if (Array.isArray(ss?.peers)) {
+      const p = ss.peers.find(x => String(x?.hostId || '').trim().toLowerCase() === hid.toLowerCase());
+      if (p?.hostName) return String(p.hostName).trim();
+    }
+    return hid;
+  }
+
   function renderReviewerHostBadgeHTML(item, opts = {}) {
     const hid = String(item?.reviewerHostId || '').trim();
     if (!hid) return '';
@@ -1225,27 +1281,7 @@
         title: opts.title || undefined,
       }) || '';
     }
-    const ss = snap?.syncStatus;
-    let resolved = '';
-    const aliases = ss?.memberAliases && typeof ss.memberAliases === 'object' ? ss.memberAliases : null;
-    if (aliases) {
-      for (const [k, v] of Object.entries(aliases)) {
-        if (String(k || '').trim().toLowerCase() === hid.toLowerCase() && String(v || '').trim()) {
-          resolved = String(v).trim();
-          break;
-        }
-      }
-    }
-    if (!resolved && Array.isArray(ss?.members)) {
-      const m = ss.members.find(x => String(x?.hostId || '').trim().toLowerCase() === hid.toLowerCase());
-      if (m?.customName) resolved = String(m.customName).trim();
-      else if (m?.hostName) resolved = String(m.hostName).trim();
-    }
-    if (!resolved && Array.isArray(ss?.peers)) {
-      const p = ss.peers.find(x => String(x?.hostId || '').trim().toLowerCase() === hid.toLowerCase());
-      if (p?.hostName) resolved = String(p.hostName).trim();
-    }
-    const lbl = resolved || hid;
+    const lbl = resolveReviewerHostName(item, opts) || hid;
     const compactCls = opts.compact !== false ? ' is-compact' : '';
     return `<span class="remote-host-badge is-owner is-online${compactCls}" title="${esc(opts.title || `评审主机：${lbl}`)}"><i class="rhb-dot" aria-hidden="true"></i><span class="rhb-name">${esc(lbl)}</span></span>`;
   }
@@ -1274,6 +1310,9 @@
           ${reviewerBadgeHtml ? `<div style="margin-top:6px;display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text-3)"><span>评审主机</span>${reviewerBadgeHtml}</div>` : ''}
         </div>
         <button type="button" class="btn cr-btn-block cr-stop-btn" data-cr-stop-review="${esc(item.id)}"${S.stoppingId === item.id ? ' disabled' : ''}>${S.stoppingId === item.id ? '停止中…' : '停止评审'}</button>`;
+    }
+    if (item.status === 'passed') {
+      return `<button type="button" class="btn cr-rerun-subtle-btn" data-cr-toggle-rerun="1">重新评审</button>`;
     }
     if (!canSubmit) {
       return `<button type="button" class="btn cr-btn-block" data-cr-toggle-rerun="1">重新评审</button>`;
@@ -1314,13 +1353,14 @@
   }
 
   function linkifyBriefFileRefs(html, item) {
-    if (!html || !Array.isArray(item?.files) || !item.files.length) return html;
+    if (!html) return html;
+    const itemFiles = Array.isArray(item?.files) ? item.files : [];
     const byFull = new Map();
     const byBase = new Map();
     const byStem = new Map();
     const genericStems = new Set(['index', 'main', 'init', 'test', 'spec', 'util', 'utils', 'types', 'style', 'styles', 'config', 'model', 'models', 'service', 'readme', 'application', 'package']);
     const normList = [];
-    for (const f of item.files) {
+    for (const f of itemFiles) {
       const p = String(f?.path || '').trim();
       if (!p) continue;
       const norm = p.replace(/\\/g, '/').replace(/^\/+/, '');
@@ -1345,6 +1385,7 @@
       }
     }
     const matchChangedFile = (rawRef, allowStem = false) => {
+      if (!itemFiles.length) return null;
       let clean = String(rawRef || '').trim().replace(/^['"`]|['"`]$/g, '');
       let line = 0;
       const lnM = clean.match(/:(\d+)(?:-\d+)?$/);
@@ -1372,16 +1413,45 @@
       return matched ? { path: matched, line } : null;
     };
 
+    const KNOWN_DOTFILES_RE = /^\.(?:env|gitignore|gitattributes|dockerignore|eslintrc|prettierrc|editorconfig|npmrc|nvmrc|babelrc|htaccess|browserslistrc)$/i;
+    const SIBLING_EXT_SHORTHAND_RE = /^((?:.+[\\/])?)([A-Za-z0-9_-]+)\.([A-Za-z0-9]{1,10})\/\.([A-Za-z0-9]{1,10})$/;
+
     // 1. Rewrite renderMarkdown()'s `.md-file-pill[data-open-local-file]` for MR changed files
     // so clicking jumps straight to the remote Git Diff tab instead of trying to open a local file!
+    // Also guard against slash-shorthand tokens like `FooMapper.java/.xml` or `DO/Mapper/.xml`
+    // being truncated to a bare `.xml` pill by renderMarkdown().
     let out = html.replace(/<button\b([^>]*\bdata-open-local-file="([^"]+)"[^>]*)>([\s\S]*?)<\/button>/g, (full, attrs, rawPath, inner) => {
       const decoded = rawPath.replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>');
       const hit = matchChangedFile(decoded, true);
-      if (!hit) return full;
-      const lineAttr = hit.line > 0 ? ` data-cr-jump-line="${hit.line}"` : '';
-      const tip = `点击查看 ${hit.path}${hit.line > 0 ? ':' + hit.line : ''} 的变更 Diff`;
-      return `<button type="button" class="md-file-pill cr-brief-file-link" data-cr-jump-file="${esc(hit.path)}"${lineAttr} title="${esc(tip)}">${inner}</button>`;
+      if (hit) {
+        const lineAttr = hit.line > 0 ? ` data-cr-jump-line="${hit.line}"` : '';
+        const tip = `点击查看 ${hit.path}${hit.line > 0 ? ':' + hit.line : ''} 的变更 Diff`;
+        return `<button type="button" class="md-file-pill cr-brief-file-link" data-cr-jump-file="${esc(hit.path)}"${lineAttr} title="${esc(tip)}">${inner}</button>`;
+      }
+      const sibM = decoded.match(SIBLING_EXT_SHORTHAND_RE);
+      if (sibM) {
+        const [, dir, stem, ext1, ext2] = sibM;
+        const hit1 = matchChangedFile(`${dir}${stem}.${ext1}`, false);
+        const hit2 = matchChangedFile(`${dir}${stem}.${ext2}`, false);
+        if (hit1 || hit2) {
+          const part1 = hit1
+            ? `<button type="button" class="cr-brief-file-link" data-cr-jump-file="${esc(hit1.path)}" title="${esc(`点击查看 ${hit1.path} 的变更 Diff`)}"><code>${esc(`${stem}.${ext1}`)}</code></button>`
+            : `<code>${esc(`${stem}.${ext1}`)}</code>`;
+          const part2 = hit2
+            ? `<button type="button" class="cr-brief-file-link" data-cr-jump-file="${esc(hit2.path)}" title="${esc(`点击查看 ${hit2.path} 的变更 Diff`)}"><code>${esc(`${stem}.${ext2}`)}</code></button>`
+            : `<code>${esc(`${stem}.${ext2}`)}</code>`;
+          return `${part1}/${part2}`;
+        }
+        return `<code>${esc(decoded)}</code>`;
+      }
+      const baseSeg = decoded.split(/[\\/]/).pop() || '';
+      if (/^\.[A-Za-z0-9]{1,10}$/.test(baseSeg) && !KNOWN_DOTFILES_RE.test(baseSeg)) {
+        return `<code>${esc(decoded)}</code>`;
+      }
+      return full;
     });
+
+    if (!itemFiles.length) return out;
 
     // 2. Also linkify any plain <code>filename</code> or <code>ClassName.member</code> references that uniquely match an MR changed file.
     out = out.replace(/<code(?:\s+class="([^"]*)")?>([^<]+)<\/code>/g, (full, cls, rawTxt) => {
@@ -1453,7 +1523,7 @@
     const linkedTitle = String(item.linkedWorkitemTitle || '').trim();
     const linkedSerial = String(item.linkedWorkitemSerial || '').trim();
     const linkedUrl = String(item.linkedWorkitemUrl || item.linkedWorkitemURL || '').trim();
-    const linkedSummary = stripMdPreview(item.linkedWorkitemSummary || '');
+    const linkedSummary = cleanLinkedTaskPreview(item.linkedWorkitemSummary || '');
     const showDistinctTitle = Boolean(linkedTitle && linkedTitle.toUpperCase() !== linkedSerial.toUpperCase());
     const jumpTip = item.linkedTaskId
       ? '点击跳转到本地星舵任务'
@@ -1584,7 +1654,7 @@
       </div>` : '';
 
     const riskAsideHtml = item.highRisk && Array.isArray(item.riskFlags) && item.riskFlags.length ? `
-      <div class="cr-aside-sec">
+      <div class="cr-aside-sec cr-aside-card">
         <div class="cr-aside-lbl">
           <span>风险护栏</span>
           <span class="cr-aside-risk-cnt">${item.riskFlags.length} 项</span>
@@ -1796,25 +1866,29 @@
         </div>`;
     }
 
+    const isPassed = item.status === 'passed';
+    const summaryInnerHtml = `
+      <div class="cr-aside-lbl">
+        <span>评审总结</span>
+        ${isPublished && !isWorking ? `<button type="button" class="cr-link-btn" data-cr-toggle-sum-edit="${esc(item.id)}">${S.summaryEditing[item.id] ? '完成编辑' : '修改重发'}</button>` : ''}
+      </div>
+      ${isWorking
+        ? `<div class="cr-summary-placeholder">正在生成自然评审意见…</div>`
+        : (isSumEditing
+          ? `<textarea class="native-ta cr-summary-ta" id="crSummaryTa" rows="6" data-cr-summary="${esc(item.id)}" placeholder="编辑将提交到云效的评审意见">${esc(item.summary || '')}</textarea>
+             <div class="cr-aside-fmt-row">
+               <span class="cr-muted">评论方式</span>
+               <div class="cr-fmt-seg" role="tablist">
+                 <button type="button" class="${curFmt === 'inline_and_summary' ? 'active' : ''}" data-cr-fmt="inline_and_summary">行内 + 总结</button>
+                 <button type="button" class="${curFmt === 'global_only' ? 'active' : ''}" data-cr-fmt="global_only">仅全局</button>
+               </div>
+             </div>`
+          : `<div class="cr-summary-prose cr-md-body">${item.summary ? linkifyBriefFileRefs(renderMdSafe(item.summary), item) : '<span class="cr-muted">暂无文字总结</span>'}</div>`)}
+      ${item.writebackNote ? `<div class="cr-wb-note">${esc(item.writebackNote)}</div>` : ''}`;
+
     const summaryAsideHtml = `
-      <div class="cr-aside-sec">
-        <div class="cr-aside-lbl">
-          <span>评审总结</span>
-          ${isPublished && !isWorking ? `<button type="button" class="cr-link-btn" data-cr-toggle-sum-edit="${esc(item.id)}">${S.summaryEditing[item.id] ? '完成编辑' : '修改重发'}</button>` : ''}
-        </div>
-        ${isWorking
-          ? `<div class="cr-summary-placeholder">正在生成自然评审意见…</div>`
-          : (isSumEditing
-            ? `<textarea class="native-ta cr-summary-ta" id="crSummaryTa" rows="6" data-cr-summary="${esc(item.id)}" placeholder="编辑将提交到云效的评审意见">${esc(item.summary || '')}</textarea>
-               <div class="cr-aside-fmt-row">
-                 <span class="cr-muted">评论方式</span>
-                 <div class="cr-fmt-seg" role="tablist">
-                   <button type="button" class="${curFmt === 'inline_and_summary' ? 'active' : ''}" data-cr-fmt="inline_and_summary">行内 + 总结</button>
-                   <button type="button" class="${curFmt === 'global_only' ? 'active' : ''}" data-cr-fmt="global_only">仅全局</button>
-                 </div>
-               </div>`
-            : `<div class="cr-summary-prose cr-md-body">${item.summary ? linkifyBriefFileRefs(renderMdSafe(item.summary), item) : '<span class="cr-muted">暂无文字总结</span>'}</div>`)}
-        ${item.writebackNote ? `<div class="cr-wb-note">${esc(item.writebackNote)}</div>` : ''}
+      <div class="cr-aside-sec cr-aside-card">
+        ${summaryInnerHtml}
       </div>`;
 
     const metaRows = [
@@ -1827,8 +1901,15 @@
       metaRows.push(['关联需求', linkValHtml]);
     }
     if (shortSha) metaRows.push(['PatchSet', `<span class="cr-mono-val">${item.patchSetCount ? `v${item.patchSetCount} · ` : ''}${esc(shortSha)}</span>`]);
-    const reviewerHostBadgeHtml = renderReviewerHostBadgeHTML(item, { compact: true });
-    if (reviewerHostBadgeHtml) metaRows.push(['评审主机', reviewerHostBadgeHtml]);
+    const reviewerHostName = resolveReviewerHostName(item);
+    const headerHostHtml = reviewerHostName
+      ? (isWorking
+        ? renderReviewerHostBadgeHTML(item, { compact: true })
+        : `<span class="cr-card-host-muted" title="${esc(`评审主机：${reviewerHostName}`)}">${esc(reviewerHostName)}</span>`)
+      : '';
+    if (reviewerHostName) {
+      metaRows.push(['评审主机', `<span class="cr-kv-host" title="${esc(`评审主机：${reviewerHostName}`)}">${esc(reviewerHostName)}</span>`]);
+    }
     if (item.engine) metaRows.push(['评审引擎', `${esc(item.engine)}${item.durationMs ? ` · ${esc(fmtDur(item.durationMs))}` : ''}`]);
     if (item.inspectedLocalRepo) metaRows.push(['本地核查', `已查 ${esc(item.inspectedLocalRepo)}`]);
     if (item.lastReviewedAt || item.updatedAt) metaRows.push(['更新时间', esc(relTime(item.lastReviewedAt || item.updatedAt))]);
@@ -1839,6 +1920,42 @@
       S.asideDrawerOpen ? 'is-aside-drawer-open' : '',
       S.detailTab === 'diff' ? 'is-diff-tab' : '',
     ].filter(Boolean).join(' ');
+
+    const asidePrimaryHtml = isPassed ? `
+      <div class="cr-aside-sec cr-aside-card is-passed">
+        <div class="cr-passed-banner">
+          <span class="cr-passed-banner-main">
+            <span class="cr-passed-ico" aria-hidden="true">✓</span>
+            <span>已通过云效评审</span>
+          </span>
+          <div class="cr-more-wrap">
+            <button type="button" class="cr-aside-more-btn" data-cr-more="${esc(item.id)}" title="更多操作" aria-label="更多操作">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>
+            </button>
+            ${moreMenuHtml}
+          </div>
+        </div>
+        ${summaryInnerHtml}
+        <div class="cr-decision-stack is-subtle">${decisionButtonsHtml}</div>
+        ${confirmBarHtml}
+        ${rerunBarHtml}
+      </div>` : `
+      <div class="cr-aside-sec cr-aside-card">
+        <div class="cr-aside-lbl">
+          <span>提交决策</span>
+          <div class="cr-more-wrap">
+            <button type="button" class="cr-aside-more-btn" data-cr-more="${esc(item.id)}" title="更多操作" aria-label="更多操作">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>
+            </button>
+            ${moreMenuHtml}
+          </div>
+        </div>
+        <div class="cr-decision-stack">${decisionButtonsHtml}</div>
+        ${confirmBarHtml}
+        ${rerunBarHtml}
+        ${errorStripHtml}
+      </div>
+      ${summaryAsideHtml}`;
 
     return `
       <div class="${wrapClasses}">
@@ -1852,7 +1969,7 @@
               <span class="cr-hd-repo">${esc(item.repoName || item.repoId)}</span>
               <span class="cr-hd-num">#${esc(item.localId)}</span>
               <span class="cr-pill is-${sm.tone}">${sm.spin ? '<span class="cr-spin-dot"></span>' : ''}${esc(sm.label)}</span>
-              ${reviewerHostBadgeHtml}
+              ${headerHostHtml}
               ${item.sourceBranch || item.targetBranch ? `<span class="cr-hd-branch" title="${esc((item.sourceBranch || '?') + ' → ' + (item.targetBranch || '?'))}">${esc(item.sourceBranch || '?')} → ${esc(item.targetBranch || '?')}</span>` : ''}
               <div class="cr-center-top-r">
                 ${item.url ? `<button type="button" class="cr-ext-link" data-cr-open-url="${esc(item.url)}">云效打开 ↗</button>` : ''}
@@ -1875,24 +1992,9 @@
         <div class="cr-splitter cr-splitter-aside" data-cr-split="aside" role="separator" aria-orientation="vertical" title="拖拽调整右侧决策栏宽度（双击重置）"></div>
         <div class="cr-aside-backdrop" data-cr-close-aside-drawer="1"></div>
         <aside class="cr-aside-col">
-          <div class="cr-aside-sec">
-            <div class="cr-aside-lbl">
-              <span>提交决策</span>
-              <div class="cr-more-wrap">
-                <button type="button" class="cr-aside-more-btn" data-cr-more="${esc(item.id)}" title="更多操作" aria-label="更多操作">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>
-                </button>
-                ${moreMenuHtml}
-              </div>
-            </div>
-            <div class="cr-decision-stack">${decisionButtonsHtml}</div>
-            ${confirmBarHtml}
-            ${rerunBarHtml}
-            ${errorStripHtml}
-          </div>
-          ${summaryAsideHtml}
+          ${asidePrimaryHtml}
           ${riskAsideHtml}
-          <div class="cr-aside-sec">
+          <div class="cr-aside-sec cr-aside-card">
             <div class="cr-aside-lbl"><span>MR 概览</span></div>
             <div class="cr-kv-list">
               ${metaRows.map(([k, v]) => `<div class="cr-kv"><span>${k}</span><span>${v}</span></div>`).join('')}
@@ -1914,7 +2016,13 @@
       const fCnt = fList.length;
       const blkCnt = fList.filter(x => x.included !== false && x.severity === 'blocker').length;
       const liveHint = it.status === 'reviewing' && (it.progressText || it.stage) ? (it.progressText || it.stage) : '';
-      const remoteHostBadgeHtml = renderReviewerHostBadgeHTML(it, { compact: true });
+      const isLive = it.status === 'reviewing' || it.status === 'queued';
+      const remoteHostName = resolveReviewerHostName(it);
+      const remoteHostHtml = remoteHostName
+        ? (isLive
+          ? renderReviewerHostBadgeHTML(it, { compact: true })
+          : `<span class="cr-card-host-muted" title="${esc(`评审主机：${remoteHostName}`)}">${esc(remoteHostName)}</span>`)
+        : '';
       const stateHtml = isPassed
         ? `<span class="cr-row-state is-ok">✓ ${esc(sm.label)}</span>`
         : `<span class="cr-row-state is-${sm.tone}">${sm.spin ? '<span class="cr-spin-dot"></span>' : '<span class="cr-state-dot"></span>'}${esc(sm.label)}</span>`;
@@ -1930,7 +2038,7 @@
         ${liveHint ? `<div class="cr-card-stage">${esc(liveHint)}</div>` : ''}
         <div class="cr-card-meta">
           <span class="cr-card-author">${esc(it.authorName || '')}${it.targetBranch ? ` · ${esc(it.targetBranch)}` : ''}</span>
-          ${remoteHostBadgeHtml}
+          ${remoteHostHtml}
           ${blkCnt > 0 ? `<span class="cr-card-blockers">${blkCnt} 需改</span>` : (fCnt > 0 ? `<span class="cr-card-issues">${fCnt} 问题</span>` : '')}
           <span class="cr-card-time">${esc(relTime(it.updatedAt || it.mrUpdatedAt))}</span>
         </div>
@@ -2253,7 +2361,7 @@
                 <input type="text" class="native-input cr-search-inp" id="crSearchInput" value="${esc(S.search)}" placeholder="搜索仓库 / #编号" />
                 ${repos.length >= 2 ? `
                   <select class="native-sel cr-repo-sel" id="crRepoFilter" title="按仓库筛选">
-                    <option value="">全部 (${repos.length})</option>
+                    <option value="">全部仓库 (${repos.length})</option>
                     ${repos.map(r => `<option value="${esc(r)}"${S.repoFilter === r ? ' selected' : ''}>${esc(r)}</option>`).join('')}
                   </select>` : ''}
               </div>

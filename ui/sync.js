@@ -66,6 +66,11 @@
     multiUpdatePollGen: 0,
     remoteScreenByTask: Object.create(null),
     remoteLastScreenText: Object.create(null),
+    remoteLastSeqByTask: Object.create(null),
+    remoteLastChangeAt: Object.create(null),
+    remoteBurstUntil: Object.create(null),
+    remoteStreamActiveByTask: Object.create(null),
+    remoteStreamLastAt: Object.create(null),
     remotePollTaskId: '',
     remotePollTimer: null,
     remotePollCurrentDelayMs: 0,
@@ -2378,16 +2383,17 @@
   }
 
   function patchRemoteBannerInPlace(taskId) {
-    const el = document.getElementById('syncRemoteBanner');
-    if (!el || el.getAttribute('data-remote-banner-task') !== taskId) return;
     const core = C();
     const snap = core?.ui?.snap;
     const task = (snap?.tasks || []).find(x => x.id === taskId);
     if (!task) return;
     const st = getRemoteBannerState(task, snap);
     if (!st) return;
-    el.className = `sync-remote-banner ${st.reachable ? 'is-online' : 'is-offline'}`;
-    el.innerHTML = renderRemoteControlBannerInner(task, st);
+    const el = document.getElementById('syncRemoteBanner');
+    if (el && el.getAttribute('data-remote-banner-task') === taskId) {
+      el.className = `sync-remote-banner ${st.reachable ? 'is-online' : 'is-offline'}`;
+      el.innerHTML = renderRemoteControlBannerInner(task, st);
+    }
     const termShell = document.getElementById('termShell');
     if (termShell && termShell.dataset.termTask === taskId) {
       const badge = termShell.querySelector('.term-live-badge');
@@ -2454,13 +2460,69 @@
     return Boolean(document.hidden || document.documentElement.dataset.winHidden === 'true');
   }
 
+  function isRemoteStreamHealthy(taskId) {
+    if (!taskId) return false;
+    if (!S.remoteStreamActiveByTask[taskId]) return false;
+    const lastAt = Number(S.remoteStreamLastAt[taskId] || 0);
+    return lastAt > 0 && (Date.now() - lastAt) < 20000;
+  }
+
   function getRemotePollIntervalMs(task) {
     if (!task) return 0;
-    if (task.st === 'running') return 1500;
-    if (task.st === 'queued') return 4000;
-    if (task.st === 'needs_me') return 10000;
-    if (task.st === 'paused' || task.st === 'review') return 30000;
+    const tid = task.id;
+    const streaming = isRemoteStreamHealthy(tid);
+    if (streaming) {
+      if (task.st === 'running' || task.st === 'queued' || task.st === 'needs_me') return 15000;
+      if (task.st === 'paused' || task.st === 'review') return 30000;
+      return 0;
+    }
+    const now = Date.now();
+    const inBurst = now < Number(S.remoteBurstUntil[tid] || 0);
+    if (inBurst && task.st !== 'done' && task.st !== 'cancelled' && task.st !== 'archived' && task.st !== 'inbox') {
+      return 250;
+    }
+    if (task.st === 'running') {
+      const recentlyChanged = (now - Number(S.remoteLastChangeAt[tid] || 0)) < 8000;
+      return recentlyChanged ? 500 : 1200;
+    }
+    if (task.st === 'queued') return 2000;
+    if (task.st === 'needs_me') return 4000;
+    if (task.st === 'paused' || task.st === 'review') return 8000;
     return 0;
+  }
+
+  function onRemoteStreamFrame(payload) {
+    const taskId = String(payload?.taskId || '').trim();
+    if (!taskId) return;
+    const now = Date.now();
+    S.remoteStreamActiveByTask[taskId] = true;
+    S.remoteStreamLastAt[taskId] = now;
+    S.remoteLastChangeAt[taskId] = now;
+    const seq = Number(payload?.seq || 0);
+    if (seq > 0) {
+      S.remoteLastSeqByTask[taskId] = seq;
+    }
+    if (typeof payload?.screen === 'string' && payload.screen) {
+      setBoundedRemoteEntry(S.remoteLastScreenText, taskId, payload.screen, 16);
+    }
+    const prevProbe = S.remoteScreenByTask[taskId];
+    setBoundedRemoteEntry(S.remoteScreenByTask, taskId, {
+      reachable: true,
+      error: '',
+      hostName: prevProbe?.hostName || '',
+      live: true,
+      streaming: true,
+      updatedAt: now,
+    }, 16);
+    patchRemoteBannerInPlace(taskId);
+    // Relax any tight fallback polling timer now that live WebSocket push is actively delivering frames.
+    if (S.remotePollTaskId === taskId && S.remotePollTimer && S.remotePollCurrentDelayMs > 0 && S.remotePollCurrentDelayMs < 10000) {
+      const curTask = (C()?.ui?.snap?.tasks || []).find(x => x.id === taskId);
+      const nextMs = getRemotePollIntervalMs(curTask);
+      if (nextMs >= 10000) {
+        scheduleNextRemotePoll(taskId, nextMs, S.remotePollGen);
+      }
+    }
   }
 
   function stopRemoteScreenPolling() {
@@ -2490,7 +2552,11 @@
       S.remotePollInFlightGen = gen;
     }
     try {
-      const res = await core.callBackend('getTaskScreen', { taskId });
+      const preTask = (core?.ui?.snap?.tasks || []).find(x => x.id === taskId);
+      const hasDisplayed = Boolean(preTask && (preTask.liveScreen || (Array.isArray(preTask._rawScreenLines) && preTask._rawScreenLines.length > 0)));
+      const sinceSeq = (!manual && hasDisplayed) ? Number(S.remoteLastSeqByTask[taskId] || 0) : 0;
+      const reqPayload = sinceSeq > 0 ? { taskId, sinceSeq } : { taskId };
+      const res = await core.callBackend('getTaskScreen', reqPayload);
       if (!manual && (S.remotePollGen !== gen || S.remotePollTaskId !== taskId)) {
         return null;
       }
@@ -2501,27 +2567,47 @@
       if (!curTask || !getRemoteOwnerInfo(curTask, latestSnap)) {
         return null;
       }
+      const now = Date.now();
       const reachable = res?.remoteReachable !== false;
       const errStr = String(res?.remoteError || '').trim();
       const hostName = String(res?.remoteHostName || '').trim();
       const screen = typeof res?.screen === 'string' ? res.screen : '';
       const dockScreen = typeof res?.dockScreen === 'string' ? res.dockScreen : '';
       const seq = Number(res?.seq || 0);
+      const unchanged = Boolean(res?.unchanged);
+      if (res?.remoteStreamActive === true) {
+        S.remoteStreamActiveByTask[taskId] = true;
+        S.remoteStreamLastAt[taskId] = now;
+      } else if (res?.remoteStreamActive === false && (now - Number(S.remoteStreamLastAt[taskId] || 0)) > 15000) {
+        S.remoteStreamActiveByTask[taskId] = false;
+      }
+      if (seq > 0) {
+        S.remoteLastSeqByTask[taskId] = seq;
+      }
       setBoundedRemoteEntry(S.remoteScreenByTask, taskId, {
         reachable,
         error: errStr,
         hostName,
         live: Boolean(res?.live),
-        updatedAt: Date.now(),
+        streaming: isRemoteStreamHealthy(taskId),
+        updatedAt: now,
       }, 16);
       patchRemoteBannerInPlace(taskId);
-      const prevScreen = S.remoteLastScreenText[taskId];
-      const displayedScreen = String(curTask.liveScreen || '');
-      if (screen && (screen !== prevScreen || screen !== displayedScreen || manual)) {
-        setBoundedRemoteEntry(S.remoteLastScreenText, taskId, screen, 16);
-        window.__starhelmEvent?.('task:screen', { taskId, screen, seq });
-        if (dockScreen) {
-          window.__starhelmEvent?.('task:screen', { taskId, dockOnly: true, dockScreen });
+      if (!unchanged) {
+        const prevScreen = S.remoteLastScreenText[taskId];
+        const displayedScreen = String(curTask.liveScreen || '');
+        if (screen && (screen !== prevScreen || screen !== displayedScreen || manual)) {
+          if (screen !== prevScreen) {
+            S.remoteLastChangeAt[taskId] = now;
+            if (!isRemoteStreamHealthy(taskId)) {
+              S.remoteBurstUntil[taskId] = Math.max(Number(S.remoteBurstUntil[taskId] || 0), now + 8000);
+            }
+          }
+          setBoundedRemoteEntry(S.remoteLastScreenText, taskId, screen, 16);
+          window.__starhelmEvent?.('task:screen', { taskId, screen, seq });
+          if (dockScreen) {
+            window.__starhelmEvent?.('task:screen', { taskId, dockOnly: true, dockScreen });
+          }
         }
       }
       if (manual) {
@@ -2675,11 +2761,22 @@
     });
   }
 
-  function nudgeRemoteScreenRefresh(taskId, delayMs = 450) {
+  function nudgeRemoteScreenRefresh(taskId, delayMs = 80) {
     if (!taskId) return;
     const core = C();
     const task = (core?.ui?.snap?.tasks || []).find(x => x.id === taskId);
     if (!task || !getRemoteOwnerInfo(task, core?.ui?.snap)) return;
+    // Arm an 18s interactive burst window so even review/paused remote tasks immediately
+    // switch to 250ms cadence until the live WebSocket push stream takes over.
+    S.remoteBurstUntil[taskId] = Math.max(Number(S.remoteBurstUntil[taskId] || 0), Date.now() + 18000);
+    if (isRemoteStreamHealthy(taskId)) {
+      return;
+    }
+    if (S.remotePollTimer) {
+      clearTimeout(S.remotePollTimer);
+      S.remotePollTimer = null;
+      S.remotePollCurrentDelayMs = 0;
+    }
     if (S.remoteNudgeTimer) {
       clearTimeout(S.remoteNudgeTimer);
       S.remoteNudgeTimer = null;
@@ -2700,7 +2797,7 @@
           if (nextMs > 0) scheduleNextRemotePoll(taskId, nextMs, gen);
         }
       });
-    }, Math.max(100, Number(delayMs) || 450));
+    }, Math.max(40, Number(delayMs) || 80));
   }
 
   function captureDraftInput(target) {
@@ -3879,6 +3976,7 @@
     syncRemoteScreenPolling,
     onWindowVisibilityChange,
     nudgeRemoteScreenRefresh,
+    onRemoteStreamFrame,
     handoffTaskToLocal,
     onBackendEvent,
   };

@@ -147,6 +147,7 @@ type Scheduler struct {
 	desktopSweepInFlight atomic.Bool
 	focusedTaskID        string
 	visibleTaskIDs       []string
+	remoteWatchedTasks   map[string]bool
 	focusSkipSeq         map[string]uint64
 	focusSkipHost        string
 	desktopSweepEmptySeq  uint64
@@ -4607,6 +4608,34 @@ func (s *Scheduler) SetVisibleTasks(ctx context.Context, taskIDs []string) {
 		s.resetSentScreenLocked(id)
 	}
 	s.mu.Unlock()
+}
+
+// SetRemoteWatchedTasks updates the set of task IDs currently being watched in real time
+// by remote desktop peers over StarHelm Connect WebSocket so their Orca/PTY pollers and
+// screen emitters run at full focused responsiveness even when this PC is unfocused.
+func (s *Scheduler) SetRemoteWatchedTasks(taskIDs []string) {
+	next := make(map[string]bool, len(taskIDs))
+	for _, id := range taskIDs {
+		id = strings.TrimSpace(id)
+		if id != "" {
+			next[id] = true
+		}
+	}
+	s.mu.Lock()
+	s.remoteWatchedTasks = next
+	s.mu.Unlock()
+}
+
+func (s *Scheduler) isTaskFocusedLocked(taskID string) bool {
+	if s.focusedTaskID == "" || s.focusedTaskID == taskID {
+		return true
+	}
+	for _, vid := range s.visibleTaskIDs {
+		if vid == taskID {
+			return true
+		}
+	}
+	return s.remoteWatchedTasks[taskID]
 }
 
 func (s *Scheduler) shouldSkipFocusSyncLocked(taskID string, storeSeq uint64, selfHost string) bool {
@@ -9852,15 +9881,7 @@ func (s *Scheduler) startTaskRun(ctx context.Context, t domain.Task, cfg domain.
 		IsFocused: func() bool {
 			s.mu.Lock()
 			defer s.mu.Unlock()
-			if s.focusedTaskID == "" || s.focusedTaskID == t.ID {
-				return true
-			}
-			for _, vid := range s.visibleTaskIDs {
-				if vid == t.ID {
-					return true
-				}
-			}
-			return false
+			return s.isTaskFocusedLocked(t.ID)
 		},
 		RecentInputAt: recentInputAt,
 	}
@@ -10297,15 +10318,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 			emitMu := s.taskScreenEmitMu(taskID)
 			emitMu.Lock()
 			s.mu.Lock()
-			focused := s.focusedTaskID == "" || s.focusedTaskID == taskID
-			if !focused {
-				for _, vid := range s.visibleTaskIDs {
-					if vid == taskID {
-						focused = true
-						break
-					}
-				}
-			}
+			focused := s.isTaskFocusedLocked(taskID)
 			minInterval := 800 * time.Millisecond
 			if focused {
 				minInterval = 16 * time.Millisecond

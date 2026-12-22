@@ -81,6 +81,7 @@ type Service struct {
 	remoteDiscoverMiss       map[string]time.Time
 	remoteScreenPersistMu    sync.Mutex
 	remoteScreenPersistState map[string]*remoteScreenPersistEntry
+	remoteStreamPersistAt    map[string]time.Time
 	remoteScreenFetchCounter atomic.Uint64
 	remoteScreenPersistWG    sync.WaitGroup
 	remoteChatHintMu         sync.Mutex
@@ -1603,7 +1604,8 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 
 	case "getTaskScreen":
 		var p struct {
-			TaskID string `json:"taskId"`
+			TaskID   string `json:"taskId"`
+			SinceSeq uint64 `json:"sinceSeq"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.TaskID) == "" {
 			return nil, errors.New("taskId 不能为空")
@@ -1611,7 +1613,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		tid := strings.TrimSpace(p.TaskID)
 		remote, ok, probedPeers := s.resolveOrDiscoverRemoteTaskOwnerDetailed(ctx, tid)
 		if ok {
-			return s.getRemoteTaskScreen(ctx, remote), nil
+			return s.getRemoteTaskScreen(ctx, remote, p.SinceSeq), nil
 		}
 		var scr string
 		var seq uint64
@@ -1630,6 +1632,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 					live = true
 				}
 			}
+		}
+		if isIncomingRPC && p.SinceSeq > 0 && seq > 0 && seq == p.SinceSeq && strings.TrimSpace(scr) != "" {
+			return map[string]any{"taskId": tid, "unchanged": true, "seq": seq, "live": live}, nil
 		}
 		if strings.TrimSpace(scr) == "" && !isIncomingRPC && !probedPeers && tk != nil {
 			hasExecHistory := taskHasExecutionIndicator(tk) ||
@@ -1925,13 +1930,15 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
+		tid := strings.TrimSpace(p.TaskID)
 		if s.ctrl != nil {
-			if strings.TrimSpace(p.TaskID) != "" {
+			if tid != "" {
 				s.ctrl.MarkVisible()
 			}
-			s.ctrl.SetFocusedTask(p.TaskID)
+			s.ctrl.SetFocusedTask(tid)
 		}
-		s.sched.SetFocusedTask(ctx, p.TaskID)
+		s.sched.SetFocusedTask(ctx, tid)
+		s.syncRemoteScreenStreamForFocus(ctx, tid)
 		return map[string]bool{"ok": true}, nil
 
 	case "setVisibleTasks":
@@ -1957,6 +1964,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			return nil, err
 		}
 		if remote, ok := s.resolveOrDiscoverRemoteTaskOwner(ctx, p.TaskID); ok {
+			s.ensureRemoteScreenStream(ctx, remote)
 			payload := map[string]any{
 				"taskId":    remote.TaskID,
 				"syncKey":   remote.SyncKey,
@@ -4298,6 +4306,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			return nil, err
 		}
 		if remote, ok := s.resolveOrDiscoverRemoteTaskOwner(ctx, p.TaskID); ok {
+			s.ensureRemoteScreenStream(ctx, remote)
 			payload := map[string]any{
 				"taskId":                remote.TaskID,
 				"syncKey":               remote.SyncKey,

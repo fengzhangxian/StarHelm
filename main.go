@@ -198,6 +198,7 @@ func run(args []string) error {
 		},
 	})
 	sched.SetConnectStatusProvider(connMgr.Status)
+	connMgr.SetOnRemoteWatchChanged(sched.SetRemoteWatchedTasks)
 	svc.SetConnectManager(connMgr)
 
 	var syncEng *synceng.Engine
