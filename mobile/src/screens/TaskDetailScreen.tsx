@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ActivityIndicator,
   Alert,
   Animated,
   BackHandler,
@@ -69,6 +70,7 @@ interface DetailTabDef {
 interface TaskDetailScreenProps {
   theme: ThemePalette;
   task: MobileTaskDetail;
+  loadingDetail?: boolean;
   online: boolean;
   offlineMailboxMode?: boolean;
   canOfflineMutate?: boolean;
@@ -155,6 +157,7 @@ export function openSafeExternalUrl(raw?: string): boolean {
 export function TaskDetailScreen({
   theme,
   task,
+  loadingDetail = false,
   online,
   offlineMailboxMode = false,
   canOfflineMutate = false,
@@ -427,9 +430,64 @@ export function TaskDetailScreen({
     [reworkOpen, setActionsCollapsed],
   );
 
-  // Smooth GPU-accelerated tab transition
+  // Smooth GPU-accelerated tab transition & detail loading shimmer
   const fadeAnim = useRef(new Animated.Value(1)).current;
   const slideAnim = useRef(new Animated.Value(0)).current;
+  const skeletonAnim = useRef(new Animated.Value(0.45)).current;
+  const userSwitchedTabRef = useRef(false);
+  const prevLoadingDetailRef = useRef(loadingDetail);
+
+  useEffect(() => {
+    if (!loadingDetail) {
+      skeletonAnim.setValue(0.45);
+      return undefined;
+    }
+    const pulse = Animated.loop(
+      Animated.sequence([
+        Animated.timing(skeletonAnim, {
+          toValue: 0.85,
+          duration: 680,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: true,
+        }),
+        Animated.timing(skeletonAnim, {
+          toValue: 0.42,
+          duration: 680,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: true,
+        }),
+      ]),
+    );
+    pulse.start();
+    return () => pulse.stop();
+  }, [loadingDetail, skeletonAnim]);
+
+  useEffect(() => {
+    const wasLoading = prevLoadingDetailRef.current;
+    prevLoadingDetailRef.current = loadingDetail;
+    if (wasLoading && !loadingDetail) {
+      const targetTab = !userSwitchedTabRef.current ? pickDefaultTab() : activeTab;
+      if (!userSwitchedTabRef.current && targetTab !== activeTab) {
+        setActiveTab(targetTab);
+      }
+      slideAnim.setValue(8);
+      fadeAnim.setValue(targetTab === 'summary' ? 1 : 0.01);
+      Animated.parallel([
+        Animated.timing(fadeAnim, {
+          toValue: 1,
+          duration: 180,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: true,
+        }),
+        Animated.timing(slideAnim, {
+          toValue: 0,
+          duration: 200,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: true,
+        }),
+      ]).start();
+    }
+  }, [loadingDetail, pickDefaultTab, fadeAnim, slideAnim]);
 
   const stickBottomAfterSendRef = useRef(false);
   const nearBottomRef = useRef(true);
@@ -463,6 +521,7 @@ export function TaskDetailScreen({
       setEditingCommentText('');
       setSavingCommentEdit(false);
       setActiveTab(pickDefaultTab());
+      userSwitchedTabRef.current = false;
       setActionsCollapsed(false);
       lastScrollYRef.current = 0;
       stickBottomAfterSendRef.current = false;
@@ -510,6 +569,7 @@ export function TaskDetailScreen({
 
   const switchTab = useCallback(
     (next: DetailTabKey) => {
+      userSwitchedTabRef.current = true;
       Keyboard.dismiss();
       setActionsCollapsed(false);
       lastScrollYRef.current = 0;
@@ -1181,6 +1241,31 @@ export function TaskDetailScreen({
 
       {/* Full-Bleed Unobstructed Content Area */}
       <View style={styles.stage}>
+        {loadingDetail ? (
+          <View style={styles.detailLoadingWrap}>
+            <View style={styles.detailLoadingHead}>
+              <ActivityIndicator size="small" color={theme.accent} />
+              <Text style={[styles.detailLoadingTxt, { color: theme.text3 }]}>正在加载任务详情…</Text>
+            </View>
+            <Animated.View style={{ opacity: skeletonAnim, gap: 12 }}>
+              <View style={[styles.skeletonCard, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+                <View style={[styles.skeletonBar, { width: '58%', height: 12, backgroundColor: theme.border }]} />
+                <View style={[styles.skeletonBar, { width: '82%', height: 11, backgroundColor: theme.border }]} />
+                <View style={styles.skeletonGrid}>
+                  <View style={[styles.skeletonBar, { flex: 1, height: 34, borderRadius: RADIUS.md, backgroundColor: theme.border }]} />
+                  <View style={[styles.skeletonBar, { flex: 1, height: 34, borderRadius: RADIUS.md, backgroundColor: theme.border }]} />
+                </View>
+              </View>
+              <View style={[styles.skeletonCard, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+                <View style={[styles.skeletonBar, { width: '34%', height: 13, backgroundColor: theme.border }]} />
+                <View style={[styles.skeletonBar, { width: '96%', height: 11, backgroundColor: theme.border }]} />
+                <View style={[styles.skeletonBar, { width: '88%', height: 11, backgroundColor: theme.border }]} />
+                <View style={[styles.skeletonBar, { width: '74%', height: 11, backgroundColor: theme.border }]} />
+                <View style={[styles.skeletonBar, { width: '62%', height: 11, backgroundColor: theme.border }]} />
+              </View>
+            </Animated.View>
+          </View>
+        ) : (
         <ScrollView
           ref={scrollRef}
           contentContainerStyle={styles.body}
@@ -2340,6 +2425,7 @@ export function TaskDetailScreen({
             )}
           </Animated.View>
         </ScrollView>
+        )}
       </View>
 
       {/* Floating Liquid Glass Composer (hidden on Comments tab or terminal done/cancelled tasks) */}
@@ -2884,5 +2970,36 @@ const styles = StyleSheet.create({
     paddingVertical: 9,
     borderRadius: RADIUS.md,
     borderWidth: StyleSheet.hairlineWidth,
+  },
+  detailLoadingWrap: {
+    flex: 1,
+    paddingHorizontal: 14,
+    paddingTop: 14,
+    gap: 14,
+  },
+  detailLoadingHead: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingVertical: 6,
+  },
+  detailLoadingTxt: {
+    fontSize: 12.5,
+    fontWeight: '500',
+  },
+  skeletonCard: {
+    borderRadius: RADIUS.lg,
+    borderWidth: StyleSheet.hairlineWidth,
+    padding: 14,
+    gap: 10,
+  },
+  skeletonBar: {
+    borderRadius: 6,
+  },
+  skeletonGrid: {
+    flexDirection: 'row',
+    gap: 10,
+    paddingTop: 4,
   },
 });

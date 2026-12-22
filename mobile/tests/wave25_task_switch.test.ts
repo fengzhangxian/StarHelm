@@ -188,6 +188,7 @@ function createAppReloadHarness(
     taskScreenRemoteNoticeRef,
     lastWsScreenAtRef,
     setSelectedTask,
+    setLoadingTaskDetail: () => {},
     clearTaskScreen,
     setTaskScreenFull,
     setTaskScreenRemoteNotice,

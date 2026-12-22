@@ -683,6 +683,19 @@ export default function App() {
   const [busy, setBusy] = useState(false);
 
   const [selectedTask, setSelectedTask] = useState<MobileTaskDetail | null>(null);
+  const [loadingTaskDetail, setLoadingTaskDetail] = useState(false);
+  const taskDetailCacheRef = useRef<Map<string, MobileTaskDetail>>(new Map());
+  const rememberTaskDetail = useCallback((det: MobileTaskDetail | null | undefined) => {
+    if (!det?.id) return;
+    const cache = taskDetailCacheRef.current;
+    if (cache.has(det.id)) cache.delete(det.id);
+    cache.set(det.id, det);
+    while (cache.size > 24) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+  }, []);
   const [taskMetaCache, setTaskMetaCache] = useState<Record<string, TaskRemoteMeta>>({});
   const taskMetaCacheRef = useRef<Record<string, TaskRemoteMeta>>({});
   taskMetaCacheRef.current = taskMetaCache;
@@ -2781,6 +2794,8 @@ export default function App() {
       const reqSeq = ++detailReqSeqRef.current;
       const reqTaskId = det.id;
       selectedTaskIdRef.current = reqTaskId;
+      rememberTaskDetail(det);
+      setLoadingTaskDetail(false);
       setSelectedTask(det);
       if (det.liveScreen) {
         setTaskScreenFull(reqTaskId, det.liveScreen, Date.now());
@@ -2854,40 +2869,74 @@ export default function App() {
           });
         }
       }
-      setSelectedTask({
-        id: task.id,
-        syncKey: task.syncKey,
-        ownerHostId: task.ownerHostId,
-        ownerHostName: task.ownerHostName,
-        targetHostId: task.targetHostId,
-        scheduledDispatchAt: task.scheduledDispatchAt,
-        screenBlobSha256: task.screenBlobSha256,
-        stepsBlobSha256: task.stepsBlobSha256,
-        title: task.title,
-        description: task.description || '',
-        st: task.status,
-        source: task.source,
-        srcLbl: task.sourceLabel,
-        sourceStatus: task.sourceStatus,
-        sourceAssignee: task.sourceAssignee,
-        tags: task.tags,
-        startAt: task.startAt,
-        due: task.dueAt,
-        priority: task.priority,
-        pinned: task.pinned,
-        repo: task.repoName,
-        repoPath: task.repoPath,
-        bay: task.stationId,
-        model: task.model,
-        summary: task.latestSummary,
-        ...(initialAttachments.length > 0 ? { attachments: initialAttachments } : {}),
-        ...(initialSourceMedia.length > 0 ? { sourceMedia: initialSourceMedia } : {}),
-      });
+      const cachedDetail = taskDetailCacheRef.current.get(reqTaskId);
+      const canUseCached = Boolean(
+        cachedDetail &&
+          (!task.syncKey || !cachedDetail.syncKey || cachedDetail.syncKey === task.syncKey),
+      );
+      const isOnlineConnected = Boolean(clientRef.current && connStateRef.current === 'connected');
+      const needsOfflineHydration = Boolean(
+        !isOnlineConnected && (task.screenBlobSha256 || task.stepsBlobSha256) && identity,
+      );
+      if (canUseCached && cachedDetail) {
+        setLoadingTaskDetail(false);
+        setSelectedTask({
+          ...cachedDetail,
+          syncKey: task.syncKey || cachedDetail.syncKey,
+          ownerHostId: task.ownerHostId || cachedDetail.ownerHostId,
+          ownerHostName: task.ownerHostName || cachedDetail.ownerHostName,
+          targetHostId: task.targetHostId ?? cachedDetail.targetHostId,
+          scheduledDispatchAt: task.scheduledDispatchAt ?? cachedDetail.scheduledDispatchAt,
+          title: task.title || cachedDetail.title,
+          st: task.status || cachedDetail.st,
+          sourceStatus: task.sourceStatus ?? cachedDetail.sourceStatus,
+          sourceAssignee: task.sourceAssignee ?? cachedDetail.sourceAssignee,
+          tags: task.tags ?? cachedDetail.tags,
+          startAt: task.startAt ?? cachedDetail.startAt,
+          due: task.dueAt ?? cachedDetail.due,
+          priority: task.priority ?? cachedDetail.priority,
+          pinned: task.pinned ?? cachedDetail.pinned,
+        });
+      } else {
+        setLoadingTaskDetail(isOnlineConnected || needsOfflineHydration);
+        setSelectedTask({
+          id: task.id,
+          syncKey: task.syncKey,
+          ownerHostId: task.ownerHostId,
+          ownerHostName: task.ownerHostName,
+          targetHostId: task.targetHostId,
+          scheduledDispatchAt: task.scheduledDispatchAt,
+          screenBlobSha256: task.screenBlobSha256,
+          stepsBlobSha256: task.stepsBlobSha256,
+          title: task.title,
+          description: task.description || '',
+          st: task.status,
+          source: task.source,
+          srcLbl: task.sourceLabel,
+          sourceStatus: task.sourceStatus,
+          sourceAssignee: task.sourceAssignee,
+          tags: task.tags,
+          startAt: task.startAt,
+          due: task.dueAt,
+          priority: task.priority,
+          pinned: task.pinned,
+          repo: task.repoName,
+          repoPath: task.repoPath,
+          bay: task.stationId,
+          model: task.model,
+          summary: task.latestSummary,
+          ...(initialAttachments.length > 0 ? { attachments: initialAttachments } : {}),
+          ...(initialSourceMedia.length > 0 ? { sourceMedia: initialSourceMedia } : {}),
+        });
+      }
       clearTaskScreen();
+      if (canUseCached && cachedDetail?.liveScreen) {
+        setTaskScreenFull(reqTaskId, cachedDetail.liveScreen, Date.now());
+      }
       if (taskScreenRemoteNoticeRef.current !== null) setTaskScreenRemoteNotice(null);
       lastWsScreenAtRef.current = 0;
-      if (!clientRef.current || connStateRef.current !== 'connected') {
-        if ((task.screenBlobSha256 || task.stepsBlobSha256) && identity) {
+      if (!isOnlineConnected) {
+        if (needsOfflineHydration && identity) {
           try {
             const mbCfg =
               offlineMailboxConfigRef.current || (await loadOfflineMailboxConfig().catch(() => null));
@@ -2916,15 +2965,21 @@ export default function App() {
                   const nextLiveScreen = prev.liveScreen || hydrated.liveScreen;
                   const nextSteps =
                     Array.isArray(prev.steps) && prev.steps.length > 0 ? prev.steps : hydrated.steps;
-                  return {
+                  const nextDet = {
                     ...prev,
                     ...(nextLiveScreen ? { liveScreen: nextLiveScreen } : {}),
                     ...(nextSteps && nextSteps.length > 0 ? { steps: nextSteps } : {}),
                   };
+                  rememberTaskDetail(nextDet);
+                  return nextDet;
                 });
               }
             }
-          } catch {}
+          } catch {} finally {
+            if (detailReqSeqRef.current === reqSeq && selectedTaskIdRef.current === reqTaskId) {
+              setLoadingTaskDetail(false);
+            }
+          }
         }
         return;
       }
@@ -2938,6 +2993,7 @@ export default function App() {
         const det = (res as { task?: MobileTaskDetail })?.task || (res as MobileTaskDetail);
         if (isMatchingTaskDetail(det, { id: reqTaskId, syncKey: task.syncKey })) {
           const aligned = alignTaskDetailToLocalId(det, reqTaskId, task.syncKey);
+          rememberTaskDetail(aligned);
           setSelectedTask(aligned);
           if (aligned.liveScreen) {
             setTaskScreenFull(aligned.id, aligned.liveScreen, Date.now());
@@ -2961,9 +3017,13 @@ export default function App() {
               .catch(() => {});
           }
         }
-      } catch {}
+      } catch {} finally {
+        if (detailReqSeqRef.current === reqSeq && selectedTaskIdRef.current === reqTaskId) {
+          setLoadingTaskDetail(false);
+        }
+      }
     },
-    [callSpaceRouted, applyTaskScreenResponse, identity],
+    [callSpaceRouted, applyTaskScreenResponse, identity, rememberTaskDetail],
   );
   openTaskDetailRef.current = openTaskDetail;
 
@@ -4724,6 +4784,7 @@ export default function App() {
     detailReqSeqRef.current++;
     selectedTaskIdRef.current = '';
     clearTaskScreen();
+    setLoadingTaskDetail(false);
     if (taskScreenRemoteNoticeRef.current !== null) setTaskScreenRemoteNotice(null);
     setSelectedTask(null);
   }, []);
@@ -4818,6 +4879,7 @@ export default function App() {
             key={selectedTask.id}
             theme={theme}
             task={selectedTask}
+            loadingDetail={loadingTaskDetail}
             online={conn.state === 'connected'}
             offlineMailboxMode={offlineMailboxMode}
             canOfflineMutate={Boolean(activeHost)}
