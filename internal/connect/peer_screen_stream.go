@@ -38,6 +38,7 @@ type peerScreenWatcher struct {
 	cancel        context.CancelFunc
 	done          chan struct{}
 	ctrlCh        chan connectproto.MobileWSEvent
+	wakeCh        chan struct{}
 	gen           uint64
 }
 
@@ -93,6 +94,34 @@ func (m *Manager) StopRemoteTaskScreenWatch() {
 	m.peerScreenMu.Unlock()
 	if w != nil {
 		w.stop()
+	}
+}
+
+// PokeRemoteTaskScreenWatch immediately wakes a disconnected/backing-off remote screen WS loop
+// (e.g. right after sending terminal input) so live output resumes without waiting for retry backoff.
+func (m *Manager) PokeRemoteTaskScreenWatch(localTaskID string) {
+	if m == nil || m.closed.Load() {
+		return
+	}
+	m.peerScreenMu.Lock()
+	w := m.peerScreen
+	m.peerScreenMu.Unlock()
+	if w != nil {
+		w.poke(strings.TrimSpace(localTaskID))
+	}
+}
+
+func (w *peerScreenWatcher) poke(localTaskID string) {
+	w.mu.Lock()
+	ch := w.wakeCh
+	match := w.spec != nil && (localTaskID == "" || w.spec.localTaskID == localTaskID)
+	acked := w.streamAcked
+	w.mu.Unlock()
+	if match && !acked && ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -172,12 +201,14 @@ func (w *peerScreenWatcher) restart(next peerScreenWatchSpec) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	ctrlCh := make(chan connectproto.MobileWSEvent, 16)
+	wakeCh := make(chan struct{}, 1)
 	w.cancel = cancel
 	w.done = done
 	w.ctrlCh = ctrlCh
+	w.wakeCh = wakeCh
 	w.mu.Unlock()
 
-	go w.runLoop(ctx, gen, next.targetHostID, ctrlCh, done)
+	go w.runLoop(ctx, gen, next.targetHostID, ctrlCh, wakeCh, done)
 }
 
 func (w *peerScreenWatcher) stop() {
@@ -191,6 +222,7 @@ func (w *peerScreenWatcher) stop() {
 	w.streamAcked = false
 	w.cancel = nil
 	w.ctrlCh = nil
+	w.wakeCh = nil
 	w.mu.Unlock()
 
 	if ctrlCh != nil {
@@ -234,7 +266,7 @@ func (w *peerScreenWatcher) currentSpec() (peerScreenWatchSpec, bool) {
 	return *w.spec, true
 }
 
-func (w *peerScreenWatcher) runLoop(ctx context.Context, gen uint64, targetHostID string, ctrlCh chan connectproto.MobileWSEvent, done chan struct{}) {
+func (w *peerScreenWatcher) runLoop(ctx context.Context, gen uint64, targetHostID string, ctrlCh chan connectproto.MobileWSEvent, wakeCh chan struct{}, done chan struct{}) {
 	defer close(done)
 	defer func() {
 		w.mu.Lock()
@@ -242,11 +274,12 @@ func (w *peerScreenWatcher) runLoop(ctx context.Context, gen uint64, targetHostI
 			w.streamAcked = false
 			w.cancel = nil
 			w.ctrlCh = nil
+			w.wakeCh = nil
 		}
 		w.mu.Unlock()
 	}()
 
-	backoff := 1 * time.Second
+	backoff := 500 * time.Millisecond
 	for {
 		if ctx.Err() != nil || w.mgr.closed.Load() {
 			return
@@ -262,13 +295,12 @@ func (w *peerScreenWatcher) runLoop(ctx context.Context, gen uint64, targetHostI
 		}
 		w.mu.Unlock()
 
-		// If the session stayed healthy for >10s, reset reconnect backoff.
-		if acked && time.Since(startedAt) > 10*time.Second {
-			backoff = 1 * time.Second
+		// If the session stayed healthy for >5s, reconnect rapidly (500ms); otherwise cap at 4s.
+		if acked && time.Since(startedAt) > 5*time.Second {
+			backoff = 500 * time.Millisecond
 		} else if err != nil {
-			// Cap reconnect delay cleanly; adaptive HTTP polling covers any gap seamlessly.
-			if backoff < 10*time.Second {
-				backoff = min(backoff*2, 10*time.Second)
+			if backoff < 4*time.Second {
+				backoff = min(backoff*2, 4*time.Second)
 			}
 		}
 
@@ -277,6 +309,9 @@ func (w *peerScreenWatcher) runLoop(ctx context.Context, gen uint64, targetHostI
 		case <-ctx.Done():
 			tm.Stop()
 			return
+		case <-wakeCh:
+			tm.Stop()
+			backoff = 500 * time.Millisecond
 		case <-tm.C:
 		}
 	}
@@ -296,16 +331,20 @@ func (w *peerScreenWatcher) runOneSession(ctx context.Context, gen uint64, targe
 		return false, errors.New("peer client unavailable")
 	}
 
+	wsHTTPClient := &http.Client{Timeout: 0}
+	if client.httpClient != nil && client.httpClient.Transport != nil {
+		wsHTTPClient.Transport = client.httpClient.Transport
+	}
+
 	var wsConn *websocket.Conn
 	var sess *peerCachedSession
-	var resolvedHostID string
 
 	for attempt := 0; attempt < 2; attempt++ {
 		if ctx.Err() != nil {
 			return false, ctx.Err()
 		}
 		hsCtx, hsCancel := context.WithTimeout(ctx, 6*time.Second)
-		hid, s, sErr := client.getOrEstablishSession(hsCtx, target)
+		hid, s, sErr := client.establishWSSession(hsCtx, target)
 		hsCancel()
 		if sErr != nil {
 			return false, sErr
@@ -332,14 +371,13 @@ func (w *peerScreenWatcher) runOneSession(ctx context.Context, gen uint64, targe
 
 		dialCtx, dialCancel := context.WithTimeout(ctx, 8*time.Second)
 		conn, resp, dErr := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
-			HTTPClient: client.httpClient,
+			HTTPClient: wsHTTPClient,
 			HTTPHeader: hdr,
 		})
 		dialCancel()
 		if dErr == nil {
 			wsConn = conn
 			sess = s
-			resolvedHostID = hid
 			break
 		}
 		statusCode := 0
@@ -350,8 +388,6 @@ func (w *peerScreenWatcher) runOneSession(ctx context.Context, gen uint64, targe
 			}
 		}
 		if statusCode == http.StatusUnauthorized && attempt == 0 {
-			// Session expired or wsUsed was already consumed on this session: rekey once and retry.
-			client.invalidateSessionIfMatch(hid, s.sessionID)
 			continue
 		}
 		return false, dErr
@@ -361,8 +397,6 @@ func (w *peerScreenWatcher) runOneSession(ctx context.Context, gen uint64, targe
 	}
 	defer func() {
 		_ = wsConn.CloseNow()
-		// Consume wsUsed safely on peer side: future WS reconnects must rekey cleanly.
-		_ = resolvedHostID
 	}()
 	wsConn.SetReadLimit(connectproto.MaxFramePayloadBytes * 2)
 

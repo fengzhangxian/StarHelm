@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
 	"net/http/httptest"
 	"sync"
 	"testing"
@@ -218,5 +219,191 @@ func TestPeerScreenStreamEndToEndWatchSwitchAndDirectDeltaPush(t *testing.T) {
 	watchMu.Unlock()
 	if len(finalWatch) != 0 {
 		t.Fatalf("expected Host B remote watches cleared after stop, got %v", finalWatch)
+	}
+}
+
+func TestPeerScreenStreamIsolatedFromRPCRehandshakeAndUpgradesMismatchedDelta(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	stA, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store A: %v", err)
+	}
+	defer stA.Close()
+	stB, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store B: %v", err)
+	}
+	defer stB.Close()
+
+	pubA, privA, _ := ed25519.GenerateKey(rand.Reader)
+	pubB, privB, _ := ed25519.GenerateKey(rand.Reader)
+	hostIDA := connectproto.DeriveHostID(pubA)
+	hostIDB := connectproto.DeriveHostID(pubB)
+	pubAB64 := connectproto.EncodeB64(pubA)
+	pubBB64 := connectproto.EncodeB64(pubB)
+
+	_ = stA.SaveConnectHostIdentity(ctx, domain.ConnectHostIdentity{
+		HostID: hostIDA, PubKeyB64: pubAB64, PrivKeyB64: connectproto.EncodeB64(privA),
+	})
+	_ = stB.SaveConnectHostIdentity(ctx, domain.ConnectHostIdentity{
+		HostID: hostIDB, PubKeyB64: pubBB64, PrivKeyB64: connectproto.EncodeB64(privB),
+	})
+	_ = stB.UpsertPairedMobileDevice(ctx, domain.PairedMobileDevice{
+		ID: "peer_A", Name: "Home PC", Platform: "windows", Role: PeerRoleDesktopPeer,
+		HostID: hostIDA, SpaceID: "space_1", DevicePubKey: pubAB64,
+		Fingerprint: connectproto.PubKeyFingerprint(pubA)[:12],
+	})
+	_ = stA.UpsertPairedMobileDevice(ctx, domain.PairedMobileDevice{
+		ID: "peer_B", Name: "Office PC", Platform: "windows", Role: PeerRoleDesktopPeer,
+		HostID: hostIDB, SpaceID: "space_1", DevicePubKey: pubBB64,
+		Fingerprint: connectproto.PubKeyFingerprint(pubB)[:12],
+	})
+
+	var scrMu sync.Mutex
+	curScr := "line 1"
+	var curSeq uint64 = 10
+
+	mgrB := NewManager(Options{
+		Store: stB,
+		RPCFn: func(_ context.Context, action string, _ json.RawMessage) (any, error) {
+			return map[string]any{"ok": true, "action": action}, nil
+		},
+		ScreenFn: func(_ context.Context, tid string) (string, uint64) {
+			if tid != "task_1" {
+				return "", 0
+			}
+			scrMu.Lock()
+			defer scrMu.Unlock()
+			return curScr, curSeq
+		},
+	})
+	defer mgrB.Close()
+	mgrB.mu.Lock()
+	mgrB.running = true
+	mgrB.peerRelayOnly = true
+	mgrB.hostID = hostIDB
+	mgrB.hostName = "Office PC"
+	mgrB.hostPub = pubB
+	mgrB.hostPriv = privB
+	mgrB.mu.Unlock()
+
+	srvB := httptest.NewServer(mgrB.bridgeHandler())
+	defer srvB.Close()
+
+	mgrA := NewManager(Options{Store: stA})
+	defer mgrA.Close()
+	mgrA.mu.Lock()
+	mgrA.hostID = hostIDA
+	mgrA.hostName = "Home PC"
+	mgrA.hostPub = pubA
+	mgrA.hostPriv = privA
+	mgrA.mu.Unlock()
+	mgrA.SetSyncCoordinator(&stubSyncCoord{
+		enabled: true, selfHostID: hostIDA, selfHostName: "Home PC", spaceID: "space_1",
+		status: &domain.SyncStatus{
+			Enabled: true, SpaceID: "space_1", HostID: hostIDA, HostName: "Home PC",
+			Members: []domain.SyncGroupMember{{HostID: hostIDB, HostName: "Office PC", Role: domain.SyncRoleDesktopAdmin, PubKey: pubBB64}},
+			Peers:   []domain.SyncPeerProfile{{HostID: hostIDB, HostName: "Office PC", Online: true, ConnectRoutes: []string{srvB.URL}}},
+		},
+	})
+
+	framesCh := make(chan map[string]any, 16)
+	mgrA.WatchRemoteTaskScreen(ctx, hostIDB, "local_1", "task_1", "", func(_ string, payload map[string]any) {
+		framesCh <- payload
+	})
+
+	// Wait for initial WS screen frame.
+	select {
+	case fr := <-framesCh:
+		if fr["screen"] != "line 1" {
+			t.Fatalf("unexpected initial frame: %+v", fr)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for initial frame")
+	}
+
+	// 1. Force multiple HTTP RPC handshakes (simulating concurrent CallPeerAction + session invalidation).
+	// The live WS stream MUST NOT be evicted or disconnected!
+	pc := mgrA.getOrCreatePeerClient(ctx)
+	for i := 0; i < 3; i++ {
+		pc.InvalidateSession(hostIDB)
+		resp, err := mgrA.CallPeerAction(ctx, hostIDB, "mobile.getTaskScreen", map[string]any{"taskId": "task_1"}, "")
+		if err != nil || !resp.OK {
+			t.Fatalf("CallPeerAction iteration %d failed: resp=%+v err=%v", i, resp, err)
+		}
+	}
+	if !mgrA.RemoteScreenStreamActive("local_1") {
+		t.Fatal("live WS stream was killed by concurrent RPC re-handshakes!")
+	}
+
+	// 2. Broadcast a mismatched delta (baseSeq=99 != peer's seq 10) and verify Host B automatically
+	// upgrades it to a full frame instead of forwarding an unapplicable delta that UI would drop!
+	scrMu.Lock()
+	curScr = "line 1\nline 2\nline 3"
+	curSeq = 100
+	scrMu.Unlock()
+	mgrB.BroadcastDesktopEvent("task:screen", map[string]any{
+		"taskId":    "task_1",
+		"delta":     true,
+		"baseSeq":   uint64(99),
+		"seq":       uint64(100),
+		"keepLines": 2,
+		"tail":      "line 3",
+		"mainHash":  "mh_100",
+	})
+	select {
+	case fr := <-framesCh:
+		if fr["delta"] == true {
+			t.Fatalf("expected mismatched delta to be upgraded to full frame, got delta: %+v", fr)
+		}
+		if fr["screen"] != "line 1\nline 2\nline 3" {
+			t.Fatalf("unexpected upgraded full screen: %+v", fr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for upgraded full frame after RPC re-handshakes")
+	}
+
+	// 3. Now that peer is synced at seq=100 & mainHash=mh_100, a matching delta MUST flow directly as delta!
+	mgrB.BroadcastDesktopEvent("task:screen", map[string]any{
+		"taskId":    "task_1",
+		"delta":     true,
+		"baseSeq":   uint64(100),
+		"seq":       uint64(101),
+		"keepLines": 3,
+		"tail":      "line 4",
+		"mainHash":  "mh_101",
+	})
+	select {
+	case fr := <-framesCh:
+		if fr["delta"] != true || fr["tail"] != "line 4" {
+			t.Fatalf("expected matching delta frame after sync, got: %+v", fr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for matching delta frame")
+	}
+
+	// 4. A dockOnly frame with mismatched mainHash MUST auto-upgrade to full frame instead of being dropped!
+	scrMu.Lock()
+	curScr = "line 1\nline 2\nline 3\nline 4\nline 5"
+	curSeq = 102
+	scrMu.Unlock()
+	mgrB.BroadcastDesktopEvent("task:screen", map[string]any{
+		"taskId":     "task_1",
+		"dockOnly":   true,
+		"mainHash":   "mh_different",
+		"dockScreen": "spinner",
+	})
+	select {
+	case fr := <-framesCh:
+		if fr["dockOnly"] == true {
+			t.Fatalf("expected mismatched dockOnly to upgrade to full frame, got: %+v", fr)
+		}
+		if fr["screen"] != "line 1\nline 2\nline 3\nline 4\nline 5" {
+			t.Fatalf("unexpected upgraded dockOnly full screen: %+v", fr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for upgraded dockOnly full frame")
 	}
 }

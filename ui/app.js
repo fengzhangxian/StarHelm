@@ -36713,9 +36713,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     if (event === 'task:screen' && payload && payload.taskId && ui.snap?.tasks) {
-      if (payload.remoteStream) {
-        window.StarHelmSync?.onRemoteStreamFrame?.(payload);
-      }
       const t = getTaskById(payload.taskId);
       if (t) {
         const wasStalled = Boolean(t.stalled);
@@ -36727,7 +36724,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           if (hashMismatch || missingBase) {
             if (!ui._dockHydrateAt) ui._dockHydrateAt = Object.create(null);
             const nowMs = Date.now();
-            if (nowMs - (ui._dockHydrateAt[t.id] || 0) > 1200) {
+            if (nowMs - (ui._dockHydrateAt[t.id] || 0) > 400) {
               ui._dockHydrateAt[t.id] = nowMs;
               callBackend('getTaskScreen', { taskId: t.id }).then(res => {
                 if (res && typeof res.screen === 'string' && res.screen) {
@@ -36736,6 +36733,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               }).catch(() => {});
             }
             return;
+          }
+          if (payload.remoteStream) {
+            window.StarHelmSync?.onRemoteStreamFrame?.(payload);
           }
           t._liveDockScreen = String(payload.dockScreen || '');
           t._liveDockForMainHash = String(payload.mainHash || t._liveMainHash || '');
@@ -36765,7 +36765,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           if (!baseSeq || baseSeq !== t._screenSeq || !Array.isArray(t._rawScreenLines)) {
             if (!ui._dockHydrateAt) ui._dockHydrateAt = Object.create(null);
             const nowMs = Date.now();
-            if (nowMs - (ui._dockHydrateAt[t.id] || 0) > 1200) {
+            if (nowMs - (ui._dockHydrateAt[t.id] || 0) > 400) {
               ui._dockHydrateAt[t.id] = nowMs;
               callBackend('getTaskScreen', { taskId: t.id }).then(res => {
                 if (res && typeof res.screen === 'string' && res.screen) {
@@ -36774,6 +36774,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               }).catch(() => {});
             }
             return;
+          }
+          if (payload.remoteStream) {
+            window.StarHelmSync?.onRemoteStreamFrame?.(payload);
           }
           const keep = Math.max(0, Math.min(Number(payload.keepLines || 0), t._rawScreenLines.length));
           const tailArr = String(payload.tail ?? '').split('\n');
@@ -36789,6 +36792,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           if (incomingSeq > 0 && curSeq > 0 && incomingSeq < curSeq) {
             return;
           }
+          if (payload.remoteStream) {
+            window.StarHelmSync?.onRemoteStreamFrame?.(payload);
+          }
           const fullStr = String(payload.screen || '');
           const prevRaw = Array.isArray(t._rawScreenLines) ? t._rawScreenLines : null;
           const nextRaw = fullStr ? fullStr.split('\n') : [];
@@ -36796,7 +36802,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           t._rawScreenLines = nextRaw;
           if (incomingSeq > 0) {
             t._screenSeq = incomingSeq;
-          } else if (!(curSeq > 0)) {
+          } else {
             t._screenSeq = 0;
           }
           t._liveScreenDirty = false;

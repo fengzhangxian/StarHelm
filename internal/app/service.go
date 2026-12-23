@@ -1965,6 +1965,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		if remote, ok := s.resolveOrDiscoverRemoteTaskOwner(ctx, p.TaskID); ok {
 			s.ensureRemoteScreenStream(ctx, remote)
+			if connMgr := s.currentConnectManager(); connMgr != nil {
+				connMgr.PokeRemoteTaskScreenWatch(remote.TaskID)
+			}
 			payload := map[string]any{
 				"taskId":    remote.TaskID,
 				"syncKey":   remote.SyncKey,
@@ -4307,6 +4310,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		if remote, ok := s.resolveOrDiscoverRemoteTaskOwner(ctx, p.TaskID); ok {
 			s.ensureRemoteScreenStream(ctx, remote)
+			if connMgr := s.currentConnectManager(); connMgr != nil {
+				connMgr.PokeRemoteTaskScreenWatch(remote.TaskID)
+			}
 			payload := map[string]any{
 				"taskId":                remote.TaskID,
 				"syncKey":               remote.SyncKey,

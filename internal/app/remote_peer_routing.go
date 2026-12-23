@@ -2074,6 +2074,7 @@ func (s *Service) ensureRemoteScreenStream(ctx context.Context, remote *remoteTa
 			}
 		}
 	})
+	connMgr.PokeRemoteTaskScreenWatch(localTaskID)
 }
 
 func (s *Service) syncRemoteScreenStreamForFocus(ctx context.Context, taskID string) {
@@ -2100,7 +2101,6 @@ func (s *Service) getRemoteTaskScreen(ctx context.Context, remote *remoteTaskOwn
 
 	fetchToken := s.remoteScreenFetchCounter.Add(1)
 	connMgr := s.currentConnectManager()
-	streamActive := connMgr != nil && connMgr.RemoteScreenStreamActive(remote.TaskID)
 	payload := map[string]any{
 		"taskId": remote.TaskID,
 	}
@@ -2112,6 +2112,7 @@ func (s *Service) getRemoteTaskScreen(ctx context.Context, remote *remoteTaskOwn
 	}
 
 	resp, err := connMgr.CallPeerAction(rCtx, remote.OwnerHostID, "mobile.getTaskScreen", payload, "")
+	streamActive := connMgr != nil && connMgr.RemoteScreenStreamActive(remote.TaskID)
 	if err == nil && resp.OK {
 		screen := ""
 		dockScreen := ""

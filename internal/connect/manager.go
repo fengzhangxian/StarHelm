@@ -91,6 +91,7 @@ type mobileSession struct {
 	deviceID     string
 	devicePubKey string
 	role         string // "mobile" | "desktop_peer"
+	purpose      string // "" (shared/rpc) | "ws" (dedicated desktop peer live stream)
 	spaceID      string
 	c2sKey       []byte
 	s2cKey       []byte
@@ -99,16 +100,19 @@ type mobileSession struct {
 	bindReqNonce bool
 	expiresAt    time.Time
 
-	mu             sync.Mutex
-	lastC2S        uint64
-	nextS2C        uint64
-	wsCancel       context.CancelFunc
-	wsSendCh       chan connectproto.MobileWSEvent
-	connected      bool
-	wsUsed         bool
-	wsDone         chan struct{}
-	watchedTaskID  string
-	needFullScreen bool
+	mu                  sync.Mutex
+	lastC2S             uint64
+	nextS2C             uint64
+	wsCancel            context.CancelFunc
+	wsSendCh            chan connectproto.MobileWSEvent
+	connected           bool
+	wsUsed              bool
+	wsDone              chan struct{}
+	watchedTaskID       string
+	needFullScreen      bool
+	peerScreenSeq       uint64
+	peerScreenMainHash  string
+	peerScreenTruncated bool
 }
 
 type idempotencyEntry struct {
@@ -2273,12 +2277,17 @@ func (m *Manager) handleBridgeHandshake(w http.ResponseWriter, r *http.Request) 
 	tok, _ := connectproto.RandomToken(24)
 	exp := m.nowFn().UTC().Add(SessionTTL)
 	role := normalizePeerRole(dev.Role)
+	purpose := ""
+	if role == PeerRoleDesktopPeer && strings.EqualFold(strings.TrimSpace(req.Purpose), "ws") {
+		purpose = "ws"
+	}
 	sess := &mobileSession{
 		sessionID:    sid,
 		token:        tok,
 		deviceID:     dev.ID,
 		devicePubKey: req.DevicePubKey,
 		role:         role,
+		purpose:      purpose,
 		spaceID:      strings.TrimSpace(dev.SpaceID),
 		c2sKey:       c2sKey,
 		s2cKey:       s2cKey,
@@ -2290,6 +2299,8 @@ func (m *Manager) handleBridgeHandshake(w http.ResponseWriter, r *http.Request) 
 
 	// Enforce separate concurrent session limits per role (5 mobile + 8 desktop_peer)
 	// so desktop peer connections never starve mobile devices.
+	// For desktop_peer, isolate dedicated "ws" live-screen stream sessions from RPC sessions so
+	// HTTP RPC re-handshakes never tear down live terminal streams (and WS rekeys never break RPCs).
 	var evicted []*mobileSession
 	m.mu.Lock()
 	if m.peerRelayOnly && role != PeerRoleDesktopPeer {
@@ -2301,15 +2312,35 @@ func (m *Manager) handleBridgeHandshake(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	for oldID, old := range m.sessions {
-		if old.devicePubKey == req.DevicePubKey || m.nowFn().After(old.expiresAt) {
+		expired := m.nowFn().After(old.expiresAt)
+		samePub := old.devicePubKey == req.DevicePubKey
+		shouldEvict := expired
+		if samePub {
+			if role == PeerRoleDesktopPeer {
+				shouldEvict = old.purpose == purpose
+			} else {
+				shouldEvict = true
+			}
+		}
+		if shouldEvict {
 			evicted = append(evicted, old)
 			delete(m.sessions, oldID)
 		}
 	}
 	roleCount := 0
-	for _, old := range m.sessions {
-		if normalizePeerRole(old.role) == role {
-			roleCount++
+	if role == PeerRoleDesktopPeer {
+		seenPeers := make(map[string]bool)
+		for _, old := range m.sessions {
+			if normalizePeerRole(old.role) == PeerRoleDesktopPeer && old.devicePubKey != req.DevicePubKey {
+				seenPeers[old.devicePubKey] = true
+			}
+		}
+		roleCount = len(seenPeers)
+	} else {
+		for _, old := range m.sessions {
+			if normalizePeerRole(old.role) == role {
+				roleCount++
+			}
 		}
 	}
 	limit := MaxConcurrentMobileDevices
@@ -2359,6 +2390,7 @@ func (m *Manager) handleBridgeHandshake(w http.ResponseWriter, r *http.Request) 
 		ExpiresAtMs:  exp.UnixMilli(),
 		ServerTimeMs: m.nowMs(),
 		BindReqNonce: req.BindReqNonce,
+		DualSession:  role == PeerRoleDesktopPeer,
 	})
 }
 
@@ -2641,6 +2673,9 @@ func (m *Manager) handleBridgeWS(w http.ResponseWriter, r *http.Request) {
 	sess.nextS2C = 0
 	sess.watchedTaskID = ""
 	sess.needFullScreen = false
+	sess.peerScreenSeq = 0
+	sess.peerScreenMainHash = ""
+	sess.peerScreenTruncated = false
 	sess.mu.Unlock()
 
 	applyPeerWatch := func(reqCtx context.Context, rawTaskID, rawSyncKey string) {
@@ -2653,6 +2688,9 @@ func (m *Manager) handleBridgeWS(w http.ResponseWriter, r *http.Request) {
 		sess.mu.Lock()
 		sess.watchedTaskID = resolved
 		sess.needFullScreen = false
+		sess.peerScreenSeq = 0
+		sess.peerScreenMainHash = ""
+		sess.peerScreenTruncated = false
 		sess.mu.Unlock()
 		m.notifyRemoteWatchChanged()
 
@@ -2674,8 +2712,10 @@ func (m *Manager) handleBridgeWS(w http.ResponseWriter, r *http.Request) {
 			sCancel()
 			if scr != "" {
 				const maxPeerFullScreenBytes = 512 * 1024
+				truncated := false
 				if len(scr) > maxPeerFullScreenBytes {
 					scr = trimMobileScreenTail(scr, maxPeerFullScreenBytes)
+					truncated = true
 				}
 				initEv := connectproto.MobileWSEvent{
 					Seq:   0,
@@ -2690,6 +2730,13 @@ func (m *Manager) handleBridgeWS(w http.ResponseWriter, r *http.Request) {
 				}
 				select {
 				case sendCh <- initEv:
+					sess.mu.Lock()
+					if sess.watchedTaskID == resolved {
+						sess.peerScreenSeq = seq
+						sess.peerScreenMainHash = ""
+						sess.peerScreenTruncated = truncated
+					}
+					sess.mu.Unlock()
 				default:
 					sess.mu.Lock()
 					sess.needFullScreen = true
@@ -2929,15 +2976,50 @@ func (m *Manager) forwardScreenToDesktopPeers(taskID string, payload any) {
 	}
 
 	const maxPeerScreenBytes = 512 * 1024
-	var directPayload any
+	var (
+		directPayload   any
+		isDelta         bool
+		isDockOnly      bool
+		baseSeq         uint64
+		incomingSeq     uint64
+		incomingHash    string
+		directTruncated bool
+	)
+	toUint64 := func(v any) uint64 {
+		switch n := v.(type) {
+		case uint64:
+			return n
+		case uint32:
+			return uint64(n)
+		case int64:
+			if n > 0 {
+				return uint64(n)
+			}
+		case int:
+			if n > 0 {
+				return uint64(n)
+			}
+		case float64:
+			if n > 0 {
+				return uint64(n)
+			}
+		}
+		return 0
+	}
 	switch mp := payload.(type) {
 	case map[string]any:
+		isDelta, _ = mp["delta"].(bool)
+		isDockOnly, _ = mp["dockOnly"].(bool)
+		baseSeq = toUint64(mp["baseSeq"])
+		incomingSeq = toUint64(mp["seq"])
+		incomingHash, _ = mp["mainHash"].(string)
 		if scr, ok := mp["screen"].(string); ok && len(scr) > maxPeerScreenBytes {
 			cp := make(map[string]any, len(mp))
 			for k, v := range mp {
 				cp[k] = v
 			}
 			cp["screen"] = trimMobileScreenTail(scr, maxPeerScreenBytes)
+			directTruncated = true
 			directPayload = cp
 		} else {
 			directPayload = mp
@@ -2947,38 +3029,52 @@ func (m *Manager) forwardScreenToDesktopPeers(taskID string, payload any) {
 		for k, v := range mp {
 			if k == "screen" && len(v) > maxPeerScreenBytes {
 				cp[k] = trimMobileScreenTail(v, maxPeerScreenBytes)
+				directTruncated = true
 			} else {
 				cp[k] = v
 			}
 		}
+		incomingHash = mp["mainHash"]
 		directPayload = cp
 	default:
 		return
 	}
 
 	var fullPayload map[string]any
-	loadFullPayload := func() map[string]any {
-		if fullPayload != nil {
-			return fullPayload
+	var fullPayloadSeq uint64
+	var fullPayloadTruncated bool
+	var fullPayloadLoaded bool
+	loadFullPayload := func() (map[string]any, uint64, bool) {
+		if fullPayloadLoaded {
+			return fullPayload, fullPayloadSeq, fullPayloadTruncated
 		}
+		fullPayloadLoaded = true
 		if m.screenFn == nil {
-			return nil
+			return nil, 0, false
 		}
 		sCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		scr, seq := m.screenFn(sCtx, taskID)
 		cancel()
 		if scr == "" {
-			return nil
+			return nil, 0, false
 		}
+		trunc := false
 		if len(scr) > maxPeerScreenBytes {
 			scr = trimMobileScreenTail(scr, maxPeerScreenBytes)
+			trunc = true
 		}
-		fullPayload = map[string]any{
+		fp := map[string]any{
 			"taskId": taskID,
 			"screen": scr,
 			"seq":    seq,
 		}
-		return fullPayload
+		if incomingHash != "" && (isDelta || isDockOnly || !directTruncated) {
+			fp["mainHash"] = incomingHash
+		}
+		fullPayload = fp
+		fullPayloadSeq = seq
+		fullPayloadTruncated = trunc
+		return fullPayload, fullPayloadSeq, fullPayloadTruncated
 	}
 
 	nowMs := m.nowMs()
@@ -2987,14 +3083,40 @@ func (m *Manager) forwardScreenToDesktopPeers(taskID string, payload any) {
 		ch := s.wsSendCh
 		active := s.connected && s.watchedTaskID == taskID
 		needFull := s.needFullScreen
+		peerSeq := s.peerScreenSeq
+		peerHash := s.peerScreenMainHash
+		peerTrunc := s.peerScreenTruncated
 		s.mu.Unlock()
 		if !active || ch == nil {
 			continue
 		}
+		// Never forward an orphaned delta (baseSeq mismatch / truncated base) or mismatched dockOnly
+		// frame that the receiving desktop UI would silently drop and wait to re-hydrate via HTTP!
+		upgradeToFull := needFull
+		if isDelta && (peerTrunc || baseSeq == 0 || peerSeq == 0 || peerSeq != baseSeq) {
+			upgradeToFull = true
+		}
+		if isDockOnly && (peerHash == "" || incomingHash == "" || peerHash != incomingHash) {
+			upgradeToFull = true
+		}
 		outPayload := directPayload
-		if needFull {
-			if fp := loadFullPayload(); fp != nil {
+		sentFull := !isDelta && !isDockOnly
+		sentSeq := incomingSeq
+		sentHash := incomingHash
+		sentTrunc := directTruncated
+		if upgradeToFull {
+			if fp, fpSeq, fpTrunc := loadFullPayload(); fp != nil {
 				outPayload = fp
+				sentFull = true
+				sentSeq = fpSeq
+				sentHash, _ = fp["mainHash"].(string)
+				sentTrunc = fpTrunc
+			} else if isDelta || isDockOnly {
+				// Cannot materialize a valid base screen yet; mark needFullScreen instead of sending an unapplicable delta.
+				s.mu.Lock()
+				s.needFullScreen = true
+				s.mu.Unlock()
+				continue
 			}
 		}
 		ev := connectproto.MobileWSEvent{
@@ -3006,11 +3128,24 @@ func (m *Manager) forwardScreenToDesktopPeers(taskID string, payload any) {
 		}
 		select {
 		case ch <- ev:
-			if needFull {
-				s.mu.Lock()
-				s.needFullScreen = false
-				s.mu.Unlock()
+			s.mu.Lock()
+			if s.watchedTaskID == taskID {
+				if sentFull {
+					s.needFullScreen = false
+					s.peerScreenSeq = sentSeq
+					s.peerScreenMainHash = sentHash
+					s.peerScreenTruncated = sentTrunc
+				} else if isDelta {
+					s.needFullScreen = false
+					if sentSeq > 0 {
+						s.peerScreenSeq = sentSeq
+					}
+					if sentHash != "" {
+						s.peerScreenMainHash = sentHash
+					}
+				}
 			}
+			s.mu.Unlock()
 		default:
 			s.mu.Lock()
 			s.needFullScreen = true

@@ -69,6 +69,7 @@
     remoteLastSeqByTask: Object.create(null),
     remoteLastChangeAt: Object.create(null),
     remoteBurstUntil: Object.create(null),
+    remoteInputNudgeAt: Object.create(null),
     remoteStreamActiveByTask: Object.create(null),
     remoteStreamLastAt: Object.create(null),
     remotePollTaskId: '',
@@ -2463,8 +2464,16 @@
   function isRemoteStreamHealthy(taskId) {
     if (!taskId) return false;
     if (!S.remoteStreamActiveByTask[taskId]) return false;
+    const now = Date.now();
     const lastAt = Number(S.remoteStreamLastAt[taskId] || 0);
-    return lastAt > 0 && (Date.now() - lastAt) < 20000;
+    // Right after sending terminal input, require a real accepted post-input WS frame before
+    // trusting WS push alone so an idle/stale/dropped WS can never cause a 15-30s stall.
+    const nudgeAt = Number(S.remoteInputNudgeAt[taskId] || 0);
+    const inBurst = now < Number(S.remoteBurstUntil[taskId] || 0);
+    if (inBurst && nudgeAt > 0 && lastAt <= nudgeAt) {
+      return false;
+    }
+    return lastAt > 0 && (now - lastAt) < 20000;
   }
 
   function getRemotePollIntervalMs(task) {
@@ -2472,22 +2481,22 @@
     const tid = task.id;
     const streaming = isRemoteStreamHealthy(tid);
     if (streaming) {
-      if (task.st === 'running' || task.st === 'queued' || task.st === 'needs_me') return 15000;
-      if (task.st === 'paused' || task.st === 'review') return 30000;
+      if (task.st === 'running' || task.st === 'queued' || task.st === 'needs_me') return 8000;
+      if (task.st === 'paused' || task.st === 'review') return 15000;
       return 0;
     }
     const now = Date.now();
     const inBurst = now < Number(S.remoteBurstUntil[tid] || 0);
     if (inBurst && task.st !== 'done' && task.st !== 'cancelled' && task.st !== 'archived' && task.st !== 'inbox') {
-      return 250;
+      return 300;
     }
     if (task.st === 'running') {
       const recentlyChanged = (now - Number(S.remoteLastChangeAt[tid] || 0)) < 8000;
       return recentlyChanged ? 500 : 1200;
     }
-    if (task.st === 'queued') return 2000;
-    if (task.st === 'needs_me') return 4000;
-    if (task.st === 'paused' || task.st === 'review') return 8000;
+    if (task.st === 'queued') return 1500;
+    if (task.st === 'needs_me') return 3500;
+    if (task.st === 'paused' || task.st === 'review') return 6000;
     return 0;
   }
 
@@ -2515,11 +2524,16 @@
       updatedAt: now,
     }, 16);
     patchRemoteBannerInPlace(taskId);
+    // Cancel any pending post-input HTTP nudge now that a genuine live WS frame arrived!
+    if (S.remotePollTaskId === taskId && S.remoteNudgeTimer) {
+      clearTimeout(S.remoteNudgeTimer);
+      S.remoteNudgeTimer = null;
+    }
     // Relax any tight fallback polling timer now that live WebSocket push is actively delivering frames.
-    if (S.remotePollTaskId === taskId && S.remotePollTimer && S.remotePollCurrentDelayMs > 0 && S.remotePollCurrentDelayMs < 10000) {
+    if (S.remotePollTaskId === taskId && S.remotePollTimer && S.remotePollCurrentDelayMs > 0 && S.remotePollCurrentDelayMs < 6000) {
       const curTask = (C()?.ui?.snap?.tasks || []).find(x => x.id === taskId);
       const nextMs = getRemotePollIntervalMs(curTask);
-      if (nextMs >= 10000) {
+      if (nextMs >= 6000) {
         scheduleNextRemotePoll(taskId, nextMs, S.remotePollGen);
       }
     }
@@ -2554,7 +2568,11 @@
     try {
       const preTask = (core?.ui?.snap?.tasks || []).find(x => x.id === taskId);
       const hasDisplayed = Boolean(preTask && (preTask.liveScreen || (Array.isArray(preTask._rawScreenLines) && preTask._rawScreenLines.length > 0)));
-      const sinceSeq = (!manual && hasDisplayed) ? Number(S.remoteLastSeqByTask[taskId] || 0) : 0;
+      const nowPre = Date.now();
+      const awaitingPostInputFrame = nowPre < Number(S.remoteBurstUntil[taskId] || 0)
+        && Number(S.remoteInputNudgeAt[taskId] || 0) > 0
+        && Number(S.remoteStreamLastAt[taskId] || 0) <= Number(S.remoteInputNudgeAt[taskId] || 0);
+      const sinceSeq = (!manual && hasDisplayed && !awaitingPostInputFrame) ? Number(S.remoteLastSeqByTask[taskId] || 0) : 0;
       const reqPayload = sinceSeq > 0 ? { taskId, sinceSeq } : { taskId };
       const res = await core.callBackend('getTaskScreen', reqPayload);
       if (!manual && (S.remotePollGen !== gen || S.remotePollTaskId !== taskId)) {
@@ -2577,8 +2595,9 @@
       const unchanged = Boolean(res?.unchanged);
       if (res?.remoteStreamActive === true) {
         S.remoteStreamActiveByTask[taskId] = true;
-        S.remoteStreamLastAt[taskId] = now;
-      } else if (res?.remoteStreamActive === false && (now - Number(S.remoteStreamLastAt[taskId] || 0)) > 15000) {
+        // Do NOT fake remoteStreamLastAt here — only genuine accepted WS frames (onRemoteStreamFrame)
+        // prove live push delivery. This guarantees a stalled/dropped WS never blinds fallback polling.
+      } else if (res?.remoteStreamActive === false) {
         S.remoteStreamActiveByTask[taskId] = false;
       }
       if (seq > 0) {
@@ -2766,12 +2785,12 @@
     const core = C();
     const task = (core?.ui?.snap?.tasks || []).find(x => x.id === taskId);
     if (!task || !getRemoteOwnerInfo(task, core?.ui?.snap)) return;
-    // Arm an 18s interactive burst window so even review/paused remote tasks immediately
-    // switch to 250ms cadence until the live WebSocket push stream takes over.
-    S.remoteBurstUntil[taskId] = Math.max(Number(S.remoteBurstUntil[taskId] || 0), Date.now() + 18000);
-    if (isRemoteStreamHealthy(taskId)) {
-      return;
-    }
+    const now = Date.now();
+    // Arm an 18s interactive burst window and mark this input timestamp so fallback polling
+    // stays fast until a genuine post-input WS frame arrives and cancels the nudge automatically.
+    const wasStreaming = Boolean(S.remoteStreamActiveByTask[taskId]);
+    S.remoteInputNudgeAt[taskId] = now;
+    S.remoteBurstUntil[taskId] = Math.max(Number(S.remoteBurstUntil[taskId] || 0), now + 18000);
     if (S.remotePollTimer) {
       clearTimeout(S.remotePollTimer);
       S.remotePollTimer = null;
@@ -2781,6 +2800,9 @@
       clearTimeout(S.remoteNudgeTimer);
       S.remoteNudgeTimer = null;
     }
+    // Give healthy WS 220ms head-start to push directly (which cancels this timer in onRemoteStreamFrame);
+    // otherwise fetch immediately so interactive latency always feels local even on WS hiccups.
+    const effectiveDelay = wasStreaming ? Math.max(220, Number(delayMs) || 80) : Math.max(40, Number(delayMs) || 80);
     S.remoteNudgeTimer = setTimeout(() => {
       S.remoteNudgeTimer = null;
       if (isWindowHiddenForRemotePoll()) return;
@@ -2788,6 +2810,7 @@
       if (!ui || ui.canvasMode !== 'focus' || ui.activePanel !== 'tasks' || ui.selectedId !== taskId) return;
       const latestTask = (ui.snap?.tasks || []).find(x => x.id === taskId);
       if (!latestTask || !getRemoteOwnerInfo(latestTask, ui.snap)) return;
+      if (isRemoteStreamHealthy(taskId)) return;
       const gen = S.remotePollGen;
       fetchRemoteScreen(taskId, { manual: false }).then(() => {
         if (S.remotePollGen !== gen || S.remotePollTaskId !== taskId || isWindowHiddenForRemotePoll()) return;
@@ -2797,7 +2820,7 @@
           if (nextMs > 0) scheduleNextRemotePoll(taskId, nextMs, gen);
         }
       });
-    }, Math.max(40, Number(delayMs) || 80));
+    }, effectiveDelay);
   }
 
   function captureDraftInput(target) {

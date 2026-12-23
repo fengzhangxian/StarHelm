@@ -2040,6 +2040,64 @@ func TestShelveAndUnshelveClosesOrcaAndPreservesResumeContext(t *testing.T) {
 	}
 }
 
+func TestEmitSerializedFullTermScreenAndReadOnlySeqSafety(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	var emittedMu sync.Mutex
+	var emitted []map[string]any
+	sched := New(st, probe.New(), sources.NewSyncer(st), agents.NewRegistry(), nil, func(ev string, payload any) {
+		if ev != "task:screen" {
+			return
+		}
+		if mp, ok := payload.(map[string]any); ok {
+			emittedMu.Lock()
+			emitted = append(emitted, mp)
+			emittedMu.Unlock()
+		}
+	})
+
+	const tid = "tsk_remote_seq_safety"
+	sched.mu.Lock()
+	sched.liveScreens[tid] = "frame 1"
+	sched.mu.Unlock()
+	sched.emitSerializedFullTermScreen(tid, "frame 1", "sum 1")
+
+	scr1, seq1 := sched.GetLiveOrStoredScreenReadOnly(ctx, tid)
+	if scr1 != "frame 1" || seq1 != 1 {
+		t.Fatalf("expected (frame 1, seq=1), got (%q, %d)", scr1, seq1)
+	}
+
+	// Simulate liveScreens advancing ahead of lastSentScreen (e.g. throttled EventTermScreen):
+	// GetLiveOrStoredScreenReadOnly MUST return seq=0 instead of stale seq=1 so sinceSeq never lies unchanged=true!
+	sched.mu.Lock()
+	sched.liveScreens[tid] = "frame 2 newer"
+	sched.mu.Unlock()
+	scr2, seq2 := sched.GetLiveOrStoredScreenReadOnly(ctx, tid)
+	if scr2 != "frame 2 newer" || seq2 != 0 {
+		t.Fatalf("expected (frame 2 newer, seq=0) when liveScreens > lastSentScreen, got (%q, %d)", scr2, seq2)
+	}
+
+	// Once emitted via emitSerializedFullTermScreen, seq advances monotonically to 2 and matches!
+	sched.emitSerializedFullTermScreen(tid, "frame 2 newer", "sum 2")
+	scr3, seq3 := sched.GetLiveOrStoredScreenReadOnly(ctx, tid)
+	if scr3 != "frame 2 newer" || seq3 != 2 {
+		t.Fatalf("expected (frame 2 newer, seq=2), got (%q, %d)", scr3, seq3)
+	}
+	emittedMu.Lock()
+	nEmitted := len(emitted)
+	lastPayload := emitted[nEmitted-1]
+	emittedMu.Unlock()
+	if nEmitted != 2 || lastPayload["seq"] != uint64(2) {
+		t.Fatalf("unexpected emitted payloads: count=%d last=%+v", nEmitted, lastPayload)
+	}
+}
+
+
 
 
 

@@ -41,6 +41,7 @@ type peerCachedSession struct {
 	txAEAD       cipher.AEAD
 	rxAEAD       cipher.AEAD
 	bindReqNonce bool
+	dualSession  bool
 	expiresAt    time.Time
 }
 
@@ -300,6 +301,10 @@ func (c *PeerClient) resolveTargetIdentity(target PeerTarget) (hostID string, ho
 }
 
 func (c *PeerClient) handshake(ctx context.Context, targetHostID string, remoteHostPub ed25519.PublicKey, baseURL string) (*peerCachedSession, error) {
+	return c.handshakeWithPurpose(ctx, targetHostID, remoteHostPub, baseURL, "")
+}
+
+func (c *PeerClient) handshakeWithPurpose(ctx context.Context, targetHostID string, remoteHostPub ed25519.PublicKey, baseURL, purpose string) (*peerCachedSession, error) {
 	if len(c.selfPriv) != ed25519.PrivateKeySize || len(c.selfPub) != ed25519.PublicKeySize {
 		return nil, errors.New("local peer Ed25519 identity not initialized")
 	}
@@ -327,6 +332,7 @@ func (c *PeerClient) handshake(ctx context.Context, targetHostID string, remoteH
 			Nonce:         nonce,
 			SignatureB64:  connectproto.EncodeB64(sig),
 			BindReqNonce:  true,
+			Purpose:       purpose,
 		})
 		if err != nil {
 			return nil, err
@@ -438,6 +444,7 @@ func (c *PeerClient) handshake(ctx context.Context, targetHostID string, remoteH
 			txAEAD:       txAEAD,
 			rxAEAD:       rxAEAD,
 			bindReqNonce: hsResp.BindReqNonce,
+			dualSession:  hsResp.DualSession,
 			expiresAt:    exp,
 		}, nil
 	}
@@ -651,6 +658,87 @@ func (c *PeerClient) getOrEstablishSession(ctx context.Context, target PeerTarge
 	}
 	if lastErr == nil {
 		lastErr = errors.New("unable to connect to peer on any route")
+	}
+	return "", nil, lastErr
+}
+
+// establishWSSession negotiates a fresh session for a persistent desktop-peer live screen WebSocket.
+// Upgraded remote hosts honor Purpose="ws" and isolate this session from HTTP RPC sessions (DualSession=true)
+// so RPC re-handshakes and WS rekeys NEVER evict each other. When talking to an older host that does not
+// support DualSession, the fresh session is atomically published into c.sessions so subsequent RPCs share it
+// instead of triggering a session-eviction ping-pong loop.
+func (c *PeerClient) establishWSSession(ctx context.Context, target PeerTarget) (string, *peerCachedSession, error) {
+	targetHostID, remoteHostPub, err := c.resolveTargetIdentity(target)
+	if err != nil {
+		return "", nil, err
+	}
+	routes := sortPeerRoutes(target.Routes)
+	if len(routes) == 0 {
+		return "", nil, errors.New("no candidate routes for peer")
+	}
+
+	// Prefer the currently proven RPC route first so WS immediately rides the fastest healthy link (LAN > TS > Relay).
+	c.mu.Lock()
+	preferredBase := ""
+	if cached := c.sessions[targetHostID]; cached != nil && routeInList(cached.baseURL, routes) {
+		preferredBase = strings.TrimRight(strings.TrimSpace(cached.baseURL), "/")
+	}
+	c.mu.Unlock()
+	if preferredBase != "" {
+		ordered := make([]string, 0, len(routes))
+		ordered = append(ordered, preferredBase)
+		for _, rt := range routes {
+			if strings.TrimRight(strings.TrimSpace(rt), "/") != preferredBase {
+				ordered = append(ordered, rt)
+			}
+		}
+		routes = ordered
+	}
+
+	hsLock := c.targetHandshakeLock(targetHostID)
+	hsLock.Lock()
+	defer hsLock.Unlock()
+
+	var lastErr error
+	for _, rt := range routes {
+		if ctx.Err() != nil {
+			return "", nil, ctx.Err()
+		}
+		now := time.Now()
+		if c.nowFn != nil {
+			now = c.nowFn()
+		}
+		c.mu.Lock()
+		bo := c.routeBackoff[rt]
+		c.mu.Unlock()
+		if !bo.until.IsZero() && now.Before(bo.until) {
+			lastErr = fmt.Errorf("peer route %s in backoff until %s", rt, bo.until.Format(time.RFC3339))
+			continue
+		}
+		hsCtx := ctx
+		var hsCancel context.CancelFunc
+		if len(routes) > 1 && classifyPeerRoutePriority(rt) <= 2 {
+			hsCtx, hsCancel = context.WithTimeout(ctx, 3*time.Second)
+		}
+		sess, hsErr := c.handshakeWithPurpose(hsCtx, targetHostID, remoteHostPub, rt, "ws")
+		if hsCancel != nil {
+			hsCancel()
+		}
+		if hsErr == nil {
+			c.mu.Lock()
+			delete(c.routeBackoff, rt)
+			if !sess.dualSession {
+				// Older remote host evicts previous sessions on handshake: share this session with RPCs cleanly.
+				c.sessions[targetHostID] = sess
+			}
+			c.mu.Unlock()
+			return targetHostID, sess, nil
+		}
+		c.markRouteFailed(rt, hsErr)
+		lastErr = hsErr
+	}
+	if lastErr == nil {
+		lastErr = errors.New("unable to connect to peer ws on any route")
 	}
 	return "", nil, lastErr
 }

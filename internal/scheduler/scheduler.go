@@ -1581,18 +1581,57 @@ func (s *Scheduler) GetLiveOrStoredScreenReadOnly(ctx context.Context, taskID st
 	}
 	hasLiveMem := scr != ""
 	seq := s.lastSentSeq[taskID]
+	// Never return a stale seq when live memory has moved ahead of lastSentScreen (e.g. pending
+	// throttled EventTermScreen or idle burst update), otherwise getTaskScreen(sinceSeq) would
+	// falsely report unchanged=true and freeze remote terminal updates!
+	if scr != "" && seq > 0 && s.lastSentScreen[taskID] != scr {
+		seq = 0
+	}
 	s.mu.Unlock()
 	if scr == "" && s.store != nil {
 		if dbScr, err := s.store.GetTaskScreen(ctx, taskID); err == nil {
 			scr = dbScr
 		}
+		if scr != "" {
+			s.mu.Lock()
+			if seq > 0 && s.lastSentScreen[taskID] != scr {
+				seq = 0
+			}
+			s.mu.Unlock()
+		}
 	}
 	if !hasLiveMem {
 		if hydrated, ok := s.HydrateTaskScreenFromBlob(ctx, taskID); ok && hydrated != "" {
 			scr = hydrated
+			seq = 0
 		}
 	}
 	return scr, seq
+}
+
+// emitSerializedFullTermScreen emits a full task:screen frame with a strictly monotonic seq
+// synchronized with s.lastSentSeq / s.lastSentScreen so local WebView and remote desktop peers
+// never experience delta baseSeq mismatches or stale sinceSeq responses during idle/review bursts.
+func (s *Scheduler) emitSerializedFullTermScreen(taskID, screen, summary string) {
+	if taskID == "" || screen == "" {
+		return
+	}
+	emitMu := s.taskScreenEmitMu(taskID)
+	emitMu.Lock()
+	s.mu.Lock()
+	nextSeq := s.lastSentSeq[taskID] + 1
+	s.lastSentSeq[taskID] = nextSeq
+	s.lastSentScreen[taskID] = screen
+	s.lastSentLineCount[taskID] = strings.Count(screen, "\n")
+	delete(s.lastSentMainHash, taskID)
+	s.mu.Unlock()
+	s.emit("task:screen", map[string]any{
+		"taskId":  taskID,
+		"screen":  screen,
+		"seq":     nextSeq,
+		"summary": summary,
+	})
+	emitMu.Unlock()
 }
 
 func (s *Scheduler) resetSentScreenLocked(taskID string) {
@@ -6143,8 +6182,14 @@ func (s *Scheduler) startIdleTermBurst(taskID, exePath, sid string) uint64 {
 	}
 	now := time.Now()
 	s.mu.Lock()
-	s.termBurstHotUntil[taskID] = now.Add(2500 * time.Millisecond)
-	s.termBurstUntil[taskID] = now.Add(8 * time.Second)
+	hotDur := 2500 * time.Millisecond
+	burstDur := 8 * time.Second
+	if s.isTaskFocusedLocked(taskID) {
+		hotDur = 4 * time.Second
+		burstDur = 20 * time.Second
+	}
+	s.termBurstHotUntil[taskID] = now.Add(hotDur)
+	s.termBurstUntil[taskID] = now.Add(burstDur)
 	already := s.termBurstActive[taskID]
 	// Only bump generation when starting fresh or switching to a different terminal handle (never cancel an in-flight speculative read for the same sid!).
 	if !already || s.termBurstSID[taskID] != sid {
@@ -6295,11 +6340,7 @@ func (s *Scheduler) startIdleTermBurst(taskID, exePath, sid string) uint64 {
 					// Deduplicate static TUI picker frames and never emit after reset/generation bump!
 					if screen != lastEmitted {
 						lastEmitted = screen
-						s.emit("task:screen", map[string]string{
-							"taskId":  taskID,
-							"screen":  screen,
-							"summary": summary,
-						})
+						s.emitSerializedFullTermScreen(taskID, screen, summary)
 					}
 				} else {
 					var merged string
@@ -6352,11 +6393,7 @@ func (s *Scheduler) startIdleTermBurst(taskID, exePath, sid string) uint64 {
 					// Always emit when transitioning back from a dismissed picker (lastEmitted != merged) even if merged == latestPrev!
 					if merged != lastEmitted {
 						lastEmitted = merged
-						s.emit("task:screen", map[string]string{
-							"taskId":  taskID,
-							"screen":  merged,
-							"summary": summary,
-						})
+						s.emitSerializedFullTermScreen(taskID, merged, summary)
 					}
 					// If the terminal visibly started live execution, reattach full watcher immediately instead of waiting!
 					if !triggeredActiveSync && agents.OrcaScreenShowsLiveExecution(screen) {
