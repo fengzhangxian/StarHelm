@@ -2263,7 +2263,11 @@ var (
 	// Universal footer/statusline matchers for active background tasks, shells, terminals & subagents
 	// across Antigravity (agy), Claude Code, Codex, Cursor, and generic interactive CLI agents.
 	// Always requires count >= 1 ([1-9]\d*) so "0 tasks" / "0 background shells" never false-triggers.
-	reLiveBgCountTask       = regexp.MustCompile(`(?i)\b[1-9]\d*\s+(?:(?:background|local|active)\s+)?(?:task|shell|terminal|agent|subagent|job|process|worker)(?:\(s\)|s)?\b`)
+	// Bare nouns without a qualifier (`1 task`) are restricted to TUI `(s)` plural badges (`1 task(s)`,
+	// `2 subagent(s)`) so completed tool milestones like `● Checked 1 task (task-689)` or ordinary English
+	// prose never masquerade as active background work.
+	reLiveBgQualifiedCount  = regexp.MustCompile(`(?i)\b[1-9]\d*\s+(?:background|local|active)\s+(?:task|shell|terminal|agent|subagent|job|process|worker)(?:\(s\)|s)?\b`)
+	reLiveBgParenPlural     = regexp.MustCompile(`(?i)\b[1-9]\d*\s+(?:task|shell|terminal|agent|subagent|job|process|worker)\(s\)\b`)
 	reLiveBgRunningPlural   = regexp.MustCompile(`(?i)\b[1-9]\d*\s+running\s+(?:task|shell|terminal|agent|subagent|command|job|process)(?:s)?\b`)
 	reLiveBgNounRunning     = regexp.MustCompile(`(?i)\b(?:background\s+(?:task|shell|terminal|agent|job)|(?:local\s+)?agent(?:s)?|subagent(?:s)?)\s+running\b`)
 	reLiveBgShortcutFooter  = regexp.MustCompile(`(?i)(?:·|\|)\s*/(?:tasks|ps)\b`)
@@ -2276,11 +2280,16 @@ func lineShowsActiveBackgroundWork(plain, compactLow string) bool {
 	if plain == "" || len([]rune(compactLow)) > 200 || strings.ContainsAny(plain, "。，！？") {
 		return false
 	}
-	// Never mistake an echoed user prompt line for TUI status chrome.
-	if strings.HasPrefix(plain, "> ") || strings.HasPrefix(plain, "❯ ") || strings.HasPrefix(plain, "› ") {
+	// Never mistake an echoed user prompt, completed tool milestone (`● Checked 1 task (task-689)`),
+	// collapsed thought summary, or markdown list bullet for TUI status chrome.
+	if strings.HasPrefix(plain, "> ") || strings.HasPrefix(plain, "❯ ") || strings.HasPrefix(plain, "› ") ||
+		strings.HasPrefix(plain, "● ") || strings.HasPrefix(plain, "▸ ") ||
+		strings.HasPrefix(compactLow, "○ thought") ||
+		strings.HasPrefix(plain, "- ") || strings.HasPrefix(plain, "* ") || strings.HasPrefix(plain, "• ") {
 		return false
 	}
-	if reLiveBgCountTask.MatchString(compactLow) ||
+	if reLiveBgQualifiedCount.MatchString(compactLow) ||
+		reLiveBgParenPlural.MatchString(compactLow) ||
 		reLiveBgRunningPlural.MatchString(compactLow) ||
 		reLiveBgNounRunning.MatchString(compactLow) ||
 		reLiveBgShortcutFooter.MatchString(compactLow) ||
@@ -2345,7 +2354,36 @@ func orcaScreenShowsLiveExecution(tail []string) bool {
 		start = len(tail) - 24
 	}
 	sub := tail[start:]
+	mainSub, footerSub := splitOrcaScreenFooter(sub)
+	footerCheck := footerSub
+	if len(footerCheck) == 0 {
+		footerCheck = sub
+	}
 	hasIdleShortcutsHint := false
+	// 1. Live interrupt/cancel & active background-task status-bar hints:
+	// when a live TUI footer/composer is present, scope strictly to footerSub so completed assistant prose
+	// or tool logs above the composer (e.g. `● Checked 1 task (task-689)` or quoting "esc to cancel")
+	// can never pin a finished turn in StatusRunning forever!
+	for _, raw := range footerCheck {
+		plain := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(raw, ""))
+		if plain == "" {
+			continue
+		}
+		compactLow := strings.Join(strings.Fields(strings.ToLower(plain)), " ")
+		if strings.Contains(compactLow, "? for shortcuts") && !strings.ContainsAny(plain, "。，！？") {
+			hasIdleShortcutsHint = true
+		}
+		if len([]rune(compactLow)) <= 200 && !strings.ContainsAny(plain, "。，！？") &&
+			!strings.HasPrefix(plain, "- ") && !strings.HasPrefix(plain, "* ") && !strings.HasPrefix(plain, "• ") &&
+			!strings.HasPrefix(plain, "● ") && !strings.HasPrefix(plain, "▸ ") &&
+			!strings.HasPrefix(plain, "> ") && !strings.HasPrefix(plain, "❯ ") && !strings.HasPrefix(plain, "› ") {
+			if strings.Contains(compactLow, "esc to cancel") ||
+				strings.Contains(compactLow, "esc to interrupt") ||
+				lineShowsActiveBackgroundWork(plain, compactLow) {
+				return true
+			}
+		}
+	}
 	for i, raw := range sub {
 		plain := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(raw, ""))
 		if plain == "" {
@@ -2355,13 +2393,10 @@ func orcaScreenShowsLiveExecution(tail []string) bool {
 		if strings.Contains(compactLow, "? for shortcuts") && !strings.ContainsAny(plain, "。，！？") {
 			hasIdleShortcutsHint = true
 		}
-		// 1. Live interrupt/cancel, queued-message, or cross-agent background-task TUI footer hints
+		// 1b. Queued follow-up hint lines may sit directly above the composer divider
 		if len([]rune(compactLow)) <= 200 && !strings.ContainsAny(plain, "。，！？") {
-			if strings.Contains(compactLow, "esc to cancel") ||
-				strings.Contains(compactLow, "esc to interrupt") ||
-				strings.Contains(compactLow, "press up to edit queued messages") ||
-				strings.Contains(compactLow, "alt+m to send immediately") ||
-				lineShowsActiveBackgroundWork(plain, compactLow) {
+			if strings.Contains(compactLow, "press up to edit queued messages") ||
+				strings.Contains(compactLow, "alt+m to send immediately") {
 				return true
 			}
 		}
@@ -2405,7 +2440,6 @@ func orcaScreenShowsLiveExecution(tail []string) bool {
 	// 6. Hollow in-progress tool line (`○ Running (...)`, `○ Editing (...)`) captured between spinner ticks,
 	// scoped strictly to the CURRENT turn (excluding canceled/errored hollow lines from earlier turns before
 	// a later `> <prompt>` turn or agent error).
-	mainSub, _ := splitOrcaScreenFooter(sub)
 	hasHollowInProgress := false
 	for _, raw := range mainSub {
 		plain := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(raw, ""))
@@ -13324,8 +13358,11 @@ func isOrcaFooterOrChrome(s string) bool {
 				return true
 			}
 		}
-		// Match shortcut hints strictly when formatted as TUI footer hints (not inside Chinese/English prose sentences)
-		if ((strings.Contains(compactLow, "esc to cancel") || strings.Contains(compactLow, "esc to interrupt") || strings.Contains(compactLow, "shift+tab") || strings.Contains(compactLow, "bypass permissions")) && !strings.ContainsAny(s, "。，！？")) ||
+		// Match shortcut hints strictly when formatted as TUI footer hints (not inside Chinese/English prose or bullets)
+		isProseBullet := strings.HasPrefix(s, "- ") || strings.HasPrefix(s, "* ") || strings.HasPrefix(s, "• ") ||
+			strings.HasPrefix(s, "● ") || strings.HasPrefix(s, "▸ ") ||
+			strings.HasPrefix(s, "> ") || strings.HasPrefix(s, "❯ ") || strings.HasPrefix(s, "› ")
+		if (!isProseBullet && (strings.Contains(compactLow, "esc to cancel") || strings.Contains(compactLow, "esc to interrupt") || strings.Contains(compactLow, "shift+tab") || strings.Contains(compactLow, "bypass permissions")) && !strings.ContainsAny(s, "。，！？")) ||
 			strings.HasPrefix(compactLow, "tip:") || strings.HasPrefix(compactLow, "└ tip:") ||
 			compactLow == "working..." || compactLow == "generating..." || isOrcaTransientStreamingLine(s) {
 			return true

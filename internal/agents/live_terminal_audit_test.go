@@ -516,6 +516,29 @@ func TestOrcaScreenShowsLiveExecution(t *testing.T) {
 	if orcaScreenShowsLiveExecution(withoutShortcuts) {
 		t.Fatalf("expected orcaScreenShowsLiveExecution=false even without `? for shortcuts` when earlier hollow tool was canceled and followed by a newer `> 继续` turn")
 	}
+
+	// 5. Regression: completed tool milestones like `● Checked 1 task (task-689)` or assistant prose
+	// quoting `esc to cancel` / `1 background task` above the idle composer MUST NOT keep a finished turn
+	// stuck in StatusRunning!
+	completedWithCheckedTask := []string{
+		"● Checked 1 task (task-689)",
+		"● Edited 1 file (round-48.mjs)",
+		"● Ran (ego-browser nodejs -e \"...\") (ctrl+o to expand)",
+		"▸ Thought for 6s, 226 tokens",
+		"  已完成 7bOrTBbsrN 的同步更新。",
+		"  - Fixed stale esc to cancel and 1 background task matcher in docs",
+		strings.Repeat("─", 80),
+		">",
+		strings.Repeat("─", 80),
+		"? for shortcuts                               auto · Gemini Neon · high",
+		"\ue0b6 🤖 Gemini Neon (High) \ue0b4                 \ue0b6 💾 553.3K/1.0M (52.8%) \ue0b4",
+	}
+	if orcaScreenShowsLiveExecution(completedWithCheckedTask) {
+		t.Fatalf("expected orcaScreenShowsLiveExecution=false when `● Checked 1 task (task-689)` sits in completed main body above idle footer")
+	}
+	if lineShowsActiveBackgroundWork("● Checked 1 task (task-689)", "● checked 1 task (task-689)") {
+		t.Fatalf("expected lineShowsActiveBackgroundWork=false for completed tool milestone `● Checked 1 task (task-689)`")
+	}
 }
 
 func TestOrcaAltMImmediateSendDetection(t *testing.T) {
