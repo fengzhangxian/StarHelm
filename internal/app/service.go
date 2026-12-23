@@ -2943,23 +2943,53 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			}
 		}
 		if absPath == "" {
-			absPath, err = s.resolveAllowedLocalFile(ctx, p.Path, p.TaskID)
-			if err != nil {
-				if !connect.IsIncomingPeerRPC(ctx) && strings.TrimSpace(p.Path) != "" {
-					preferredHostID, syncKey := s.peerFallbackPreferredAndSyncKey(ctx, p.TaskID)
-					payload := map[string]any{
-						"taskId": p.TaskID,
-						"path":   p.Path,
-						"thumb":  false,
+			fetchRemoteAndMaterialize := func() (string, bool) {
+				if connect.IsIncomingPeerRPC(ctx) || strings.TrimSpace(p.Path) == "" {
+					return "", false
+				}
+				preferredHostID, syncKey := s.peerFallbackPreferredAndSyncKey(ctx, p.TaskID)
+				payload := map[string]any{
+					"taskId": p.TaskID,
+					"path":   p.Path,
+					"thumb":  false,
+				}
+				if syncKey != "" {
+					payload["syncKey"] = syncKey
+				}
+				if _, resp, rErr := s.callAnyOnlineDesktopPeer(ctx, preferredHostID, "peer.previewLocalFile", payload, 25*time.Second); rErr == nil && resp.OK && resp.Data != nil {
+					if cachedPath, _, mErr := s.materializeRemoteLocalFile(ctx, p.TaskID, p.Path, resp.Data); mErr == nil && strings.TrimSpace(cachedPath) != "" {
+						return cachedPath, true
 					}
-					if syncKey != "" {
-						payload["syncKey"] = syncKey
+				}
+				return "", false
+			}
+			// For remote-owned tasks, always fetch the freshest version from the owner host first
+			// (unless the clicked path is already inside local StarHelm storage such as remote_cache/attachments),
+			// so opening a repeatedly edited remote file always overwrites and opens the exact same stable local cache path!
+			preferRemoteFirst := false
+			if !connect.IsIncomingPeerRPC(ctx) && strings.TrimSpace(p.TaskID) != "" && strings.TrimSpace(p.Path) != "" {
+				localRoot := ""
+				if s.store != nil {
+					localRoot = s.store.RootDir()
+				}
+				if !isPathUnderRootDir(localRoot, p.Path) {
+					if _, isRemoteOwner := s.resolveRemoteTaskOwner(ctx, p.TaskID); isRemoteOwner {
+						preferRemoteFirst = true
 					}
-					if _, resp, rErr := s.callAnyOnlineDesktopPeer(ctx, preferredHostID, "peer.previewLocalFile", payload, 25*time.Second); rErr == nil && resp.OK && resp.Data != nil {
-						if cachedPath, _, mErr := s.materializeRemoteLocalFile(ctx, p.TaskID, p.Path, resp.Data); mErr == nil && strings.TrimSpace(cachedPath) != "" {
-							absPath = cachedPath
-							err = nil
-						}
+				}
+			}
+			if preferRemoteFirst {
+				if cachedPath, ok := fetchRemoteAndMaterialize(); ok {
+					absPath = cachedPath
+					err = nil
+				}
+			}
+			if absPath == "" {
+				absPath, err = s.resolveAllowedLocalFile(ctx, p.Path, p.TaskID)
+				if err != nil && !preferRemoteFirst {
+					if cachedPath, ok := fetchRemoteAndMaterialize(); ok {
+						absPath = cachedPath
+						err = nil
 					}
 				}
 				if err != nil {
@@ -3162,6 +3192,18 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				}
 				if strings.TrimSpace(m.LocalPath) != "" {
 					p.Path = m.LocalPath
+				}
+			}
+		} else if !connect.IsIncomingPeerRPC(ctx) && strings.TrimSpace(p.TaskID) != "" && strings.TrimSpace(p.Path) != "" {
+			localRoot := ""
+			if s.store != nil {
+				localRoot = s.store.RootDir()
+			}
+			if !isPathUnderRootDir(localRoot, p.Path) {
+				if _, isRemoteOwner := s.resolveRemoteTaskOwner(ctx, p.TaskID); isRemoteOwner {
+					if data, rErr := tryRemotePreviewLocalFile(errors.New("remote_unavailable")); rErr == nil && data != nil {
+						return data, nil
+					}
 				}
 			}
 		}

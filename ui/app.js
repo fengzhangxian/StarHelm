@@ -9410,7 +9410,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return `${a} ${b}`;
   }
 
-  function formatTermLineHTML(rawLine) {
+  function formatTermLineHTML(rawLine, opts) {
     let line = String(rawLine ?? '');
     // Strip trivial reset-only ANSI sequences (`\x1b[0m` / `\x1b[m` / `\x1b[39m` / `\x1b[49m`) so Markdown rendering isn't bypassed!
     if (line.includes('\x1b') && !/\x1b(?:\[(?!(?:0|39|49)?m)|[^\[])/.test(line)) {
@@ -9564,7 +9564,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return `<div class="term-line t-md-h t-md-h${lvl}">${highlightTermInline(esc(mHead[3]))}</div>`;
     }
     // Standalone bold section label (e.g. "**交付结果**", "**自主技术决策**")
-    const mBoldHead = line.match(/^\s*\*\*([^*\n。！？!?]{2,40})\*\*\s*[：:]?\s*$/);
+    // Never promote the actively-streaming final line while running so "**小标题**：正文" doesn't pop up
+    // into a big h3 heading and then collapse back down mid-line as the rest of the sentence streams in!
+    const isStreamingTailLine = Boolean(opts && opts.isStreamingTailLine);
+    const mBoldHead = !isStreamingTailLine ? line.match(/^\s*\*\*([^*\n。！？!?]{2,40})\*\*\s*[：:]?\s*$/) : null;
     if (mBoldHead) {
       return `<div class="term-line t-md-h t-md-h3">${highlightTermInline(esc(mBoldHead[1].trim()))}</div>`;
     }
@@ -11312,7 +11315,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           let nearSpinner = false;
           for (let d = -3; d <= 3; d++) {
             if (d === 0) continue;
-            const nb = stripAnsiPlain(deduped[k + d] || '').trim();
+            const nb = stripAnsiPlain(withoutQ[k + d] || '').trim();
             if (nb && (isBrailleSpinnerLine(nb) || /^[●○]\s+(?:Calling|Called|Exploring)/i.test(nb) || isChoppedMcpFrag(nb))) {
               nearSpinner = true;
               break;
@@ -11640,7 +11643,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         }
 
         listBaseCols = -1;
-        out.push(formatTermLineCached(seg[i]));
+        const isStreamingTailLine = Boolean(isRunning && !hasTrailingContent && i === seg.length - 1);
+        out.push(isStreamingTailLine ? formatTermLineHTML(seg[i], { isStreamingTailLine: true }) : formatTermLineCached(seg[i]));
         i++;
       }
       while (out.length && out[out.length - 1] === '<div class="term-line is-blank"></div>') out.pop();
@@ -11962,12 +11966,24 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (isTermAsciiTableLine(prevRaw) || parseTermBoxTopBorder(prevTs) || isTermBoxSideLine(prevTs) || /^\s*(?:`{3,}|~{3,})/.test(prevTs) || /^\s*│(?:\s+|$)/.test(prevTs) || /^\s{2,}>\s+/.test(prevTs)) {
         return false;
       }
+      // Never bypass block renderer right after a list item or inside a block whose last child is a merged list/compound node
+      // (list continuation lines merge 2+ raw lines into 1 `.t-list` DOM element, breaking 1:1 child trimming!).
+      if (parseTermListLine(prevRaw)) return false;
+      if (blkEl.lastElementChild && (
+        blkEl.lastElementChild.classList.contains('t-list') ||
+        blkEl.lastElementChild.classList.contains('term-quote-block') ||
+        blkEl.lastElementChild.classList.contains('term-tbl-wrap') ||
+        blkEl.lastElementChild.classList.contains('term-code-wrap') ||
+        blkEl.lastElementChild.classList.contains('term-box')
+      )) {
+        return false;
+      }
       // If the line directly after a `> prompt` line looks like a multi-line prompt continuation, let block renderer merge it
       if (isTermPromptStartLine(prevRaw) && firstDiff < nextBlkLines.length && isTermPromptContinuationLine(nextBlkLines[firstDiff])) return false;
     }
     let checkNode = blkEl.lastElementChild;
     for (let k = 0; k < trimNodes; k++) {
-      if (!checkNode || !checkNode.classList?.contains('term-line') || checkNode.classList.contains('t-prompt')) return false;
+      if (!checkNode || !checkNode.classList?.contains('term-line') || checkNode.classList.contains('t-prompt') || checkNode.classList.contains('t-list')) return false;
       checkNode = checkNode.previousElementSibling;
     }
     // Check code-fence parity ONLY inside this single trailing turn block (<= 100 lines -> ~0.01ms!)
@@ -12065,6 +12081,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     ) {
       let firstAffected = prevRanges.length - 1;
       while (firstAffected > 0 && prevRanges[firstAffected].start > dirtyMainFrom) {
+        firstAffected--;
+      }
+      // If the mutation lands at/near a block boundary (or a >100-line split gap), include the preceding
+      // block so multi-line fences, prompts, and list runs across boundaries never diverge from cold render.
+      if (firstAffected > 0 && (dirtyMainFrom <= prevRanges[firstAffected].start + 2 || prevRanges[firstAffected].lines?._splitGap)) {
         firstAffected--;
       }
       const affStart = prevRanges[firstAffected].start;
@@ -12188,11 +12209,38 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }
 
   function sanitizeTermDisplayLines(lines, isRunning) {
+    return sanitizeAndNormalizeTermMainWithMap(lines, isRunning, 0, 0, true).lines;
+  }
+
+  // Exact raw-line -> normalized-main-line mapper: guarantees rawToMainLen[r] ALWAYS equals the exact
+  // count of normalized mainLines produced by lines[0 .. r-1], even when blank lines are collapsed or
+  // multi-line boot/pasted/write-isolation blocks are stripped!
+  function sanitizeAndNormalizeTermMainWithMap(lines, isRunning, initialBlankRun = 0, prefixMainLen = 0, skipBlankCollapse = false) {
     const out = [];
+    const rawToMainLen = new Array(lines.length + 1);
+    const unsafeSplitRaw = new Uint8Array(lines.length + 1);
+    let blankRun = initialBlankRun;
     let inCodexWelcome = false;
     let inWriteIsoWrap = false;
     let writeIsoSkipCount = 0;
+
+    const emitLine = (s) => {
+      if (skipBlankCollapse) {
+        out.push(s);
+        return;
+      }
+      if (!stripAnsiPlain(s || '').trim()) {
+        blankRun++;
+        if (blankRun <= 1 && (prefixMainLen > 0 || out.length > 0)) out.push('');
+        return;
+      }
+      blankRun = 0;
+      out.push(s);
+    };
+
     for (let i = 0; i < lines.length; i++) {
+      rawToMainLen[i] = prefixMainLen + out.length;
+      if (inCodexWelcome || inWriteIsoWrap) unsafeSplitRaw[i] = 1;
       let s = String(lines[i] || '');
       let hadPastedTag = false;
       if (s.includes('pasted_content')) {
@@ -12208,8 +12256,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (hadPastedTag && /^[>❯]$/.test(tr) && i + 1 < lines.length) {
         const nextPlain = stripAnsiPlain(String(lines[i + 1] || '')).trim();
         if (nextPlain && !nextPlain.includes('</pasted_content')) {
-          out.push(`${tr} ${nextPlain}`);
+          emitLine(`${tr} ${nextPlain}`);
           i++;
+          rawToMainLen[i] = prefixMainLen + out.length;
+          unsafeSplitRaw[i] = 1;
           continue;
         }
       }
@@ -12230,6 +12280,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           if (/^╰[─━]+╯$/.test(jtr)) { boxEnd = j; break; }
         }
         if (hasPastedBox && boxEnd > i) {
+          for (let j = i + 1; j <= boxEnd; j++) {
+            rawToMainLen[j] = prefixMainLen + out.length;
+            unsafeSplitRaw[j] = 1;
+          }
           i = boxEnd;
           continue;
         }
@@ -12288,7 +12342,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           inWriteIsoWrap = true;
           writeIsoSkipCount = 0;
         }
-        out.push(`${leadSpaces}🛡 已启用写隔离：${label}`);
+        emitLine(`${leadSpaces}🛡 已启用写隔离：${label}`);
         continue;
       }
 
@@ -12296,33 +12350,25 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (!isRunning && /^\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]\s*(?:Working|Thinking|Running|Coalescing)\b/i.test(plain)) {
         continue;
       }
-      out.push(s);
+      emitLine(s);
     }
-    return out;
+    rawToMainLen[lines.length] = prefixMainLen + out.length;
+    if (!skipBlankCollapse) {
+      while (out.length && !stripAnsiPlain(out[out.length - 1] || '').trim()) out.pop();
+    }
+    return { lines: out, rawToMainLen, unsafeSplitRaw };
   }
 
   // O(tail) incremental parser for Focus Terminal streaming updates:
-  // Reuses pre-normalized historical lines [0 .. reparseRawFrom-1] and parses ONLY the changed trailing lines + dock!
+  // Reuses pre-normalized historical lines [0 .. r0-1] and parses ONLY the changed trailing lines + dock!
   function buildIncTermParseCacheFromRaw(rawLines, isRunning, hideQ, rawSeq) {
     const cleanLines = collapseTerminalCRLines(rawLines);
     const dock = parseNativeTermDockFromLines(cleanLines);
     const dockStartRaw = dock.mainLines.length;
-    const sanitizedMain = sanitizeTermDisplayLines(dock.mainLines, isRunning);
-    const mainLines = [];
-    const rawToMainLen = new Array(dockStartRaw + 1);
-    let blankRun = 0;
-    for (let i = 0; i < sanitizedMain.length; i++) {
-      const ln = sanitizedMain[i];
-      if (!stripAnsiPlain(ln || '').trim()) {
-        blankRun++;
-        if (blankRun <= 1 && mainLines.length > 0) mainLines.push('');
-        continue;
-      }
-      blankRun = 0;
-      mainLines.push(ln);
-    }
-    for (let i = 0; i <= dockStartRaw; i++) rawToMainLen[i] = Math.min(i, mainLines.length);
-    while (mainLines.length && !stripAnsiPlain(mainLines[mainLines.length - 1] || '').trim()) mainLines.pop();
+    const mapped = sanitizeAndNormalizeTermMainWithMap(dock.mainLines, isRunning, 0, 0, false);
+    const mainLines = mapped.lines;
+    const rawToMainLen = mapped.rawToMainLen;
+    const unsafeSplitRaw = mapped.unsafeSplitRaw;
     const mainBaseHash = fastHashStr(mainLines.join('\n'));
     return {
       rawRef: rawLines,
@@ -12332,6 +12378,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       cleanLines,
       dockStartRaw,
       rawToMainLen,
+      unsafeSplitRaw,
       mainLines,
       mainBaseHash,
       mainRev: 0,
@@ -12381,29 +12428,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           pillRows: cache.dock.pillRows,
         };
       }
-      if (cache && Number.isFinite(keepFrom) && keepFrom >= 16 && keepFrom <= cache.cleanLines.length && cache.dockStartRaw >= 16) {
-        let r0 = Math.max(0, Math.min(keepFrom, cache.dockStartRaw) - 4);
-        while (r0 > 0 && !stripAnsiPlain(cache.cleanLines[r0 - 1] || '').trim()) r0--;
-        const prefixMainLen = cache.rawToMainLen[r0] ?? 0;
+      if (cache && Boolean(cache.isRunning) === Boolean(isRunning) && Number.isFinite(keepFrom) && keepFrom >= 16 && keepFrom <= cache.cleanLines.length && cache.dockStartRaw >= 16 && cache.rawToMainLen && cache.rawToMainLen.length > cache.dockStartRaw) {
+        let r0 = Math.max(0, Math.min(keepFrom, cache.dockStartRaw, rawLines.length) - 4);
+        while (r0 > 0 && (!stripAnsiPlain(cache.cleanLines[r0 - 1] || '').trim() || (cache.unsafeSplitRaw && cache.unsafeSplitRaw[r0]))) r0--;
+        const prefixMainLen = Math.min(cache.mainLines.length, cache.rawToMainLen[r0] ?? 0);
+        const initBlankRun = (prefixMainLen > 0 && !stripAnsiPlain(cache.mainLines[prefixMainLen - 1] || '').trim()) ? 1 : 0;
         const tailClean = collapseTerminalCRLines(rawLines.slice(r0));
         const tailDock = parseNativeTermDockFromLines(tailClean);
         const tailMainRaw = tailDock.mainLines;
-        const tailNorm = [];
-        const tailMap = [];
-        let blankRun = 0;
-        const sanitizedTail = sanitizeTermDisplayLines(tailMainRaw, isRunning);
-        for (let i = 0; i < sanitizedTail.length; i++) {
-          tailMap.push(prefixMainLen + tailNorm.length);
-          const ln = sanitizedTail[i];
-          if (!stripAnsiPlain(ln || '').trim()) {
-            blankRun++;
-            if (blankRun <= 1 && (prefixMainLen > 0 || tailNorm.length > 0)) tailNorm.push('');
-            continue;
-          }
-          blankRun = 0;
-          tailNorm.push(ln);
-        }
-        while (tailNorm.length && !stripAnsiPlain(tailNorm[tailNorm.length - 1] || '').trim()) tailNorm.pop();
+        const tailMapped = sanitizeAndNormalizeTermMainWithMap(tailMainRaw, isRunning, initBlankRun, prefixMainLen, false);
+        const tailNorm = tailMapped.lines;
+        const tailMap = tailMapped.rawToMainLen;
+        const tailUnsafe = tailMapped.unsafeSplitRaw;
 
         // Check exact first differing line inside the trailing slice (O(tail) comparison!)
         const oldTailLen = cache.mainLines.length - prefixMainLen;
@@ -12419,7 +12455,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           firstDiffOffset = minTailLen;
         }
         const mainDiffered = firstDiffOffset >= 0;
-        // Update incremental cache in place (zero O(N) array copies)
+        // Update incremental cache in place with exact 1:1 rawToMainLen + unsafeSplitRaw alignment
         cache.rawRef = rawLines;
         cache.rawLen = rawLines.length;
         cache.rawSeq = curSeq;
@@ -12428,7 +12464,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         cache.dockStartRaw = r0 + tailMainRaw.length;
         cache.rawToMainLen.length = r0;
         for (let i = 0; i < tailMap.length; i++) cache.rawToMainLen.push(tailMap[i]);
-        cache.rawToMainLen.push(prefixMainLen + tailNorm.length);
+        const nextUnsafe = new Uint8Array(r0 + tailUnsafe.length);
+        if (cache.unsafeSplitRaw && r0 > 0) {
+          nextUnsafe.set(cache.unsafeSplitRaw.subarray(0, Math.min(r0, cache.unsafeSplitRaw.length)));
+        }
+        nextUnsafe.set(tailUnsafe, r0);
+        cache.unsafeSplitRaw = nextUnsafe;
         if (mainDiffered) {
           cache.mainLines.length = prefixMainLen;
           for (let i = 0; i < tailNorm.length; i++) cache.mainLines.push(tailNorm[i]);
@@ -25235,7 +25276,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     if (id === 'lbOpenLocal' && ui.lbMeta) {
       try {
-        if (ui.lbMeta.localPath) await callBackend('openLocalFile', { path: ui.lbMeta.localPath });
+        if (ui.lbMeta.localPath) await callBackend('openLocalFile', { path: ui.lbMeta.localPath, taskId: ui.lbMeta.taskId || ui.selectedId || '' });
         else if (ui.lbMeta.taskId && ui.lbMeta.mediaId) await callBackend('openSourceMedia', buildSourceMediaPayload(ui.lbMeta.taskId, ui.lbMeta.mediaId));
       } catch (err) { toast('打开失败：' + (err?.message || err)); }
       return;

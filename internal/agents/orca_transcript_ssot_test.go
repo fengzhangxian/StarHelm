@@ -726,6 +726,42 @@ func TestClaudeCodeBootSplashPastedBoxAndCollapsedToolStripped(t *testing.T) {
 	}
 }
 
+func TestOrcaSSOTStripsANSIFromUnflushedDeltaAndFastLaneSkipsStalePTYBody(t *testing.T) {
+	mainStr := preformatOrcaTranscriptMain([]string{
+		"> 确认模型融合标准",
+		"已完成第一轮分析。",
+	})
+	liveWithANSI := strings.Join([]string{
+		"> 确认模型融合标准",
+		"已完成第一轮分析。",
+		"\x1b[1;36m### 最新进展\x1b[0m",
+		"\x1b[32m- 1. 统一三维模型坐标原点与尺寸标定规范\x1b[0m",
+		"⠋ 正在写入报告… 2s",
+		"? for shortcuts   auto · gemini-4-neon-high · high",
+	}, "\n")
+
+	// 1. Live composition preserves unflushed body lines WITHOUT raw ANSI SGR codes so UI renders
+	//    consistent rich Markdown/lists instead of flipping between raw ANSI and Markdown!
+	full, _, _ := composePreformattedTranscriptWithLiveDockParts(mainStr, liveWithANSI)
+	if !strings.Contains(full, "统一三维模型坐标原点与尺寸标定规范") {
+		t.Fatalf("expected unflushed live line preserved, got:\n%s", full)
+	}
+	if strings.Contains(full, "\x1b[1;36m") || strings.Contains(full, "\x1b[32m") {
+		t.Fatalf("expected cosmetic ANSI SGR codes stripped from unflushedDelta, got:\n%q", full)
+	}
+
+	// 2. Fast-lane composition (dockOnlyFromStaleFrame=true) MUST NOT overlay stale PTY body lines
+	//    on top of freshly flushed JSONL mainStr, while preserving live spinner & footer dock!
+	fastFull, fastDock, _, _ := composePreformattedTranscriptWithLiveDockPartsCore(mainStr, liveWithANSI, nil, true)
+	if strings.Contains(fastFull, "统一三维模型坐标原点与尺寸标定规范") {
+		t.Fatalf("expected fast-lane stale PTY prose skipped, got:\n%s", fastFull)
+	}
+	if !strings.Contains(fastFull, "正在写入报告") || !strings.Contains(fastDock, "gemini-4-neon-high") {
+		t.Fatalf("expected fast-lane to preserve live spinner & dock, got full=%q dock=%q", fastFull, fastDock)
+	}
+}
+
+
 
 
 

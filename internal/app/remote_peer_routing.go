@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"mime"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -2596,6 +2597,55 @@ func (s *Service) cacheRemoteSourceMediaFromResp(ctx context.Context, taskID, me
 	return localPath, name, nil
 }
 
+// canonicalRemoteFileCacheKey produces a stable path key for remote_cache filenames so that
+// repeated clicks on the same remote file (even when formatted differently across agent turns,
+// e.g. D:\a\b.html vs D:/a/b.html vs file:///D:/a/b.html vs relative b.html) ALWAYS map to the
+// exact same local file path and overwrite in place when the agent modifies the file.
+func canonicalRemoteFileCacheKey(remoteLocalPath, origPath string) string {
+	raw := strings.TrimSpace(remoteLocalPath)
+	if raw == "" {
+		raw = strings.TrimSpace(origPath)
+	}
+	if cleaned := cleanLocalFileRef(raw); cleaned != "" {
+		raw = cleaned
+	}
+	raw = strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
+	if raw == "" {
+		return ""
+	}
+	// Preserve Windows drive root cleanly when running path.Clean (e.g. D:/a/b -> d:/a/b).
+	if len(raw) >= 2 && ((raw[0] >= 'A' && raw[0] <= 'Z') || (raw[0] >= 'a' && raw[0] <= 'z')) && raw[1] == ':' {
+		drive := strings.ToLower(raw[:2])
+		rest := raw[2:]
+		if rest == "" {
+			return drive + "/"
+		}
+		if !strings.HasPrefix(rest, "/") {
+			rest = "/" + rest
+		}
+		return drive + strings.ToLower(path.Clean(rest))
+	}
+	return path.Clean(raw)
+}
+
+func isPathUnderRootDir(rootDir, targetPath string) bool {
+	rootDir = strings.TrimSpace(rootDir)
+	targetPath = cleanLocalFileRef(targetPath)
+	if rootDir == "" || targetPath == "" || !filepath.IsAbs(targetPath) {
+		return false
+	}
+	absRoot, err1 := filepath.Abs(rootDir)
+	absTarget, err2 := filepath.Abs(targetPath)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	rel, err := filepath.Rel(absRoot, absTarget)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
 // materializeRemoteLocalFile writes a safe non-executable remote previewLocalFile payload into
 // tasks/<taskId>/remote_cache/ so desktop.OpenLocalFile can open it seamlessly on this machine.
 func (s *Service) materializeRemoteLocalFile(ctx context.Context, taskID, origPath string, data any) (string, string, error) {
@@ -2603,9 +2653,14 @@ func (s *Service) materializeRemoteLocalFile(ctx context.Context, taskID, origPa
 	if !ok || mp == nil {
 		return "", "", errors.New("empty peer file response")
 	}
+	remoteLocalPath, _ := mp["localPath"].(string)
 	name, _ := mp["name"].(string)
 	if strings.TrimSpace(name) == "" {
-		name = filepath.Base(strings.TrimSpace(origPath))
+		if strings.TrimSpace(remoteLocalPath) != "" {
+			name = filepath.Base(strings.TrimSpace(remoteLocalPath))
+		} else {
+			name = filepath.Base(strings.TrimSpace(origPath))
+		}
 	}
 	name = sanitizeCacheSegment(filepath.Base(name), "remote_file")
 	name = strings.TrimRight(name, ". ")
@@ -2637,7 +2692,11 @@ func (s *Service) materializeRemoteLocalFile(ctx context.Context, taskID, origPa
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", name, err
 	}
-	sum := sha256.Sum256([]byte(strings.TrimSpace(origPath)))
+	cacheKey := canonicalRemoteFileCacheKey(remoteLocalPath, origPath)
+	if cacheKey == "" {
+		cacheKey = strings.ToLower(name)
+	}
+	sum := sha256.Sum256([]byte(cacheKey))
 	prefix := hex.EncodeToString(sum[:4])
 	localPath := filepath.Join(dir, prefix+"_"+name)
 	if err := os.WriteFile(localPath, rawBytes, 0o644); err != nil {

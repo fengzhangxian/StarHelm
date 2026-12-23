@@ -164,3 +164,46 @@ func TestWave47MaterializeRemoteLocalFileBlocksTrailingDotAndBundles(t *testing.
 		t.Fatalf("unexpected cached file contents: %q err=%v", string(b), rErr)
 	}
 }
+
+func TestMaterializeRemoteLocalFileStableCanonicalPathAcrossEdits(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	svc := NewService(st, nil, nil, nil, true)
+
+	const remoteCanonical = `D:\Work\Reports\oona-tint-融合进展汇报.html`
+	variants := []struct {
+		origPath string
+		content  string
+	}{
+		{`D:\Work\Reports\oona-tint-融合进展汇报.html`, "<html>v1</html>"},
+		{`D:/Work/Reports/oona-tint-融合进展汇报.html`, "<html>v2</html>"},
+		{`d:\work\reports\oona-tint-融合进展汇报.html`, "<html>v3</html>"},
+		{`file:///D:/Work/Reports/oona-tint-融合进展汇报.html`, "<html>v4</html>"},
+		{`oona-tint-融合进展汇报.html`, "<html>v5</html>"},
+	}
+
+	var firstPath string
+	for i, v := range variants {
+		gotPath, _, err := svc.materializeRemoteLocalFile(ctx, "task-stable-1", v.origPath, map[string]any{
+			"name":      "oona-tint-融合进展汇报.html",
+			"localPath": remoteCanonical,
+			"content":   v.content,
+		})
+		if err != nil {
+			t.Fatalf("variant %d (%q) failed: %v", i, v.origPath, err)
+		}
+		if i == 0 {
+			firstPath = gotPath
+		} else if gotPath != firstPath {
+			t.Fatalf("variant %d (%q) produced different local path %q vs %q", i, v.origPath, gotPath, firstPath)
+		}
+		data, rErr := os.ReadFile(gotPath)
+		if rErr != nil || string(data) != v.content {
+			t.Fatalf("variant %d expected overwritten content %q, got %q (err=%v)", i, v.content, string(data), rErr)
+		}
+	}
+}

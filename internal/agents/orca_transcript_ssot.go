@@ -1035,6 +1035,10 @@ func composePreformattedTranscriptWithLiveDockPartsEx(mainStr, liveScreen string
 }
 
 func composePreformattedTranscriptWithLiveDockPartsWithIndex(mainStr, liveScreen string, idx *ssotMainIndex) (fullScreen string, dockStr string, dockOnlySafe bool, diverged bool) {
+	return composePreformattedTranscriptWithLiveDockPartsCore(mainStr, liveScreen, idx, false)
+}
+
+func composePreformattedTranscriptWithLiveDockPartsCore(mainStr, liveScreen string, idx *ssotMainIndex, dockOnlyFromStaleFrame bool) (fullScreen string, dockStr string, dockOnlySafe bool, diverged bool) {
 	if mainStr == "" {
 		return "", "", false, false
 	}
@@ -1057,7 +1061,14 @@ func composePreformattedTranscriptWithLiveDockPartsWithIndex(mainStr, liveScreen
 	}
 	// Preserve any newly streamed / unflushed user input, tool calls, or reply text visible on curMain
 	// that has not yet been written into mainStr (prevents missing turns & mid-stream blank delays!).
-	unflushedDelta, isDiverged := extractUnflushedLiveDeltaWithIndex(mainStr, curMain, len(trailingLive), idx)
+	// When invoked from PeekCachedOrcaTranscriptDelta (25ms JSONL fast-lane), mainStr was JUST updated
+	// from disk while liveScreen is an older cached PTY snapshot; skip stale PTY prose body lines so
+	// they never briefly overlay freshly flushed Markdown and flip-flop formatting!
+	var unflushedDelta []string
+	var isDiverged bool
+	if !dockOnlyFromStaleFrame {
+		unflushedDelta, isDiverged = extractUnflushedLiveDeltaWithIndex(mainStr, curMain, len(trailingLive), idx)
+	}
 	cleanFooter := cleanOrcaSingleFrameFooter(curFooter)
 	if len(unflushedDelta) == 0 && len(trailingLive) == 0 && len(cleanFooter) == 0 {
 		return mainStr, "", true, false
@@ -1065,7 +1076,17 @@ func composePreformattedTranscriptWithLiveDockPartsWithIndex(mainStr, liveScreen
 
 	composedMain := mainStr
 	if len(unflushedDelta) > 0 {
-		if deltaStr := formatOrcaTranscriptScreen(unflushedDelta); deltaStr != "" {
+		// Strip cosmetic ANSI SGR codes from live PTY delta lines so they flow through the exact same
+		// structured Markdown/list/tool-dot/code-pill renderer as JSONL mainStr (zero ANSI↔Markdown format jumps!).
+		plainDelta := make([]string, len(unflushedDelta))
+		for i, ln := range unflushedDelta {
+			if strings.IndexByte(ln, 0x1b) >= 0 {
+				plainDelta[i] = orcaAnsiRe.ReplaceAllString(ln, "")
+			} else {
+				plainDelta[i] = ln
+			}
+		}
+		if deltaStr := formatOrcaTranscriptScreen(plainDelta); deltaStr != "" {
 			composedMain = mainStr + "\n\n" + deltaStr
 		}
 	}
@@ -1576,7 +1597,7 @@ func PeekCachedOrcaTranscriptDelta(ctx context.Context, taskID, termID, resumeCm
 	if mHash == prevHash {
 		return "", "", "", false, false
 	}
-	full, dStr, dSafe, _ := composePreformattedTranscriptWithLiveDockPartsWithIndex(mainStr, lastLiveScreen, mainIdx)
+	full, dStr, dSafe, _ := composePreformattedTranscriptWithLiveDockPartsCore(mainStr, lastLiveScreen, mainIdx, true)
 	return full, mHash, dStr, dSafe, true
 }
 
