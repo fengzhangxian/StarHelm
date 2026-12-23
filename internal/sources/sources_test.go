@@ -1085,6 +1085,112 @@ func TestDingTalkMediaOwnerExtractionAndIndex(t *testing.T) {
 	}
 }
 
+func TestDingTalkChatRecordForwardedExpansion(t *testing.T) {
+	docURL := "https://alidocs.dingtalk.com/i/nodes/NZQYprEoWoeG1yjGT5bYA40QJ1waOeDk?corpId=ding70528ab867da334c35c2f4657eb6378f"
+	rawChatRecord := map[string]any{
+		"conversationId": "cidOuterDM==",
+		"createTime":     "2026-12-23 16:56:40",
+		"messageId":      "msgFwdOuter==",
+		"messageType":    "chatRecord",
+		"sender":         "梁子实（nelson）",
+		"senderId":       "u_nelson",
+		"text":           "张新锋与梁子实（nelson）的聊天记录\n梁子实（nelson）:[消息]\n梁子实（nelson）:了解细节而已",
+		"forwarded": []any{
+			map[string]any{
+				"conversationId": "cidInnerDM==",
+				"createTime":     "2026-12-23 09:58:18",
+				"messageId":      "msgInnerImg==",
+				"messageType":    "richText",
+				"sender":         "梁子实（nelson）",
+				"text":           "[图片消息](mediaId=@lQLPFwdImg1)顺便问一下 这个后来确认是以什么方式确认的",
+				"resourceRefs": []any{
+					map[string]any{
+						"resourceId":     "@lQLPFwdImg1",
+						"resourceIdType": "mediaId",
+						"download": map[string]any{
+							"arguments": map[string]any{
+								"message-id":  "msgInnerImg==",
+								"resource-id": "@lQLPFwdImg1",
+								"type":        "mediaId",
+							},
+						},
+					},
+				},
+			},
+			map[string]any{
+				"conversationId": "cidInnerDM==",
+				"createTime":     "2026-12-23 16:48:29",
+				"messageId":      "msgInnerDoc==",
+				"messageType":    "interactiveCard",
+				"sender":         "张新锋",
+				"text":           "OONA-相似款推荐连刷-算法、接口与运维说明\n创建者：张新锋\n![image](https://img.alicdn.com/imgextra/i4/O1CN016ONypJoATGD0C5Gi_!!6000000006787-2-tps-96-96.png)\n[" + docURL + "](" + docURL + ")",
+			},
+			map[string]any{
+				"conversationId": "cidInnerDM==",
+				"createTime":     "2026-12-23 16:51:12",
+				"messageId":      "msgInnerAsk==",
+				"messageType":    "text",
+				"sender":         "梁子实（nelson）",
+				"text":           "POST /api/recsys/feature-sync/backfill 这个是不一样的接口 现在需不需要我调用",
+			},
+		},
+	}
+	meta := ExtractDingTalkEventMeta(rawChatRecord, nil, "")
+	if !meta.IsForwarded || meta.ForwardedCount != 3 {
+		t.Fatalf("expected IsForwarded=true ForwardedCount=3, got isFwd=%v cnt=%d", meta.IsForwarded, meta.ForwardedCount)
+	}
+	if strings.Contains(meta.Text, ":[消息]") {
+		t.Fatalf("expected broken [消息] preview to be replaced by expanded forwarded messages:\n%s", meta.Text)
+	}
+	for _, want := range []string{
+		"[转发聊天记录 · 张新锋与梁子实（nelson）的聊天记录（共 3 条）]",
+		"顺便问一下 这个后来确认是以什么方式确认的",
+		docURL,
+		"POST /api/recsys/feature-sync/backfill",
+	} {
+		if !strings.Contains(meta.Text, want) {
+			t.Fatalf("expanded forwarded text missing %q:\n%s", want, meta.Text)
+		}
+	}
+	if meta.MediaOwners["@lQLPFwdImg1"] != "msgInnerImg==" {
+		t.Fatalf("expected MediaOwners to retain inner owning messageId msgInnerImg==, got %+v", meta.MediaOwners)
+	}
+
+	// Verify AI triage prompt & task body preserve forwarded content beyond 360-rune legacy cap.
+	trigger := DingTalkEventMeta{
+		MsgID:     "msgTrigger==",
+		CID:       "cidOuterDM==",
+		ConvName:  "梁子实（nelson）",
+		Sender:    "梁子实（nelson）",
+		CreatedAt: "2026-12-23 16:56:55",
+		Text:      "这个需求今天下午才拿到完整的文档",
+	}
+	prompt := BuildDingTalkTriagePrompt(DingTalkTriageInput{
+		EventKind:   "dm",
+		Meta:        trigger,
+		ContextMsgs: []DingTalkEventMeta{meta, trigger},
+	})
+	if !strings.Contains(prompt, "POST /api/recsys/feature-sync/backfill") || !strings.Contains(prompt, docURL) {
+		t.Fatalf("expected triage prompt to retain full forwarded chat content & doc URL:\n%s", prompt)
+	}
+	body := FormatDingTalkTaskBodyWithContext(trigger, DingTalkTriageDecision{
+		TodoSummary: "确认特征同步接口方案",
+	}, []DingTalkEventMeta{meta})
+	if !strings.Contains(body, "POST /api/recsys/feature-sync/backfill") || !strings.Contains(body, docURL) {
+		t.Fatalf("expected task body context to retain full forwarded chat content & doc URL:\n%s", body)
+	}
+	parsed := ParseDingTalkFromDida("需求分析", "确认特征同步接口方案", body, []string{"钉钉待办"}, nil)
+	ctxVal := ""
+	for _, f := range parsed.Fields {
+		if f.Key == "上下文" {
+			ctxVal = f.Value
+		}
+	}
+	if !strings.Contains(ctxVal, "POST /api/recsys/feature-sync/backfill") || !strings.Contains(ctxVal, "顺便问一下") {
+		t.Fatalf("expected parsed 上下文 field to keep expanded forwarded lines cleanly, got:\n%s", ctxVal)
+	}
+}
+
 func TestSyncerNoOpSyncPreservesUpdatedAt(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(t.TempDir())

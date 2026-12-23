@@ -1602,6 +1602,8 @@ func coalesceDingTalkBurstEvents(items []dingTalkQueuedEvent) []dingTalkQueuedEv
 					}
 				}
 				prev.meta.IsFileOrMedia = prev.meta.IsFileOrMedia || it.meta.IsFileOrMedia
+				prev.meta.IsForwarded = prev.meta.IsForwarded || it.meta.IsForwarded
+				prev.meta.ForwardedCount += it.meta.ForwardedCount
 				prev.meta.IsAtAll = prev.meta.IsAtAll || it.meta.IsAtAll
 				prev.meta.IsReply = prev.meta.IsReply || it.meta.IsReply
 				if strings.TrimSpace(prev.meta.QuotedText) == "" && strings.TrimSpace(it.meta.QuotedText) != "" {

@@ -59,10 +59,12 @@ type DingTalkEventMeta struct {
 	IsBot         bool
 	IsSelf        bool
 	IsReply       bool
-	IsAtAll       bool
-	IsFileOrMedia bool
-	MediaOwners   map[string]string // resourceId -> true owning messageId (from resourceRefs.download.arguments.message-id or burst source msg)
-	MergedMsgIDs  []string          // earlier message IDs already coalesced into Text so context burst never repeats them
+	IsAtAll        bool
+	IsFileOrMedia  bool
+	IsForwarded    bool              // true when message is a DingTalk merged/forwarded chatRecord with expanded inner messages
+	ForwardedCount int               // number of inner messages expanded from `forwarded`
+	MediaOwners    map[string]string // resourceId -> true owning messageId (from resourceRefs.download.arguments.message-id or burst source msg)
+	MergedMsgIDs   []string          // earlier message IDs already coalesced into Text so context burst never repeats them
 }
 
 // DingTalkTriageInput is passed to a StarHelm local AI agent to decide whether a DingTalk event
@@ -790,6 +792,40 @@ func ExtractDingTalkEventMeta(ev map[string]any, selfAliases []string, selfOpenI
 			addSynthToken(fallbackStr(strAny(d["fileName"], d["name"]), lbl), "mediaId", mid)
 		}
 	}
+	// Extract merged/forwarded chat history (`forwarded: [...]`) when present on DingTalk `chatRecord` messages.
+	// DingTalk's outer `text` on `chatRecord` is only a 4-line collapsed preview that replaces richText/media
+	// with `[消息]` and truncates all later messages; expanding `forwarded` recovers the full thread, doc links,
+	// and inner media owners cleanly.
+	var forwardedItems []any
+	for _, d := range scopes {
+		if d == nil {
+			continue
+		}
+		for _, fk := range []string{"forwarded", "forwardedMessages", "combineMessages"} {
+			if arr, ok := d[fk].([]any); ok && len(arr) > 0 {
+				forwardedItems = arr
+				break
+			}
+		}
+		if len(forwardedItems) > 0 {
+			break
+		}
+	}
+
+	isForwarded := false
+	forwardedCount := 0
+	if len(forwardedItems) > 0 {
+		expanded, cnt, fwdHasMedia := expandDingTalkForwardedMessages(forwardedItems, text, 0, recordOwner, addSynthToken)
+		if expanded != "" && cnt > 0 {
+			text = expanded
+			isForwarded = true
+			forwardedCount = cnt
+			if fwdHasMedia {
+				hasResourceRefs = true
+			}
+		}
+	}
+
 	existingCanon := map[string]bool{}
 	for _, er := range ExtractDingTalkMediaRefs(text) {
 		if ck := CanonicalDingTalkMediaKey(er.ResourceID); ck != "" {
@@ -891,21 +927,270 @@ func ExtractDingTalkEventMeta(ev map[string]any, selfAliases []string, selfOpenI
 		mediaOwners = nil
 	}
 	return DingTalkEventMeta{
-		MsgID:         msgID,
-		CID:           cid,
-		ConvName:      convName,
-		Sender:        sender,
-		SenderID:      senderID,
-		Text:          text,
-		QuotedText:    quotedText,
-		CreatedAt:     created,
-		IsBot:         isBot,
-		IsSelf:        isSelf,
-		IsReply:       isReply,
-		IsAtAll:       isAtAll,
-		IsFileOrMedia: isFileOrMedia,
-		MediaOwners:   mediaOwners,
+		MsgID:          msgID,
+		CID:            cid,
+		ConvName:       convName,
+		Sender:         sender,
+		SenderID:       senderID,
+		Text:           text,
+		QuotedText:     quotedText,
+		CreatedAt:      created,
+		IsBot:          isBot,
+		IsSelf:         isSelf,
+		IsReply:        isReply,
+		IsAtAll:        isAtAll,
+		IsFileOrMedia:  isFileOrMedia,
+		IsForwarded:    isForwarded,
+		ForwardedCount: forwardedCount,
+		MediaOwners:    mediaOwners,
 	}
+}
+
+func extractShortDingTalkClock(rawTime string) string {
+	s := strings.TrimSpace(rawTime)
+	if s == "" {
+		return ""
+	}
+	if t, ok := ParseDingTalkTime(s); ok {
+		return t.Local().Format("15:04")
+	}
+	if idx := strings.IndexByte(s, ' '); idx > 0 && len(s) >= idx+6 {
+		return s[idx+1 : idx+6]
+	}
+	return ""
+}
+
+func expandDingTalkForwardedMessages(
+	items []any,
+	outerPreview string,
+	depth int,
+	recordOwner func(rid, ownerMID string),
+	addSynthToken func(label, idType, rid string),
+) (string, int, bool) {
+	if len(items) == 0 || depth > 2 {
+		return "", 0, false
+	}
+	headerTitle := ""
+	if p := strings.TrimSpace(outerPreview); p != "" {
+		firstLine := strings.TrimSpace(strings.Split(strings.ReplaceAll(p, "\r\n", "\n"), "\n")[0])
+		if firstLine != "" && len([]rune(firstLine)) <= 64 && !strings.Contains(firstLine, ":[消息]") && !strings.Contains(firstLine, "：[消息]") {
+			headerTitle = firstLine
+		}
+	}
+
+	var lines []string
+	count := 0
+	hasMedia := false
+	indent := strings.Repeat("  ", depth)
+	for _, rawItem := range items {
+		fm := asMap(rawItem)
+		if fm == nil {
+			continue
+		}
+		fMsgID := strings.TrimSpace(strAny(fm["messageId"], fm["openMessageId"], fm["msgId"], fm["id"]))
+		fSender := fallbackStr(strings.TrimSpace(strAny(fm["sender"], fm["senderName"], fm["senderNick"], fm["nick"])), "同事")
+		fClock := extractShortDingTalkClock(strAny(fm["createTime"], fm["createdAt"], fm["sendTime"], fm["timestamp"]))
+		fText := strings.TrimSpace(strAny(fm["text"], fm["content"]))
+
+		// Record inner resourceRefs and synthesize any missing media/file tokens inline on this forwarded item.
+		var itemTokens []string
+		if refs, ok := fm["resourceRefs"].([]any); ok && len(refs) > 0 {
+			hasMedia = true
+			for _, r := range refs {
+				rm := asMap(r)
+				if rm == nil {
+					continue
+				}
+				rid := strings.TrimSpace(strAny(rm["resourceId"], rm["id"], rm["mediaId"], rm["fileId"]))
+				if rid == "" {
+					continue
+				}
+				rType := strings.TrimSpace(strAny(rm["resourceIdType"], rm["type"]))
+				if rType != "fileId" && rType != "mediaId" {
+					if strAny(rm["fileId"]) != "" || strings.EqualFold(rType, "file") {
+						rType = "fileId"
+					} else {
+						rType = "mediaId"
+					}
+				}
+				ownerMID := fMsgID
+				if dl := asMap(rm["download"]); dl != nil {
+					if argsMap := asMap(dl["arguments"]); argsMap != nil {
+						if m := strings.TrimSpace(strAny(argsMap["message-id"], argsMap["messageId"])); m != "" {
+							ownerMID = m
+						}
+					}
+				}
+				if recordOwner != nil {
+					recordOwner(rid, ownerMID)
+				}
+				lbl := strings.TrimSpace(strAny(rm["fileName"], rm["name"], rm["title"]))
+				if lbl == "" {
+					kindHint := strings.ToLower(strAny(rm["kind"], rm["mediaType"], rm["type"]))
+					switch {
+					case strings.Contains(kindHint, "video"):
+						lbl = "视频消息"
+					case strings.Contains(kindHint, "audio") || strings.Contains(kindHint, "voice"):
+						lbl = "语音消息"
+					case rType == "fileId" || strings.Contains(kindHint, "file"):
+						lbl = "文件消息"
+					default:
+						lbl = "图片消息"
+					}
+				}
+				tok := fmt.Sprintf("[%s](%s=%s)", lbl, rType, rid)
+				if !strings.Contains(fText, rid) {
+					itemTokens = append(itemTokens, tok)
+				}
+				if addSynthToken != nil {
+					addSynthToken(lbl, rType, rid)
+				}
+			}
+		}
+
+		// Handle nested forwarded chat records inside a forwarded record.
+		if nested, ok := fm["forwarded"].([]any); ok && len(nested) > 0 && depth < 2 {
+			subExpanded, subCnt, subMedia := expandDingTalkForwardedMessages(nested, fText, depth+1, recordOwner, addSynthToken)
+			if subExpanded != "" && subCnt > 0 {
+				if subMedia {
+					hasMedia = true
+				}
+				count++
+				timePrefix := ""
+				if fClock != "" {
+					timePrefix = "[" + fClock + "] "
+				}
+				lines = append(lines, fmt.Sprintf("%s- %s%s: %s", indent, timePrefix, fSender, subExpanded))
+				continue
+			}
+		}
+
+		body := CleanDingTalkTextLinks(fText)
+		if body == "" {
+			body = strings.TrimSpace(fText)
+		}
+		if len(itemTokens) > 0 {
+			if body == "" {
+				body = strings.Join(itemTokens, " ")
+			} else {
+				body = body + " " + strings.Join(itemTokens, " ")
+			}
+		}
+		if qm := asMap(fm["quotedMessage"]); qm != nil {
+			qBody := strings.TrimSpace(CleanDingTalkTextLinks(strAny(qm["text"], qm["content"])))
+			if qBody != "" && qBody != "消息已撤回" {
+				qSender := strings.TrimSpace(strAny(qm["sender"], qm["senderName"], qm["senderNick"]))
+				if qSender != "" {
+					body = fmt.Sprintf("[引用 %s: %s] %s", qSender, truncate(qBody, 60), body)
+				} else {
+					body = fmt.Sprintf("[引用: %s] %s", truncate(qBody, 60), body)
+				}
+			}
+		}
+		body = strings.TrimSpace(body)
+		if body == "" {
+			continue
+		}
+		if len(ExtractDingTalkMediaRefs(body)) > 0 {
+			hasMedia = true
+		}
+		// Keep multi-line forwarded items compact and readable under one bullet without breaking parser headers.
+		bodyLines := strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n")
+		compactParts := make([]string, 0, len(bodyLines))
+		for _, bl := range bodyLines {
+			if bt := strings.TrimSpace(bl); bt != "" {
+				compactParts = append(compactParts, bt)
+			}
+		}
+		joinedBody := strings.Join(compactParts, " / ")
+		timePrefix := ""
+		if fClock != "" {
+			timePrefix = "[" + fClock + "] "
+		}
+		// Use ASCII ": " (not full-width "：") so dingCtxEntryHeadRe keeps the entire forwarded record grouped together.
+		lines = append(lines, fmt.Sprintf("%s- %s%s: %s", indent, timePrefix, fSender, joinedBody))
+		count++
+	}
+	if count == 0 {
+		return "", 0, false
+	}
+	head := fmt.Sprintf("[转发聊天记录（共 %d 条）]", count)
+	if headerTitle != "" {
+		head = fmt.Sprintf("[转发聊天记录 · %s（共 %d 条）]", headerTitle, count)
+	}
+	return head + "\n" + strings.Join(lines, "\n"), count, hasMedia
+}
+
+// truncateForwardedPreservingEnds trims long forwarded chat records by preserving the opening header/context (~45%)
+// and the concluding messages/questions (~55%), while rescuing any media/file tokens or HTTP URLs from the middle.
+func truncateForwardedPreservingEnds(s string, maxRunes int) string {
+	s = strings.TrimSpace(s)
+	rs := []rune(s)
+	if maxRunes <= 0 || len(rs) <= maxRunes {
+		return s
+	}
+	marker := "\n…（中间省略部分转发消息）…\n"
+	budget := maxRunes - len([]rune(marker))
+	if budget < 200 {
+		return truncatePreservingTokens(s, maxRunes)
+	}
+	headBudget := (budget * 45) / 100
+	tailBudget := budget - headBudget
+
+	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+	var headLines, tailLines []string
+	headLen := 0
+	headIdx := 0
+	for i, ln := range lines {
+		lnLen := len([]rune(ln)) + 1
+		if headLen+lnLen > headBudget && i > 0 {
+			break
+		}
+		headLines = append(headLines, ln)
+		headLen += lnLen
+		headIdx = i + 1
+	}
+	tailLen := 0
+	tailStart := len(lines)
+	for i := len(lines) - 1; i >= headIdx; i-- {
+		lnLen := len([]rune(lines[i])) + 1
+		if tailLen+lnLen > tailBudget && len(tailLines) > 0 {
+			break
+		}
+		tailLines = append(tailLines, lines[i])
+		tailLen += lnLen
+		tailStart = i
+	}
+	// Reverse tailLines back to chronological order
+	for i, j := 0, len(tailLines)-1; i < j; i, j = i+1, j-1 {
+		tailLines[i], tailLines[j] = tailLines[j], tailLines[i]
+	}
+	if headIdx >= tailStart {
+		return truncatePreservingTokens(s, maxRunes)
+	}
+	out := strings.Join(headLines, "\n") + marker + strings.Join(tailLines, "\n")
+
+	// Rescue any omitted media/file tokens or actionable HTTP URLs from the skipped middle lines.
+	middle := strings.Join(lines[headIdx:tailStart], "\n")
+	var rescued []string
+	seenURL := map[string]bool{}
+	for _, ref := range ExtractDingTalkMediaRefs(middle) {
+		if !strings.Contains(out, ref.ResourceID) {
+			rescued = append(rescued, fmt.Sprintf("[%s](%s=%s)", fallbackStr(ref.Label, "附件消息"), ref.IDType, ref.ResourceID))
+		}
+	}
+	for _, rawURL := range dtHTTPURLRe.FindAllString(middle, -1) {
+		u := strings.TrimRight(rawURL, ".,;。，；)")
+		if u == "" || seenURL[u] || strings.Contains(out, u) {
+			continue
+		}
+		seenURL[u] = true
+		rescued = append(rescued, u)
+	}
+	if len(rescued) > 0 {
+		out += "\n" + strings.Join(rescued, "\n")
+	}
+	return out
 }
 
 func isDingTalkIgnored(meta DingTalkEventMeta, cfg domain.AppSettings, exemptWatchGroup bool) bool {
@@ -1435,8 +1720,16 @@ func BuildDingTalkTriagePrompt(in DingTalkTriageInput) string {
 		b.WriteString("【本人称呼】" + strings.Join(in.SelfAliases, " / ") + "\n")
 	}
 	b.WriteString("【触发类型】" + in.EventKind + "\n")
+	trigLimit := 800
+	if in.Meta.IsForwarded || strings.Contains(in.Meta.Text, "[转发聊天记录") {
+		trigLimit = 2800
+	}
+	trigContent := truncatePreservingTokens(in.Meta.Text, trigLimit)
+	if trigLimit > 800 {
+		trigContent = truncateForwardedPreservingEnds(in.Meta.Text, trigLimit)
+	}
 	b.WriteString(fmt.Sprintf("【触发消息】会话=%s (cid=%s) | 发送人=%s (isSelf=%v, isAtAll=%v) | 时间=%s | msgId=%s\n内容：%s\n",
-		fallbackStr(in.Meta.ConvName, "单聊"), in.Meta.CID, fallbackStr(in.Meta.Sender, "未知"), in.Meta.IsSelf, in.Meta.IsAtAll, in.Meta.CreatedAt, in.Meta.MsgID, truncatePreservingTokens(in.Meta.Text, 800)))
+		fallbackStr(in.Meta.ConvName, "单聊"), in.Meta.CID, fallbackStr(in.Meta.Sender, "未知"), in.Meta.IsSelf, in.Meta.IsAtAll, in.Meta.CreatedAt, in.Meta.MsgID, trigContent))
 	if msgTime, ok := ParseDingTalkTime(in.Meta.CreatedAt); ok {
 		refNow := time.Now()
 		if age := refNow.Sub(msgTime); age >= 6*time.Hour {
@@ -1475,7 +1768,12 @@ func BuildDingTalkTriagePrompt(in DingTalkTriageInput) string {
 			if (in.Meta.MsgID != "" && cm.MsgID == in.Meta.MsgID) || sliceContainsStr(in.Meta.MergedMsgIDs, cm.MsgID) {
 				trigTag = " [触发消息]"
 			}
-			b.WriteString(fmt.Sprintf("- [C%d | %s] %s%s%s: %s\n", idx+1, cm.CreatedAt, fallbackStr(cm.Sender, "?"), selfTag, trigTag, truncate(CleanDingTalkTextLinks(cm.Text), 360)))
+			cleanedCtx := CleanDingTalkTextLinks(cm.Text)
+			renderedCtx := truncate(cleanedCtx, 360)
+			if cm.IsForwarded || strings.Contains(cleanedCtx, "[转发聊天记录") {
+				renderedCtx = truncateForwardedPreservingEnds(cleanedCtx, 2400)
+			}
+			b.WriteString(fmt.Sprintf("- [C%d | %s] %s%s%s: %s\n", idx+1, cm.CreatedAt, fallbackStr(cm.Sender, "?"), selfTag, trigTag, renderedCtx))
 		}
 	}
 
@@ -2388,7 +2686,14 @@ func FormatDingTalkTaskBodyWithContext(meta DingTalkEventMeta, dec DingTalkTriag
 	}
 
 	b.WriteString("\n原话\n")
-	origQuote := truncatePreservingTokens(rawText, 1200)
+	origLimit := 1200
+	origQuote := ""
+	if meta.IsForwarded || strings.Contains(rawText, "[转发聊天记录") {
+		origLimit = 2800
+		origQuote = truncateForwardedPreservingEnds(rawText, origLimit)
+	} else {
+		origQuote = truncatePreservingTokens(rawText, origLimit)
+	}
 	emittedMediaCanon := map[string]bool{}
 	for _, ref := range ExtractDingTalkMediaRefs(origQuote) {
 		if ck := CanonicalDingTalkMediaKey(ref.ResourceID); ck != "" {
@@ -2438,8 +2743,14 @@ func FormatDingTalkTaskBodyWithContext(meta DingTalkEventMeta, dec DingTalkTriag
 		if cleanBm == "" {
 			continue
 		}
-		line := fmt.Sprintf("%s：%s", fallbackStr(bm.Sender, "同事"), truncatePreservingTokens(cleanBm, 360))
-		// Rescue any media/file tokens from burst message if truncated
+		var formattedBm string
+		if bm.IsForwarded || strings.Contains(cleanBm, "[转发聊天记录") {
+			formattedBm = truncateForwardedPreservingEnds(cleanBm, 2400)
+		} else {
+			formattedBm = truncatePreservingTokens(cleanBm, 360)
+		}
+		line := fmt.Sprintf("%s：%s", fallbackStr(bm.Sender, "同事"), formattedBm)
+		// Rescue any media/file tokens or actionable HTTP URLs from burst message if truncated
 		for _, ref := range ExtractDingTalkMediaRefs(cleanBm) {
 			ck := CanonicalDingTalkMediaKey(ref.ResourceID)
 			if ck != "" {
@@ -2447,6 +2758,14 @@ func FormatDingTalkTaskBodyWithContext(meta DingTalkEventMeta, dec DingTalkTriag
 			}
 			if !strings.Contains(line, ref.ResourceID) {
 				line += fmt.Sprintf(" [%s](%s=%s)", fallbackStr(ref.Label, "附件消息"), ref.IDType, ref.ResourceID)
+			}
+		}
+		if bm.IsForwarded || strings.Contains(cleanBm, "[转发聊天记录") {
+			for _, rawURL := range dtHTTPURLRe.FindAllString(cleanBm, -1) {
+				u := strings.TrimRight(rawURL, ".,;。，；)")
+				if u != "" && !strings.Contains(line, u) && !strings.Contains(origQuote, u) {
+					line += "\n" + u
+				}
 			}
 		}
 		ctxLines = append(ctxLines, line)
