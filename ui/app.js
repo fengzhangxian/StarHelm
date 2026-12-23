@@ -27056,9 +27056,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const isLinkedDeployWithPending = tObj?.release?.deployMode === 'deploy' &&
         Array.isArray(tObj.release.sourceTaskIds) &&
         tObj.release.sourceTaskIds.some(sid => (ui.snap?.tasks || []).some(x => x.id === sid && x.release?.stage === 'pending_prod'));
-      // Batch task OR linked deploy task with remaining pending_prod sources: open confirmation modal so user picks completed subtasks / shipped source release items!
-      if ((tObj && Array.isArray(tObj.subtasks) && tObj.subtasks.length > 0) || isLinkedDeployWithPending) {
-        openCloseTaskModal(tObj, { mode: 'accept', writeback: wb, note: note || cleanLegacyWritebackText(tObj.wb || ''), releaseStage: selRelVal });
+      // Single Yunxiao writeback, batch task, OR linked deploy task with remaining pending_prod sources:
+      // always open confirmation modal so user can verify/choose target Yunxiao status, edit or AI-generate
+      // writeback comment, and confirm release stage before submitting!
+      const isYunxiaoWriteback = Boolean(wb && tObj?.source === 'yunxiao');
+      if (isYunxiaoWriteback || (tObj && Array.isArray(tObj.subtasks) && tObj.subtasks.length > 0) || isLinkedDeployWithPending) {
+        const draftStatusId = wb ? ($('#rvTargetStatus')?.value || ui.drafts['rvst:' + tid] || '') : '';
+        openCloseTaskModal(tObj, {
+          mode: 'accept',
+          writeback: wb,
+          note: note || cleanLegacyWritebackText(tObj.wb || ''),
+          releaseStage: selRelVal,
+          statusId: draftStatusId,
+        });
         return;
       }
       await runGuardedAction('lifecycle:' + tid, acc, async () => {
@@ -34938,13 +34948,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return cat === 'bug' || cat.includes('缺陷') || hay.includes('缺陷') || /\bbug\b/.test(hay);
   }
 
-  function populateCloseStatusOptions(t, statuses) {
+  function populateCloseStatusOptions(t, statuses, preferredStatusId = '') {
     const sel = $('#ctTargetStatus');
     if (!sel) return;
     const isYunxiao = t.source === 'yunxiao';
     const isBug = isYunxiao && isYunxiaoDefectTask(t);
     const list = (statuses || []).length ? statuses : (isYunxiao ? (isBug ? [
       { id: '29', name: '已修复', final: true },
+      { id: '100014', name: '已完成', final: true },
       { id: '31', name: '暂不修复', final: true },
       { id: 'c54528171a62883a109da85d19', name: '无需修复', final: true },
       { id: 'a3b8a981c6846aaba83c05fb', name: '无法重现', final: true },
@@ -34959,7 +34970,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     ]);
     const curId = String(t.sourceStatusId || '').trim();
     const curName = String(t.sourceStatus || '').trim();
-    const defaultId = isYunxiao ? pickSmartYunxiaoStatusId(t, list) : 'completed';
+    const prefId = String(preferredStatusId || '').trim();
+    const hasPref = Boolean(prefId && list.some(s => s.id === prefId));
+    const defaultId = hasPref ? prefId : (isYunxiao ? pickSmartYunxiaoStatusId(t, list) : 'completed');
     sel.innerHTML = list.map(s => {
       const isCur = isYunxiao && ((curId && s.id === curId) || (curName && s.name === curName));
       const label = isYunxiao
@@ -34992,7 +35005,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const btn = $('#confirmCloseTask');
     if (btn) {
       btn.textContent = isYunxiao
-        ? (syncOn ? '确认流转并完结' : '仅本地标记完成')
+        ? (syncOn ? (ui.closeTaskMode === 'accept' ? '验收并回写' : '确认流转并完结') : '仅本地标记完成')
         : (syncOn ? '确认同步完成' : '确认完成');
     }
   }
@@ -35275,7 +35288,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     $('#ctTitle').textContent = isBatch
       ? (ui.closeTaskMode === 'accept' ? `验收批处理任务（含 ${t.subtasks.length} 个子项）` : `完成批处理任务（含 ${t.subtasks.length} 个子项）`)
       : isYunxiao
-        ? '流转云效状态 / 完结任务'
+        ? (ui.closeTaskMode === 'accept' ? '验收并回写云效' : '流转云效状态 / 完结任务')
         : isDidaBacked
           ? '完成滴答清单任务'
           : isPureDingTalk
@@ -35368,7 +35381,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     };
     if ((!isBatch && isYunxiao) || (isBatch && batchYunxiaoSubs.length === 1 && batchDidaSubs.length === 0 && isYunxiao)) {
       const cached = ui.taskMetaCache[t.id];
-      populateCloseStatusOptions(t, cached?.statuses || []);
+      const preferredStatusId = String(opts.statusId || '').trim();
+      populateCloseStatusOptions(t, cached?.statuses || [], preferredStatusId);
       if (isBatch && stWrapEl) stWrapEl.dataset.batchAllowed = '1';
       if (hintEl) hintEl.textContent = cached?.statuses?.length ? `共 ${cached.statuses.length} 个工作流状态 · 正在核对云效实时状态…` : '正在拉取项目工作流与实时状态…';
       callBackend('fetchTaskMeta', { taskId: t.id, force: true }).then(meta => {
@@ -35378,7 +35392,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (meta?.statuses?.length) {
           const masterSel = $('#ctTargetStatus');
           const prevMaster = masterSel?.value || '';
-          populateCloseStatusOptions(t, meta.statuses);
+          populateCloseStatusOptions(t, meta.statuses, preferredStatusId);
           if (masterSel && prevMaster && [...masterSel.options].some(o => o.value === prevMaster)) masterSel.value = prevMaster;
           if (isBatch) {
             const hostSub = subInfos.find(s => s.id === t.id) || batchYunxiaoSubs[0] || subInfos[0];
