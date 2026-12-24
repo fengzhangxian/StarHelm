@@ -3098,3 +3098,92 @@ func TestYunxiaoSprintsSortedNewestFirstAndDefaultSprintResolved(t *testing.T) {
 		t.Fatalf("expected TODO parent sprint sp_150 kept, got %q", got)
 	}
 }
+
+func TestDingTalkDMSelfReviewCueStrategyA(t *testing.T) {
+	// 1. IsSelfReviewCue precision: matches explicit self review cues, rejects bare acks & negations
+	for _, pos := range []string{"好，我看下", "我看下", "好的 我看看", "收到，我确认下", "ok，先看下", "好，看下", "稍后看下", "我核对一下"} {
+		if !IsSelfReviewCue(pos) {
+			t.Fatalf("expected IsSelfReviewCue(%q)=true", pos)
+		}
+	}
+	for _, neg := range []string{"好", "好的", "收到", "ok", "嗯", "谢谢", "知道了", "不用看了", "看过了", "先不看", "没看下"} {
+		if IsSelfReviewCue(neg) {
+			t.Fatalf("expected IsSelfReviewCue(%q)=false", neg)
+		}
+	}
+
+	// 2. ShouldAcceptDingTalkEventWithOptions admits DM self-review cues even outside 10m recentInbound,
+	// while still rejecting pure acks and non-active group self-replies.
+	cfg := domain.AppSettings{
+		DingTalkWatchDirect:    true,
+		DingTalkWatchGroup:     true,
+		DingTalkWatchSelfReply: true,
+		DingTalkActiveDays:     []int{1, 2, 3, 4, 5, 6, 7},
+		DingTalkStartTime:      "00:00",
+		DingTalkEndTime:        "23:59",
+	}
+	now := time.Date(2026, 12, 24, 9, 59, 34, 0, time.Local)
+	selfReview := DingTalkEventMeta{
+		MsgID:     "msgl9QeNvciBX1QF5KjTfe96Q==",
+		CID:       "cidOwen",
+		ConvName:  "Owen",
+		Sender:    "冯彰显(黄芥子)",
+		Text:      "好，我看下",
+		CreatedAt: "2026-12-24 09:59:34",
+		IsSelf:    true,
+	}
+	if eff, ok := ShouldAcceptDingTalkEventWithOptions("direct", selfReview, cfg, nil, false, now, false); !ok || eff != "self-reply" {
+		t.Fatalf("expected DM self-review cue admitted as self-reply, got eff=%q ok=%v", eff, ok)
+	}
+	bareAck := selfReview
+	bareAck.Text = "收到"
+	if _, ok := ShouldAcceptDingTalkEventWithOptions("direct", bareAck, cfg, nil, false, now, false); ok {
+		t.Fatalf("expected bare ack in DM without active todo to remain rejected")
+	}
+	if _, ok := ShouldAcceptDingTalkEventWithOptions("group", selfReview, cfg, nil, false, now, false); ok {
+		t.Fatalf("expected group self-review cue without active todo/recentInbound to remain rejected")
+	}
+
+	// 3. HasRecentPeerReviewableShare detects Owen's 09:01 doc card + 09:02 follow-up from 58 minutes earlier
+	// and rejects when no reviewable share exists in the recent window.
+	owenDoc := DingTalkEventMeta{
+		MsgID:         "msgIJSWfExmMhXluaLI3OrKCQ==",
+		CID:           "cidOwen",
+		ConvName:      "Owen",
+		Sender:        "Owen",
+		Text:          "OONA 推荐数据简报（2026-12-23）\n创建者：Owen\nhttps://alidocs.dingtalk.com/i/nodes/QG53mjyd80R7k1X7sKy2mMx3V6zbX04v",
+		CreatedAt:     "2026-12-24 09:01:12",
+		IsFileOrMedia: true,
+	}
+	owenNote := DingTalkEventMeta{
+		MsgID:     "msgsi/xqHJKOKKh+lFjtreMzQ==",
+		CID:       "cidOwen",
+		ConvName:  "Owen",
+		Sender:    "Owen",
+		Text:      "优化后P50与P95有一些上涨，进一步优化了一下，准备测试",
+		CreatedAt: "2026-12-24 09:02:13",
+	}
+	ctxMsgs := []DingTalkEventMeta{owenDoc, owenNote, selfReview}
+	okShare, burst := HasRecentPeerReviewableShare(selfReview, ctxMsgs, 6*time.Hour)
+	if !okShare || len(burst) != 2 {
+		t.Fatalf("expected 2-msg peer share burst (doc card + note), got ok=%v len=%d", okShare, len(burst))
+	}
+	if okNoShare, _ := HasRecentPeerReviewableShare(selfReview, []DingTalkEventMeta{owenNote, selfReview}, 6*time.Hour); okNoShare {
+		t.Fatalf("expected plain text without doc/link/media not to qualify as peer reviewable share")
+	}
+
+	// 4. Offline fallback & context burst selection both produce a clean review task carrying the doc link.
+	dec := fallbackDingTalkTriage(DingTalkTriageInput{
+		EventKind:   "self-reply",
+		Meta:        selfReview,
+		ContextMsgs: ctxMsgs,
+	})
+	if dec.Action != "create" || !strings.Contains(dec.Title, "OONA 推荐数据简报") {
+		t.Fatalf("expected fallback create for DM doc review cue, got %+v", dec)
+	}
+	body := FormatDingTalkTaskBody(selfReview, dec, ctxMsgs)
+	if !strings.Contains(body, "https://alidocs.dingtalk.com/i/nodes/QG53mjyd80R7k1X7sKy2mMx3V6zbX04v") ||
+		!strings.Contains(body, "优化后P50与P95有一些上涨") {
+		t.Fatalf("expected formatted task body to include Owen's doc link and explanation, got:\n%s", body)
+	}
+}

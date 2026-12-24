@@ -2514,7 +2514,11 @@ func (w *dingTalkWorker) RunFallbackPoll(ctx context.Context, manual bool) (int,
 					if !cfg.DingTalkWatchSelfReply {
 						continue
 					}
-					reqKind = "self-reply"
+					// Keep "direct" when polling a DM so ShouldAcceptDingTalkEventWithOptions recognizes Strategy A
+					// self-review cues ("好，我看下") in DMs before promoting effKind to "self-reply".
+					if reqKind != "direct" {
+						reqKind = "self-reply"
+					}
 				} else if reqKind == "group" && dtMentionsSelf(m.Text, effAliases) {
 					// Promote @self mentions inside polled groups to at-me so Channel 2C serves as a true hot-backup for 2A.
 					reqKind = "at-me"
@@ -2928,6 +2932,41 @@ func (w *dingTalkWorker) processEventWithAgentOutcome(ctx context.Context, kind 
 		}
 	}
 
+	if strings.TrimSpace(meta.ConvName) == "" && meta.IsSelf {
+		for i := len(ctxMsgs) - 1; i >= 0; i-- {
+			if !ctxMsgs[i].IsSelf && !ctxMsgs[i].IsBot && strings.TrimSpace(ctxMsgs[i].Sender) != "" {
+				meta.ConvName = strings.TrimSpace(ctxMsgs[i].Sender)
+				w.rememberCIDName(meta.CID, meta.ConvName)
+				break
+			}
+		}
+	}
+
+	commitDone := func() {
+		allIDs := make([]string, 0, 1+len(extraMsgIDs))
+		if meta.MsgID != "" {
+			w.dedupMark(meta.MsgID, kind)
+			allIDs = append(allIDs, meta.MsgID)
+		}
+		for _, mid := range extraMsgIDs {
+			if strings.TrimSpace(mid) != "" {
+				w.dedupMark(mid, kind)
+				allIDs = append(allIDs, mid)
+			}
+		}
+		w.persistProcessedMsgIDs(ctx, kind, allIDs...)
+	}
+
+	// Strategy A zero-LLM gate: when a self-reply review cue ("好，我看下") entered triage solely via
+	// the DM review-cue exception (no existing open task in this conversation), require an actual peer
+	// document/link/file/forwarded share within the last 6 hours; otherwise skip immediately without calling AI.
+	if kind == "self-reply" && len(existing) == 0 && sources.IsSelfReviewCue(meta.Text) {
+		if okShare, _ := sources.HasRecentPeerReviewableShare(meta, ctxMsgs, 6*time.Hour); !okShare {
+			commitDone()
+			return false, false
+		}
+	}
+
 	dwsSt, _ := sources.GetCachedDWSStatus(cfg)
 	effAliases := sources.EffectiveDingTalkSelfAliases(cfg, dwsSt)
 	triageImages, cleanupTriageImages := w.downloadTriageImages(ctx, cfg, kind, meta, ctxMsgs)
@@ -2952,21 +2991,6 @@ func (w *dingTalkWorker) processEventWithAgentOutcome(ctx context.Context, kind 
 	sender := meta.Sender
 	if sender == "" {
 		sender = "同事"
-	}
-
-	commitDone := func() {
-		allIDs := make([]string, 0, 1+len(extraMsgIDs))
-		if meta.MsgID != "" {
-			w.dedupMark(meta.MsgID, kind)
-			allIDs = append(allIDs, meta.MsgID)
-		}
-		for _, mid := range extraMsgIDs {
-			if strings.TrimSpace(mid) != "" {
-				w.dedupMark(mid, kind)
-				allIDs = append(allIDs, mid)
-			}
-		}
-		w.persistProcessedMsgIDs(ctx, kind, allIDs...)
 	}
 
 	// Same-topic auto-merge guard (#17): only override an explicit AI "create" decision when an active task
@@ -3190,10 +3214,26 @@ func (w *dingTalkWorker) processEventWithAgentOutcome(ctx context.Context, kind 
 			}
 		}
 
+		taskRequester := sender
+		taskSenderID := strings.TrimSpace(meta.SenderID)
+		if kind == "self-reply" && meta.IsSelf {
+			for _, cm := range selectedCtx {
+				if !cm.IsSelf && !cm.IsBot && strings.TrimSpace(cm.Sender) != "" {
+					taskRequester = strings.TrimSpace(cm.Sender)
+					if strings.TrimSpace(cm.SenderID) != "" {
+						taskSenderID = strings.TrimSpace(cm.SenderID)
+					}
+					if ch == "" || ch == "单聊" {
+						ch = taskRequester
+					}
+					break
+				}
+			}
+		}
 		convType := w.lookupCIDType(meta.CID)
 		if convType == "" {
 			convType = "group"
-			if kind == "dm" || kind == "direct" || kind == "p2p" || ch == "单聊" || strings.EqualFold(ch, sender) {
+			if kind == "dm" || kind == "direct" || kind == "p2p" || ch == "单聊" || strings.EqualFold(ch, taskRequester) {
 				convType = "dm"
 			}
 		}
@@ -3203,10 +3243,10 @@ func (w *dingTalkWorker) processEventWithAgentOutcome(ctx context.Context, kind 
 			ExternalID:       extID,
 			DingTalkAnchor:   extID,
 			DingTalkConvType: convType,
-			DingTalkSenderID: strings.TrimSpace(meta.SenderID),
+			DingTalkSenderID: taskSenderID,
 			SourceLabel:      "钉钉 · " + cat,
 			SourceProject:    cat,
-			SourceRequester:  sender,
+			SourceRequester:  taskRequester,
 			SourceChannel:    ch,
 			SourceCreatedAt:  eventTime.Local().Format("01-02 15:04"),
 			SourceCategory:   cat,
