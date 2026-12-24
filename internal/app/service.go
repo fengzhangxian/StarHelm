@@ -4168,6 +4168,112 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		return map[string]any{"dismissed": cnt, "snapshot": snap}, nil
 
+	case "searchLinkableContexts":
+		var p struct {
+			TaskID string `json:"taskId"`
+			Query  string `json:"query"`
+			Kind   string `json:"kind"` // all | yunxiao | dingtalk
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		items, err := s.sched.SearchLinkableContexts(ctx, p.TaskID, p.Query, p.Kind)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"items": items}, nil
+
+	case "linkContextToTask":
+		var p struct {
+			TaskID  string               `json:"taskId"`
+			Context domain.LinkedContext `json:"context"`
+			Lean    bool                 `json:"lean"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.TaskID) == "" {
+			return nil, errors.New("参数无效")
+		}
+		updated, linked, err := s.sched.LinkContextToTask(ctx, p.TaskID, p.Context)
+		if err != nil {
+			return nil, err
+		}
+		if p.Lean {
+			return map[string]any{"task": updated, "linked": linked, "stateVersion": s.sched.CurrentStateVersion()}, nil
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"task": updated, "linked": linked, "snapshot": snap}, nil
+
+	case "resolveLinkedContext":
+		var p struct {
+			TaskID    string `json:"taskId"`
+			ContextID string `json:"contextId"`
+			Action    string `json:"action"` // confirm | dismiss | unlink
+			Lean      bool   `json:"lean"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.TaskID) == "" || strings.TrimSpace(p.ContextID) == "" {
+			return nil, errors.New("参数无效")
+		}
+		updated, err := s.sched.ResolveLinkedContext(ctx, p.TaskID, p.ContextID, p.Action)
+		if err != nil {
+			return nil, err
+		}
+		if p.Lean {
+			return map[string]any{"task": updated, "stateVersion": s.sched.CurrentStateVersion()}, nil
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"task": updated, "snapshot": snap}, nil
+
+	case "feedLinkedContextToAgent":
+		var p struct {
+			TaskID    string `json:"taskId"`
+			ContextID string `json:"contextId"` // empty = feed all unfed confirmed linked contexts & latest source update
+			Lean      bool   `json:"lean"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.TaskID) == "" {
+			return nil, errors.New("参数无效")
+		}
+		if remote, ok := s.resolveOrDiscoverRemoteTaskOwner(ctx, p.TaskID); ok {
+			resp, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "mobile.feedLinkedContextToAgent", map[string]any{
+				"taskId":    remote.TaskID,
+				"syncKey":   remote.SyncKey,
+				"contextId": p.ContextID,
+				"lean":      true,
+			}, 20*time.Second)
+			if err != nil {
+				return nil, err
+			}
+			var mode any = "sent"
+			var fedCount any = 1
+			var tk any
+			if mp, ok := resp.Data.(map[string]any); ok {
+				if v, ok := mp["mode"]; ok {
+					mode = v
+				}
+				if v, ok := mp["fedCount"]; ok {
+					fedCount = v
+				}
+				tk = mp["task"]
+			}
+			if tk != nil {
+				tk = s.normalizeRemoteTaskForLocalUI(ctx, remote.TaskID, tk)
+			} else {
+				tk, _ = s.sched.TaskDetail(ctx, remote.TaskID)
+			}
+			if p.Lean {
+				return map[string]any{"mode": mode, "fedCount": fedCount, "task": tk, "stateVersion": s.sched.CurrentStateVersion()}, nil
+			}
+			snap, _ := s.sched.Snapshot(ctx)
+			return map[string]any{"mode": mode, "fedCount": fedCount, "task": tk, "snapshot": snap}, nil
+		}
+		mode, fedCount, updated, err := s.sched.FeedLinkedContextToAgent(ctx, p.TaskID, p.ContextID)
+		if err != nil {
+			return nil, err
+		}
+		if p.Lean {
+			return map[string]any{"mode": mode, "fedCount": fedCount, "task": updated, "stateVersion": s.sched.CurrentStateVersion()}, nil
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"mode": mode, "fedCount": fedCount, "task": updated, "snapshot": snap}, nil
+
 	case "restoreSourceNotice":
 		var p struct {
 			TaskID  string `json:"taskId"`

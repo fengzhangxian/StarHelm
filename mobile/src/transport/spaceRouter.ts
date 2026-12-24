@@ -22,6 +22,7 @@ export const LIVE_CONTROL_ACTIONS = new Set<string>([
   'mobile.reviewAccept',
   'mobile.enqueueMessage',
   'mobile.withdrawQueued',
+  'mobile.feedLinkedContextToAgent',
   'mobile.attachImage',
   'mobile.previewLocalFile',
   'mobile.previewLocalImage',

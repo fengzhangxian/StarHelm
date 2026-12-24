@@ -5145,6 +5145,62 @@ export default function App() {
             onAddComment={handleAddTaskComment}
             onEditComment={handleEditTaskComment}
             onDeleteComment={handleDeleteTaskComment}
+            onSearchLinkableContexts={async (query, kind) => {
+              if (!selectedTask || !clientRef.current) return [];
+              const res = await callSpaceRouted<{ items?: import('./src/types').LinkedContextItem[] }>(
+                'mobile.searchLinkableContexts',
+                { taskId: selectedTask.id, query, kind },
+                { task: selectedTask },
+              );
+              return Array.isArray(res?.items) ? res.items : [];
+            }}
+            onLinkContext={async ctxItem => {
+              if (!selectedTask || !clientRef.current) return;
+              try {
+                const res = await callSpaceRouted<{ task?: MobileTaskDetail }>(
+                  'mobile.linkContextToTask',
+                  { taskId: selectedTask.id, context: ctxItem, lean: true },
+                  { task: selectedTask },
+                );
+                if (res?.task) setSelectedTask(prev => (prev && prev.id === selectedTask.id ? { ...prev, ...res.task } : prev));
+                if (activeHost && clientRef.current) scheduleRefreshTasksFromHost(clientRef.current, activeHost.hostId, 150);
+              } catch (e) {
+                Alert.alert('关联失败', e instanceof Error ? e.message : String(e));
+              }
+            }}
+            onResolveLinkedContext={async (contextId, action) => {
+              if (!selectedTask || !clientRef.current) return;
+              try {
+                const res = await callSpaceRouted<{ task?: MobileTaskDetail }>(
+                  'mobile.resolveLinkedContext',
+                  { taskId: selectedTask.id, contextId, action, lean: true },
+                  { task: selectedTask },
+                );
+                if (res?.task) setSelectedTask(prev => (prev && prev.id === selectedTask.id ? { ...prev, ...res.task } : prev));
+                if (activeHost && clientRef.current) scheduleRefreshTasksFromHost(clientRef.current, activeHost.hostId, 150);
+              } catch (e) {
+                Alert.alert('操作失败', e instanceof Error ? e.message : String(e));
+              }
+            }}
+            onFeedLinkedContext={async contextId => {
+              if (!selectedTask || !clientRef.current) return;
+              try {
+                const res = await callSpaceRouted<{ mode?: string; task?: MobileTaskDetail }>(
+                  'mobile.feedLinkedContextToAgent',
+                  { taskId: selectedTask.id, contextId: contextId || '', lean: true },
+                  { task: selectedTask },
+                );
+                if (res?.task) setSelectedTask(prev => (prev && prev.id === selectedTask.id ? { ...prev, ...res.task } : prev));
+                if (activeHost && clientRef.current) scheduleRefreshTasksFromHost(clientRef.current, activeHost.hostId, 150);
+                const m = res?.mode;
+                Alert.alert(
+                  '已同步给智能体',
+                  m === 'queued' ? '已排队，将在本轮结束后自动发给智能体。' : m === 'sent' ? '已发送给智能体继续处理。' : '已写入任务补充说明。',
+                );
+              } catch (e) {
+                Alert.alert('发送失败', e instanceof Error ? e.message : String(e));
+              }
+            }}
             onLoadDingTalkContext={handleLoadDingTalkContext}
             onLoadDingTalkDirectory={handleLoadDingTalkDirectory}
             onSearchDingTalkGroups={handleSearchDingTalkGroups}

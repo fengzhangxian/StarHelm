@@ -167,6 +167,10 @@ var mobileAllowedActions = map[string]bool{
 	"mobile.parseQuickCapture":        true,
 	"mobile.togglePinTask":            true,
 	"mobile.toggleStarTask":           true,
+	"mobile.searchLinkableContexts":   true,
+	"mobile.linkContextToTask":        true,
+	"mobile.resolveLinkedContext":     true,
+	"mobile.feedLinkedContextToAgent": true,
 	"mobile.shelveTask":               true,
 	"mobile.unshelveTask":             true,
 	"mobile.archiveTask":              true,
@@ -306,6 +310,8 @@ type MobileTaskSummary struct {
 	Priority        int               `json:"priority"`
 	Pinned          bool              `json:"pinned,omitempty"`
 	Starred         bool              `json:"starred,omitempty"`
+	LinkedCount     int               `json:"linkedCount,omitempty"`
+	PendingLinked   int               `json:"pendingLinkedCount,omitempty"`
 	RepoName        string            `json:"repoName,omitempty"`
 	RepoPath        string            `json:"repoPath,omitempty"`
 	StationID       domain.StationID  `json:"stationId,omitempty"`
@@ -615,6 +621,10 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 		"mobile.postponeOverdue":        "postponeOverdueTasks",
 		"mobile.togglePinTask":          "togglePinTask",
 		"mobile.toggleStarTask":         "toggleStarTask",
+		"mobile.searchLinkableContexts": "searchLinkableContexts",
+		"mobile.linkContextToTask":      "linkContextToTask",
+		"mobile.resolveLinkedContext":   "resolveLinkedContext",
+		"mobile.feedLinkedContextToAgent": "feedLinkedContextToAgent",
 		"mobile.shelveTask":             "shelveTask",
 		"mobile.unshelveTask":           "unshelveTask",
 		"mobile.archiveTask":            "archiveTask",
@@ -1157,6 +1167,16 @@ func projectMobileTaskSummary(t domain.Task) MobileTaskSummary {
 			}
 		}
 	}
+	linkedCnt := 0
+	pendingLinkedCnt := 0
+	for _, lc := range t.LinkedContexts {
+		switch lc.State {
+		case "confirmed":
+			linkedCnt++
+		case "suggested":
+			pendingLinkedCnt++
+		}
+	}
 	return MobileTaskSummary{
 		ID:              t.ID,
 		SyncKey:         strings.TrimSpace(t.SyncKey),
@@ -1177,6 +1197,8 @@ func projectMobileTaskSummary(t domain.Task) MobileTaskSummary {
 		Priority:        t.Priority,
 		Pinned:          t.Pinned,
 		Starred:         t.Starred,
+		LinkedCount:     linkedCnt,
+		PendingLinked:   pendingLinkedCnt,
 		RepoName:        repoName,
 		RepoPath:        t.RepoPath,
 		StationID:       t.StationID,

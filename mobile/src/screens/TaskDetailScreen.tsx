@@ -48,6 +48,7 @@ import type {
   DingTalkReplyRequest,
   DingTalkReplyResult,
   DingTalkVoiceProfile,
+  LinkedContextItem,
   MobileHandoffTaskResult,
   MobileSpacePeer,
   MobileTaskDetail,
@@ -133,6 +134,10 @@ interface TaskDetailScreenProps {
   onLearnDingTalkVoice?: () => Promise<DingTalkVoiceProfile>;
   onSendDingTalkReply?: (req: DingTalkReplyRequest) => Promise<DingTalkReplyResult>;
   onDingTalkSent?: (res: DingTalkReplyResult) => void;
+  onSearchLinkableContexts?: (query: string, kind: string) => Promise<LinkedContextItem[]>;
+  onLinkContext?: (ctx: Partial<LinkedContextItem>) => Promise<void>;
+  onResolveLinkedContext?: (contextId: string, action: 'confirm' | 'dismiss' | 'unlink') => Promise<void>;
+  onFeedLinkedContext?: (contextId?: string) => Promise<void>;
 }
 
 const TASK_STATUS_LABEL: Record<string, string> = {
@@ -218,6 +223,10 @@ export function TaskDetailScreen({
   onLearnDingTalkVoice,
   onSendDingTalkReply,
   onDingTalkSent,
+  onSearchLinkableContexts,
+  onLinkContext,
+  onResolveLinkedContext,
+  onFeedLinkedContext,
 }: TaskDetailScreenProps) {
   const canMutate = online || Boolean(offlineMailboxMode) || Boolean(canOfflineMutate);
   const [input, setInput] = useState('');
@@ -228,6 +237,11 @@ export function TaskDetailScreen({
   const [reworkSubmitting, setReworkSubmitting] = useState(false);
   const [handingOff, setHandingOff] = useState(false);
   const [handoffBanner, setHandoffBanner] = useState<{ hostName: string; worktreePath?: string } | null>(null);
+  const [linkPickerOpen, setLinkPickerOpen] = useState(false);
+  const [linkQuery, setLinkQuery] = useState('');
+  const [linkSearching, setLinkSearching] = useState(false);
+  const [linkCandidates, setLinkCandidates] = useState<LinkedContextItem[]>([]);
+  const [linkBusyId, setLinkBusyId] = useState('');
   const mountedRef = useRef(true);
   const lastTaskIdRef = useRef(task.id);
   const sendingRef = useRef(false);
@@ -1557,6 +1571,364 @@ export function TaskDetailScreen({
                       </Pressable>
                     </View>
                   ) : null}
+
+                  {/* Cross-source Linked Contexts (suggestions + confirmed items + manual bind) */}
+                  {(() => {
+                    const allLc = Array.isArray(task.linkedContexts)
+                      ? task.linkedContexts.filter(x => x && (x.state === 'confirmed' || x.state === 'suggested'))
+                      : [];
+                    const suggestedLc = allLc.filter(x => x.state === 'suggested');
+                    const confirmedLc = allLc.filter(x => x.state === 'confirmed');
+                    const unfedCount = confirmedLc.filter(x => !x.fedToAgentAt).length;
+                    const isTerminalLc = task.st === 'done' || task.st === 'cancelled' || task.st === 'archived';
+                    const isAgentLc = ['running', 'needs_me', 'paused', 'review', 'queued'].includes(task.st);
+                    const feedLcLbl = isAgentLc ? '发给智能体' : '写入补充说明';
+                    const canLinkOps = online && Boolean(onResolveLinkedContext || onLinkContext || onFeedLinkedContext);
+                    if (!allLc.length && !canLinkOps) return null;
+                    return (
+                      <View style={{ gap: 8, marginBottom: 10 }}>
+                        {suggestedLc.map(lc => (
+                          <View
+                            key={lc.id}
+                            style={{
+                              padding: 10,
+                              borderRadius: RADIUS.md,
+                              borderWidth: 1,
+                              borderColor: theme.warnBorder,
+                              backgroundColor: theme.warnSoft,
+                              gap: 6,
+                            }}
+                          >
+                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                              <Text style={{ color: theme.warn, fontSize: 11, fontWeight: '700' }}>
+                                {lc.kind === 'yunxiao' ? '云效' : '钉钉'} · 可能相关
+                              </Text>
+                              {lc.reason ? (
+                                <Text style={{ color: theme.text3, fontSize: 11, flex: 1 }} numberOfLines={1}>
+                                  {lc.reason}
+                                </Text>
+                              ) : null}
+                            </View>
+                            <Text style={{ color: theme.text1, fontSize: 13, fontWeight: '600' }} numberOfLines={2}>
+                              {lc.kind === 'yunxiao'
+                                ? `${lc.sourceRef ? `${lc.sourceRef} ` : ''}${lc.title || ''}`
+                                : `${lc.title || lc.channel || '钉钉讨论'}${lc.summary ? `：${lc.summary}` : ''}`}
+                            </Text>
+                            {onResolveLinkedContext ? (
+                              <View style={{ flexDirection: 'row', gap: 8 }}>
+                                <Pressable
+                                  disabled={!online || linkBusyId === lc.id}
+                                  onPress={async () => {
+                                    setLinkBusyId(lc.id);
+                                    try {
+                                      await onResolveLinkedContext(lc.id, 'confirm');
+                                    } finally {
+                                      setLinkBusyId('');
+                                    }
+                                  }}
+                                  style={{
+                                    paddingHorizontal: 10,
+                                    paddingVertical: 5,
+                                    borderRadius: RADIUS.sm,
+                                    backgroundColor: theme.accent,
+                                  }}
+                                >
+                                  <Text style={{ color: '#fff', fontSize: 12, fontWeight: '600' }}>确认关联</Text>
+                                </Pressable>
+                                <Pressable
+                                  disabled={!online || linkBusyId === lc.id}
+                                  onPress={async () => {
+                                    setLinkBusyId(lc.id);
+                                    try {
+                                      await onResolveLinkedContext(lc.id, 'dismiss');
+                                    } finally {
+                                      setLinkBusyId('');
+                                    }
+                                  }}
+                                  style={{
+                                    paddingHorizontal: 10,
+                                    paddingVertical: 5,
+                                    borderRadius: RADIUS.sm,
+                                    backgroundColor: theme.sub,
+                                  }}
+                                >
+                                  <Text style={{ color: theme.text2, fontSize: 12, fontWeight: '600' }}>忽略</Text>
+                                </Pressable>
+                              </View>
+                            ) : null}
+                          </View>
+                        ))}
+
+                        {(confirmedLc.length > 0 || canLinkOps) && (
+                          <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>
+                            <View style={{ padding: 12, gap: 8 }}>
+                              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                                <Text style={{ color: theme.text2, fontSize: 12.5, fontWeight: '700' }}>
+                                  关联上下文{confirmedLc.length > 0 ? `（${confirmedLc.length}）` : ''}
+                                </Text>
+                                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                                  {!isTerminalLc && unfedCount > 0 && onFeedLinkedContext && online ? (
+                                    <Pressable
+                                      disabled={linkBusyId === 'feed_all'}
+                                      onPress={async () => {
+                                        setLinkBusyId('feed_all');
+                                        try {
+                                          await onFeedLinkedContext('');
+                                        } finally {
+                                          setLinkBusyId('');
+                                        }
+                                      }}
+                                    >
+                                      <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>
+                                        {feedLcLbl} ({unfedCount})
+                                      </Text>
+                                    </Pressable>
+                                  ) : null}
+                                  {onLinkContext && online ? (
+                                    <Pressable
+                                      onPress={() => {
+                                        const next = !linkPickerOpen;
+                                        setLinkPickerOpen(next);
+                                        if (next && onSearchLinkableContexts && linkCandidates.length === 0) {
+                                          setLinkSearching(true);
+                                          void onSearchLinkableContexts('', 'all')
+                                            .then(res => setLinkCandidates(res || []))
+                                            .finally(() => setLinkSearching(false));
+                                        }
+                                      }}
+                                    >
+                                      <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>
+                                        {linkPickerOpen ? '收起' : '+ 关联'}
+                                      </Text>
+                                    </Pressable>
+                                  ) : null}
+                                </View>
+                              </View>
+
+                              {linkPickerOpen && onLinkContext ? (
+                                <View style={{ gap: 6, paddingTop: 2 }}>
+                                  <View style={{ flexDirection: 'row', gap: 6 }}>
+                                    <TextInput
+                                      value={linkQuery}
+                                      onChangeText={setLinkQuery}
+                                      placeholder="输入云效单号（如 WTFP-2041）或关键词"
+                                      placeholderTextColor={theme.text3}
+                                      style={{
+                                        flex: 1,
+                                        height: 34,
+                                        borderRadius: RADIUS.sm,
+                                        borderWidth: 1,
+                                        borderColor: theme.border,
+                                        backgroundColor: theme.sub,
+                                        color: theme.text1,
+                                        paddingHorizontal: 9,
+                                        fontSize: 12.5,
+                                      }}
+                                    />
+                                    <Pressable
+                                      disabled={linkSearching}
+                                      onPress={async () => {
+                                        if (!onSearchLinkableContexts) return;
+                                        setLinkSearching(true);
+                                        try {
+                                          const res = await onSearchLinkableContexts(linkQuery.trim(), 'all');
+                                          setLinkCandidates(res || []);
+                                        } finally {
+                                          setLinkSearching(false);
+                                        }
+                                      }}
+                                      style={{
+                                        height: 34,
+                                        paddingHorizontal: 12,
+                                        borderRadius: RADIUS.sm,
+                                        backgroundColor: theme.accentSoft,
+                                        alignItems: 'center',
+                                        justifyContent: 'center',
+                                      }}
+                                    >
+                                      <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>
+                                        {linkSearching ? '…' : '搜索'}
+                                      </Text>
+                                    </Pressable>
+                                  </View>
+                                  {(() => {
+                                    const m = linkQuery.trim().match(/\b([A-Za-z][A-Za-z0-9]{1,9}-\d{1,7})\b/);
+                                    const directSerial = m ? m[1].toUpperCase() : '';
+                                    const alreadyInList =
+                                      Boolean(directSerial) &&
+                                      linkCandidates.some(
+                                        c => String(c.sourceRef || '').toUpperCase() === directSerial,
+                                      );
+                                    if (!directSerial || alreadyInList) return null;
+                                    return (
+                                      <View
+                                        style={{
+                                          flexDirection: 'row',
+                                          alignItems: 'center',
+                                          justifyContent: 'space-between',
+                                          gap: 8,
+                                          padding: 8,
+                                          borderRadius: RADIUS.sm,
+                                          backgroundColor: theme.accentSoft,
+                                        }}
+                                      >
+                                        <Text
+                                          style={{ color: theme.accent, fontSize: 12.5, fontWeight: '600', flex: 1 }}
+                                          numberOfLines={1}
+                                        >
+                                          按单号直接关联 {directSerial}
+                                        </Text>
+                                        <Pressable
+                                          disabled={linkBusyId === directSerial}
+                                          onPress={async () => {
+                                            setLinkBusyId(directSerial);
+                                            try {
+                                              await onLinkContext({
+                                                kind: 'yunxiao',
+                                                sourceRef: directSerial,
+                                                title: directSerial,
+                                              });
+                                              setLinkPickerOpen(false);
+                                            } finally {
+                                              setLinkBusyId('');
+                                            }
+                                          }}
+                                          style={{
+                                            paddingHorizontal: 9,
+                                            paddingVertical: 4,
+                                            borderRadius: RADIUS.sm,
+                                            backgroundColor: theme.accent,
+                                          }}
+                                        >
+                                          <Text style={{ color: '#fff', fontSize: 11.5, fontWeight: '600' }}>关联</Text>
+                                        </Pressable>
+                                      </View>
+                                    );
+                                  })()}
+                                  {linkCandidates.slice(0, 5).map(cand => (
+                                    <View
+                                      key={cand.id}
+                                      style={{
+                                        flexDirection: 'row',
+                                        alignItems: 'center',
+                                        justifyContent: 'space-between',
+                                        gap: 8,
+                                        padding: 8,
+                                        borderRadius: RADIUS.sm,
+                                        backgroundColor: theme.sub,
+                                      }}
+                                    >
+                                      <View style={{ flex: 1 }}>
+                                        <Text style={{ color: theme.text1, fontSize: 12.5, fontWeight: '600' }} numberOfLines={1}>
+                                          [{cand.kind === 'yunxiao' ? '云效' : '钉钉'}] {cand.sourceRef ? `${cand.sourceRef} ` : ''}{cand.title || cand.channel}
+                                        </Text>
+                                        {cand.summary ? (
+                                          <Text style={{ color: theme.text3, fontSize: 11.5 }} numberOfLines={1}>
+                                            {cand.summary}
+                                          </Text>
+                                        ) : null}
+                                      </View>
+                                      <Pressable
+                                        disabled={linkBusyId === cand.id}
+                                        onPress={async () => {
+                                          setLinkBusyId(cand.id);
+                                          try {
+                                            await onLinkContext(cand);
+                                            setLinkPickerOpen(false);
+                                          } finally {
+                                            setLinkBusyId('');
+                                          }
+                                        }}
+                                        style={{
+                                          paddingHorizontal: 9,
+                                          paddingVertical: 4,
+                                          borderRadius: RADIUS.sm,
+                                          backgroundColor: theme.accent,
+                                        }}
+                                      >
+                                        <Text style={{ color: '#fff', fontSize: 11.5, fontWeight: '600' }}>关联</Text>
+                                      </Pressable>
+                                    </View>
+                                  ))}
+                                </View>
+                              ) : null}
+
+                              {confirmedLc.length > 0 &&
+                                confirmedLc.map(lc => (
+                                  <View
+                                    key={lc.id}
+                                    style={{
+                                      padding: 9,
+                                      borderRadius: RADIUS.md,
+                                      backgroundColor: theme.sub,
+                                      gap: 4,
+                                    }}
+                                  >
+                                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                                      <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }}>
+                                        {lc.kind === 'yunxiao' ? '云效' : '钉钉'}
+                                      </Text>
+                                      <Text style={{ color: theme.text1, fontSize: 12.5, fontWeight: '600', flex: 1 }} numberOfLines={1}>
+                                        {lc.kind === 'yunxiao'
+                                          ? `${lc.sourceRef ? `${lc.sourceRef} ` : ''}${lc.title || ''}`
+                                          : lc.title || lc.channel || '钉钉消息'}
+                                      </Text>
+                                      {lc.remoteStatus ? (
+                                        <Text style={{ color: theme.text3, fontSize: 11 }}>{lc.remoteStatus}</Text>
+                                      ) : null}
+                                    </View>
+                                    {lc.summary ? (
+                                      <Text style={{ color: theme.text2, fontSize: 12 }} numberOfLines={2}>
+                                        {lc.summary}
+                                      </Text>
+                                    ) : null}
+                                    <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 2 }}>
+                                      <Text style={{ color: theme.text3, fontSize: 11 }}>
+                                        {[lc.author, lc.occurredAt].filter(Boolean).join(' · ')}
+                                      </Text>
+                                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                                        {lc.fedToAgentAt ? (
+                                          <Text style={{ color: theme.ok, fontSize: 11, fontWeight: '600' }}>✓ 已同步</Text>
+                                        ) : !isTerminalLc && onFeedLinkedContext && online ? (
+                                          <Pressable
+                                            disabled={linkBusyId === lc.id}
+                                            onPress={async () => {
+                                              setLinkBusyId(lc.id);
+                                              try {
+                                                await onFeedLinkedContext(lc.id);
+                                              } finally {
+                                                setLinkBusyId('');
+                                              }
+                                            }}
+                                          >
+                                            <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>{feedLcLbl}</Text>
+                                          </Pressable>
+                                        ) : null}
+                                        {onResolveLinkedContext && online ? (
+                                          <Pressable
+                                            disabled={linkBusyId === lc.id}
+                                            onPress={async () => {
+                                              setLinkBusyId(lc.id);
+                                              try {
+                                                await onResolveLinkedContext(lc.id, 'unlink');
+                                              } finally {
+                                                setLinkBusyId('');
+                                              }
+                                            }}
+                                          >
+                                            <Text style={{ color: theme.text3, fontSize: 11.5 }}>取消</Text>
+                                          </Pressable>
+                                        ) : null}
+                                      </View>
+                                    </View>
+                                  </View>
+                                ))}
+                            </View>
+                          </GlassSurface>
+                        )}
+                      </View>
+                    );
+                  })()}
 
                   {/* Aligned 2-column Key-Value Attributes Grid Card */}
                   <GlassSurface theme={theme} blur={false} radius={RADIUS.lg}>

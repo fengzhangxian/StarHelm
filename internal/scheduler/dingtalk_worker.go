@@ -1210,10 +1210,23 @@ func (w *dingTalkWorker) activeConversationCIDs(ctx context.Context) map[string]
 		return out
 	}
 	for _, t := range tasks {
-		if t.Source != domain.SourceDingTalkDida {
+		if t.Status == domain.StatusDone || t.Status == domain.StatusArchived || t.Status == domain.StatusCancelled {
 			continue
 		}
-		if t.Status == domain.StatusDone || t.Status == domain.StatusArchived || t.Status == domain.StatusCancelled {
+		for _, k := range sources.ExtractTaskIssueKeys(t) {
+			out["issue:"+k] = true
+		}
+		for _, lc := range t.LinkedContexts {
+			if lc.State == "confirmed" && lc.Kind == "dingtalk" {
+				if cid := strings.TrimSpace(lc.CID); cid != "" {
+					out[cid] = true
+				}
+				if name := normalizeDingTalkChannelName(lc.Channel); name != "" {
+					out["name:"+name] = true
+				}
+			}
+		}
+		if t.Source != domain.SourceDingTalkDida {
 			continue
 		}
 		cid := extractDingTalkCIDFromTask(t)
@@ -1299,6 +1312,17 @@ func (w *dingTalkWorker) handleRawEvent(ctx context.Context, kind string, ev map
 		activeCIDs = w.getCachedActiveCIDs(ctx)
 	}
 	effKind, ok := sources.ShouldAcceptDingTalkEvent(kind, meta, cfg, activeCIDs, w.isRecentInbound(meta.CID), time.Now())
+	if !ok && !meta.IsBot && kind == "group" && len(activeCIDs) > 0 {
+		// Admit group messages that explicitly mention an active task's work-item serial (e.g. WTFP-2041)
+		// so Yunxiao/local tasks automatically receive relevant cross-group DingTalk updates.
+		for _, ik := range sources.ExtractIssueKeys(meta.Text + "\n" + meta.QuotedText) {
+			if activeCIDs["issue:"+ik] {
+				effKind = "group"
+				ok = true
+				break
+			}
+		}
+	}
 	if !ok {
 		return
 	}
@@ -2242,23 +2266,38 @@ func (w *dingTalkWorker) RunFallbackPoll(ctx context.Context, manual bool) (int,
 	activeCIDs := map[string]bool{}
 	knownMsgIDs := make(map[string]bool, len(allTasks)*4)
 	for _, t := range allTasks {
-		if t.Source != domain.SourceDingTalkDida {
-			continue
-		}
-		extractAnchorMsgIDsInto(t.DingTalkAnchor, knownMsgIDs)
-		extractAnchorMsgIDsInto(t.ExternalID, knownMsgIDs)
-		extractAnchorMsgIDsInto(t.Description, knownMsgIDs)
-		for _, c := range t.Comments {
-			if c.SourceMsgID != "" {
-				knownMsgIDs[c.SourceMsgID] = true
+		if t.Source == domain.SourceDingTalkDida {
+			extractAnchorMsgIDsInto(t.DingTalkAnchor, knownMsgIDs)
+			extractAnchorMsgIDsInto(t.ExternalID, knownMsgIDs)
+			extractAnchorMsgIDsInto(t.Description, knownMsgIDs)
+			for _, c := range t.Comments {
+				if c.SourceMsgID != "" {
+					knownMsgIDs[c.SourceMsgID] = true
+				}
 			}
-		}
-		for _, sm := range t.SourceMedia {
-			if sm.RemoteMsgID != "" {
-				knownMsgIDs[sm.RemoteMsgID] = true
+			for _, sm := range t.SourceMedia {
+				if sm.RemoteMsgID != "" {
+					knownMsgIDs[sm.RemoteMsgID] = true
+				}
 			}
 		}
 		if t.Status == domain.StatusDone || t.Status == domain.StatusArchived || t.Status == domain.StatusCancelled {
+			continue
+		}
+		for _, k := range sources.ExtractTaskIssueKeys(t) {
+			activeCIDs["issue:"+k] = true
+		}
+		for _, lc := range t.LinkedContexts {
+			if lc.State == "confirmed" && lc.Kind == "dingtalk" {
+				if cid := strings.TrimSpace(lc.CID); cid != "" {
+					activeCIDs[cid] = true
+				}
+				if name := normalizeDingTalkChannelName(lc.Channel); name != "" {
+					activeCIDs["name:"+name] = true
+				}
+			}
+		}
+		if t.Source != domain.SourceDingTalkDida {
 			continue
 		}
 		if cid := extractDingTalkCIDFromTask(t); cid != "" {
@@ -2524,6 +2563,15 @@ func (w *dingTalkWorker) RunFallbackPoll(ctx context.Context, manual bool) (int,
 					reqKind = "at-me"
 				}
 				effKind, ok := sources.ShouldAcceptDingTalkEventWithOptions(reqKind, m, cfg, activeCIDs, false, now, manual)
+				if !ok && !m.IsBot && reqKind == "group" && len(activeCIDs) > 0 {
+					for _, ik := range sources.ExtractIssueKeys(m.Text + "\n" + m.QuotedText) {
+						if activeCIDs["issue:"+ik] {
+							effKind = "group"
+							ok = true
+							break
+						}
+					}
+				}
 				if !ok {
 					continue
 				}
@@ -2967,6 +3015,21 @@ func (w *dingTalkWorker) processEventWithAgentOutcome(ctx context.Context, kind 
 		}
 	}
 
+	// Cross-source & cross-conversation correlation: link relevant DingTalk messages into active
+	// Yunxiao/local/other-conv tasks (high-confidence issue-key auto-link, semantic match -> suggestion card).
+	msgTimePre, hasMsgTimePre := sources.ParseDingTalkTime(meta.CreatedAt)
+	if hasMsgTimePre && msgTimePre.After(time.Now().Add(2*time.Minute)) {
+		hasMsgTimePre = false
+	}
+	corrEventTime := time.Now()
+	if hasMsgTimePre {
+		corrEventTime = msgTimePre
+	}
+	if absorbedByIssueKey := w.correlateDingTalkEventToOtherTasks(ctx, cfg, meta, ctxMsgs, corrEventTime, len(existing) == 0); absorbedByIssueKey {
+		commitDone()
+		return false, false
+	}
+
 	dwsSt, _ := sources.GetCachedDWSStatus(cfg)
 	effAliases := sources.EffectiveDingTalkSelfAliases(cfg, dwsSt)
 	triageImages, cleanupTriageImages := w.downloadTriageImages(ctx, cfg, kind, meta, ctxMsgs)
@@ -3408,6 +3471,31 @@ func (w *dingTalkWorker) processEventWithAgentOutcome(ctx context.Context, kind 
 					SourceMsgID: strings.TrimSpace(meta.MsgID),
 					IsMine:      meta.IsSelf,
 				}}, cur.Comments...)
+				if cur.Status == domain.StatusRunning || cur.Status == domain.StatusNeedsMe || cur.Status == domain.StatusPaused || cur.Status == domain.StatusReview || cur.Status == domain.StatusQueued {
+					snippet := clipLinkedSnippet(strings.TrimPrefix(note, "【进展】"), 90)
+					cur.SourceChanged = true
+					cur.SourceUpdateMsg = fmt.Sprintf("钉钉有新进展（%s）：%s", sender, snippet)
+					sources.AppendSourceNoticeEvent(cur, "linked_context", cur.SourceStatus, sender, cur.SourceUpdateMsg, false)
+					sources.UpsertLinkedContext(cur, domain.LinkedContext{
+						Kind:       "dingtalk",
+						State:      "confirmed",
+						MatchType:  "same_conv",
+						Confidence: 0.92,
+						Reason:     "同会话新进展",
+						Title:      fmt.Sprintf("%s · %s", ch, sender),
+						Summary:    snippet,
+						Detail:     note,
+						Author:     sender,
+						Channel:    ch,
+						SourceRef:  strings.TrimSpace(meta.CID) + ":" + strings.TrimSpace(meta.MsgID),
+						CID:        strings.TrimSpace(meta.CID),
+						MsgID:      strings.TrimSpace(meta.MsgID),
+						Media:      stubs,
+						OccurredAt: eventTime.Local().Format("01-02 15:04"),
+						LinkedAt:   time.Now().UTC(),
+						UpdatedAt:  time.Now().UTC(),
+					})
+				}
 			}
 			if len(stubs) > 0 {
 				cur.SourceMedia = sources.MergeSourceMedia(cur.SourceMedia, stubs)

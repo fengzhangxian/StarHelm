@@ -4396,6 +4396,260 @@ func (y *YunxiaoAdapter) UpdateRemoteTask(ctx context.Context, cfg domain.AppSet
 	return nil
 }
 
+// ResolveOrgID returns the configured or cached Yunxiao organization ID, discovering it once via MCP if needed.
+func (y *YunxiaoAdapter) ResolveOrgID(ctx context.Context, cfg domain.AppSettings) string {
+	if orgID := strings.TrimSpace(cfg.YunxiaoOrgID); orgID != "" {
+		return orgID
+	}
+	ep := resolveYunxiaoEndpoint(cfg)
+	if ep == "" {
+		return ""
+	}
+	orgKey := ep + "\x00" + strings.TrimSpace(cfg.YunxiaoToken)
+	y.memberMu.Lock()
+	if y.orgCacheKey == orgKey && y.orgIDCache != "" && time.Since(y.orgIDCacheAt) < 30*time.Minute {
+		id := y.orgIDCache
+		y.memberMu.Unlock()
+		return id
+	}
+	y.memberMu.Unlock()
+	qCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	client := newYunxiaoMCPClient(ep, cfg.YunxiaoToken, 8*time.Second)
+	orgRaw, err := client.CallTool(qCtx, "yunxiao__get_current_organization_info", map[string]any{})
+	if err != nil {
+		return ""
+	}
+	orgID := extractJSONField(orgRaw, "lastOrganization", "organizationId", "id")
+	if orgID != "" {
+		y.memberMu.Lock()
+		y.orgCacheKey = orgKey
+		y.orgIDCache = orgID
+		y.orgIDCacheAt = time.Now()
+		y.memberMu.Unlock()
+	}
+	return orgID
+}
+
+// FetchWorkItemForLink fetches a single Yunxiao work item by serial number (e.g. WTFP-2041) or UUID
+// for manual or automatic cross-source task linking.
+func (y *YunxiaoAdapter) FetchWorkItemForLink(ctx context.Context, cfg domain.AppSettings, serialOrID string) (domain.LinkedContext, bool) {
+	q := strings.TrimSpace(serialOrID)
+	if q == "" {
+		return domain.LinkedContext{}, false
+	}
+	items := y.SearchWorkItemsForLink(ctx, cfg, q)
+	if len(items) == 0 {
+		return domain.LinkedContext{}, false
+	}
+	upQ := strings.ToUpper(q)
+	for _, it := range items {
+		if strings.EqualFold(it.SourceRef, upQ) || strings.EqualFold(it.ExternalID, q) {
+			return it, true
+		}
+	}
+	return items[0], true
+}
+
+// SearchWorkItemsForLink queries Yunxiao Projex via MCP (direct get_work_item + search_workitems)
+// and returns normalized LinkedContext candidates.
+func (y *YunxiaoAdapter) SearchWorkItemsForLink(ctx context.Context, cfg domain.AppSettings, query string) []domain.LinkedContext {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return nil
+	}
+	ep := resolveYunxiaoEndpoint(cfg)
+	if ep == "" {
+		return nil
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 7*time.Second)
+	defer cancel()
+	client := newYunxiaoMCPClient(ep, cfg.YunxiaoToken, 7*time.Second)
+
+	orgID := y.ResolveOrgID(qCtx, cfg)
+	if orgID == "" {
+		return nil
+	}
+
+	parseObj := func(m map[string]any) (domain.LinkedContext, bool) {
+		id := strAny(m["id"], m["identifier"])
+		serial := strings.ToUpper(strings.TrimSpace(strAny(m["serialNumber"], m["serial"])))
+		title := strings.TrimSpace(strAny(m["subject"], m["title"], m["name"]))
+		if title == "" && serial == "" {
+			return domain.LinkedContext{}, false
+		}
+		desc := cleanRichDescription(strAny(m["description"], m["content"], m["body"]))
+		statusName := strAny(m["statusName"])
+		if statusName == "" {
+			if sm, ok := m["status"].(map[string]any); ok {
+				statusName = strAny(sm["displayName"], sm["name"])
+			} else {
+				statusName = strAny(m["status"])
+			}
+		}
+		assignee := strAny(m["assignedToName"], m["assigneeName"])
+		if assignee == "" {
+			if am, ok := m["assignedTo"].(map[string]any); ok {
+				assignee = strAny(am["name"], am["displayName"])
+			}
+		}
+		projName := strAny(m["spaceName"], m["projectName"])
+		if projName == "" {
+			if pm, ok := m["space"].(map[string]any); ok {
+				projName = strAny(pm["name"])
+			}
+		}
+		url := strAny(m["url"], m["webUrl"])
+		if url == "" && id != "" {
+			url = fmt.Sprintf("https://devops.aliyun.com/projex/req/%s", id)
+		}
+		ref := serial
+		if ref == "" {
+			ref = id
+		}
+		now := time.Now().UTC()
+		return domain.LinkedContext{
+			ID:           StableLinkedContextID("yunxiao", ref),
+			Kind:         "yunxiao",
+			State:        "confirmed",
+			MatchType:    "manual",
+			Confidence:   1.0,
+			Title:        title,
+			Summary:      truncate(desc, 140),
+			Detail:       truncate(desc, 1800),
+			Author:       assignee,
+			Channel:      projName,
+			SourceRef:    ref,
+			ExternalID:   id,
+			RemoteURL:    url,
+			RemoteStatus: statusName,
+			OccurredAt:   strAny(m["gmtCreate"], m["createdAt"]),
+			LinkedAt:     now,
+			UpdatedAt:    now,
+		}, true
+	}
+
+	var out []domain.LinkedContext
+	seen := map[string]bool{}
+	addObj := func(m map[string]any) {
+		lc, ok := parseObj(m)
+		if !ok {
+			return
+		}
+		key := strings.ToUpper(fallbackStr(lc.SourceRef, lc.ExternalID))
+		if key == "" || seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, lc)
+	}
+
+	// 1. Direct get_work_item when query looks like a serial (WTFP-2041) or UUID
+	keys := ExtractIssueKeys(q)
+	if len(keys) > 0 || (len(q) >= 16 && !strings.ContainsAny(q, " \t")) {
+		lookup := q
+		if len(keys) > 0 {
+			lookup = keys[0]
+		}
+		if raw, err := client.CallTool(qCtx, "yunxiao__get_work_item", map[string]any{
+			"organizationId": orgID,
+			"workItemId":     lookup,
+		}); err == nil {
+			for _, m := range decodeJSONObjects(raw, "workitem", "data", "result") {
+				addObj(m)
+			}
+		}
+		// Exact serial lookup hit -> return immediately without fanning out keyword searches!
+		if len(keys) > 0 && len(out) > 0 {
+			return out
+		}
+	}
+
+	// 2. Search across cached/configured projects concurrently when more results are needed
+	if len(out) < 6 {
+		var spaceIDs []string
+		seenSpace := map[string]bool{}
+		addSpace := func(id string) {
+			id = strings.TrimSpace(id)
+			if id != "" && !seenSpace[id] && len(spaceIDs) < 3 {
+				seenSpace[id] = true
+				spaceIDs = append(spaceIDs, id)
+			}
+		}
+		y.memberMu.Lock()
+		for _, ent := range y.fetchProjCache {
+			for _, p := range ent.projects {
+				addSpace(p.ID)
+			}
+			if len(spaceIDs) > 0 {
+				break
+			}
+		}
+		y.memberMu.Unlock()
+		if len(spaceIDs) == 0 {
+			for _, pid := range cfg.IncludedYXProjects {
+				addSpace(pid)
+			}
+		}
+		if len(spaceIDs) == 0 {
+			if projRaw, err := client.CallTool(qCtx, "yunxiao__search_projects", map[string]any{
+				"organizationId": orgID,
+				"perPage":        10,
+				"page":           1,
+			}); err == nil {
+				for _, p := range parseYunxiaoProjects(projRaw) {
+					addSpace(p.ID)
+				}
+			}
+		}
+		type searchJob struct{ sid, cat string }
+		var jobs []searchJob
+		for _, sid := range spaceIDs {
+			for _, cat := range []string{"Req", "Bug", "Task"} {
+				jobs = append(jobs, searchJob{sid: sid, cat: cat})
+			}
+		}
+		if len(jobs) > 0 {
+			var resMu sync.Mutex
+			sem := make(chan struct{}, 4)
+			var wg sync.WaitGroup
+			for _, jb := range jobs {
+				wg.Add(1)
+				sem <- struct{}{}
+				go func(j searchJob) {
+					defer wg.Done()
+					defer func() { <-sem }()
+					raw, err := client.CallTool(qCtx, "yunxiao__search_workitems", map[string]any{
+						"organizationId": orgID,
+						"spaceId":        j.sid,
+						"category":       j.cat,
+						"subject":        q,
+						"perPage":        5,
+						"page":           1,
+					})
+					if err != nil {
+						return
+					}
+					objs := decodeJSONObjects(raw, "workitems", "items", "data", "result")
+					if len(objs) == 0 {
+						return
+					}
+					resMu.Lock()
+					for _, m := range objs {
+						if len(out) >= 12 {
+							break
+						}
+						addObj(m)
+					}
+					resMu.Unlock()
+				}(jb)
+			}
+			wg.Wait()
+		}
+	}
+	return out
+}
+
 // FetchComments retrieves comment history for a Yunxiao work item and marks comments authored by the current user.
 func (y *YunxiaoAdapter) FetchComments(ctx context.Context, cfg domain.AppSettings, task domain.Task) ([]domain.TaskComment, error) {
 	if task.SourceOrgID == "" || task.ExternalID == "" {

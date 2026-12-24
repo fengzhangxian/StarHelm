@@ -215,6 +215,36 @@ type TaskMemberOption struct {
 	Role     string `json:"role,omitempty"`
 }
 
+// LinkedContext represents a cross-source or cross-conversation item correlated into a task
+// during its lifecycle (e.g. a DingTalk discussion mentioning a Yunxiao task, a Yunxiao work item
+// bound to a DingTalk/local task, or a cross-group DingTalk follow-up).
+type LinkedContext struct {
+	ID            string        `json:"id"`                      // stable deterministic ID (e.g. "lc_dt_..." or "lc_yx_...")
+	Kind          string        `json:"kind"`                    // "dingtalk" | "yunxiao"
+	State         string        `json:"state"`                   // "confirmed" | "suggested" | "dismissed"
+	MatchType     string        `json:"matchType,omitempty"`     // "issue_key" | "same_conv" | "semantic" | "manual"
+	Confidence    float64       `json:"confidence,omitempty"`    // 0..1 match confidence
+	Reason        string        `json:"reason,omitempty"`        // short human-readable reason (e.g. "提及单号 WTFP-2041")
+	Title         string        `json:"title,omitempty"`         // Yunxiao title or DingTalk conversation/topic title
+	Summary       string        `json:"summary,omitempty"`       // concise content excerpt / latest update
+	Detail        string        `json:"detail,omitempty"`        // full body (expanded DingTalk message or Yunxiao desc + comments)
+	Author        string        `json:"author,omitempty"`        // sender or Yunxiao assignee/creator
+	Channel       string        `json:"channel,omitempty"`       // DingTalk group/DM name or Yunxiao project name
+	SourceRef     string        `json:"sourceRef,omitempty"`     // Yunxiao serial (e.g. "WTFP-2041") or DingTalk "cid:msgId"
+	ExternalID    string        `json:"externalId,omitempty"`    // Yunxiao workitem UUID or DingTalk msgId
+	RemoteURL     string        `json:"remoteUrl,omitempty"`     // Yunxiao workitem URL or DingTalk link
+	RemoteStatus  string        `json:"remoteStatus,omitempty"`  // Yunxiao workitem status (kept fresh by sync)
+	CID           string        `json:"cid,omitempty"`           // DingTalk conversation ID
+	MsgID         string        `json:"msgId,omitempty"`         // DingTalk message ID
+	CommentCount  int           `json:"commentCount,omitempty"`  // Yunxiao synced comment count
+	LastCommentID string        `json:"lastCommentId,omitempty"` // Yunxiao latest synced comment key
+	Media         []SourceMedia `json:"media,omitempty"`         // attached DingTalk/Yunxiao screenshots or files
+	OccurredAt    string        `json:"occurredAt,omitempty"`    // original message or workitem time
+	LinkedAt      time.Time     `json:"linkedAt"`
+	UpdatedAt     time.Time     `json:"updatedAt,omitempty"`
+	FedToAgentAt  *time.Time    `json:"fedToAgentAt,omitempty"` // non-nil once user sent this context to the agent
+}
+
 // SourceMedia represents an image or file attachment originating from Yunxiao, Dida365, or DingTalk.
 type SourceMedia struct {
 	ID         string `json:"id"`
@@ -319,6 +349,7 @@ type Task struct {
 	SourceUpdateMsg      string              `json:"sourceUpdateMsg,omitempty"`
 	DismissedSourceSig   string              `json:"dismissedSourceSig,omitempty"`
 	SourceEvents         []SourceNoticeEvent `json:"sourceEvents,omitempty"`
+	LinkedContexts       []LinkedContext     `json:"linkedContexts,omitempty"`
 	DingTalkAnchor       string              `json:"dingTalkAnchor,omitempty"`
 	DingTalkCat          string          `json:"dingTalkCat,omitempty"`
 	DingTalkConvType     string          `json:"dingTalkConvType,omitempty"` // group | dm

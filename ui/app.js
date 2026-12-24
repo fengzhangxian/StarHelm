@@ -5049,8 +5049,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     ].join('|');
     // Omit liveScreen content (and step/running-summary churn in live terminal view) from structural Focus sig
     // so streaming frames and background milestone steps patch #termScreenBody in-place without tearing down #mainStage!
+    const lcSig = (t.linkedContexts || []).map(lc => `${lc.id}:${lc.state}:${lc.fedToAgentAt ? 1 : 0}:${lc.remoteStatus || ''}:${lc.commentCount || 0}:${(lc.summary || '').slice(0, 24)}`).join('|');
     return JSON.stringify([
-      t.id, t.st, t.starred ? 1 : 0, t.title, t.description, t.priority, t.due, t.startAt, t.progress,
+      t.id, t.st, t.starred ? 1 : 0, lcSig, t.title, t.description, t.priority, t.due, t.startAt, t.progress,
       t.ownerHostId || '', t.ownerHostName || '', t.targetHostId || '', t.scheduledDispatch?.targetHostId || '', remoteSig,
       t.sourceStatus, t.sourceAssignee, t.sourceRequester, t.sourceChannel, t.sourceCreatedAt,
       t.sourceChanged ? 1 : 0, t.sourceUpdateMsg || '',
@@ -15607,6 +15608,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       progress: '新进展',
       updated: '内容更新',
       closed_at_source: '远端移除',
+      linked_context: '跨源关联',
+      yunxiao_comment: '云效评论',
     };
     return map[kind] || '来源动态';
   }
@@ -15680,6 +15683,251 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ? `共 ${events.length} 条来源变更记录（其中 ${dismissedCnt} 条已忽略，点击可查看、恢复提醒或直接处理）`
       : `查看 ${events.length} 条来源变更通知历史`;
     return `<button type="button" class="btn notice-hist-btn${isOpen ? ' is-open' : ''}${hasActive ? ' has-active' : ''}" data-toggle-notice-hist="${esc(t.id)}" title="${esc(tip)}">${hasActive ? '<i class="s-dot warn"></i>' : ''}${esc(lbl)}</button>`;
+  }
+
+  function renderLinkedSuggestBanner(t) {
+    const suggested = (t?.linkedContexts || []).filter(lc => lc && lc.state === 'suggested');
+    if (!suggested.length) return '';
+    return suggested.slice(0, 2).map(lc => {
+      const kindLbl = lc.kind === 'yunxiao' ? '云效' : '钉钉';
+      const badgeCls = lc.kind === 'yunxiao' ? 'is-yx' : 'is-dt';
+      const label = lc.kind === 'yunxiao'
+        ? `${lc.sourceRef ? lc.sourceRef + ' · ' : ''}${lc.title || ''}`
+        : `${lc.title || lc.channel || '钉钉讨论'}${lc.summary ? '：' + lc.summary : ''}`;
+      return `
+        <div class="lc-suggest-bar">
+          <div class="lc-suggest-l">
+            <span class="lc-badge ${badgeCls}">${kindLbl}</span>
+            <span class="lc-suggest-txt" title="${esc(label)}">可能相关 · ${esc(label)}</span>
+            ${lc.reason ? `<span class="lc-suggest-sub">${esc(lc.reason)}</span>` : ''}
+          </div>
+          <div class="lc-suggest-acts">
+            <button type="button" class="btn primary" data-resolve-lc="confirm" data-task-id="${esc(t.id)}" data-lc-id="${esc(lc.id)}" style="height:22px;font-size:11px;padding:0 8px">确认关联</button>
+            <button type="button" class="btn" data-resolve-lc="dismiss" data-task-id="${esc(t.id)}" data-lc-id="${esc(lc.id)}" style="height:22px;font-size:11px;padding:0 7px">忽略</button>
+          </div>
+        </div>`;
+    }).join('');
+  }
+
+  function renderLinkedContextsSection(t, opts = {}) {
+    if (!t) return '';
+    const compact = Boolean(opts.compact);
+    const items = (t.linkedContexts || []).filter(lc => lc && (lc.state === 'confirmed' || lc.state === 'suggested'));
+    const confirmed = items.filter(lc => lc.state === 'confirmed');
+    const unfedCnt = confirmed.filter(lc => !lc.fedToAgentAt).length;
+    const isTerminal = ['done', 'cancelled', 'archived'].includes(t.st);
+    const isAgentTask = ['running', 'needs_me', 'paused', 'review', 'queued'].includes(t.st);
+    const feedShortLbl = isAgentTask ? '发给智能体' : '写入补充说明';
+    const feedLbl = t.st === 'running' || t.st === 'needs_me' ? '排队发给智能体' : feedShortLbl;
+    const cardsHtml = items.length ? `
+      <div class="lc-list">
+        ${items.map(lc => {
+          const isYx = lc.kind === 'yunxiao';
+          const isSugg = lc.state === 'suggested';
+          const titleTxt = isYx
+            ? `${lc.sourceRef ? lc.sourceRef + ' ' : ''}${lc.title || '云效工作项'}`
+            : (lc.title || lc.channel || '钉钉消息');
+          const subTxt = lc.summary || lc.detail || '';
+          const fullTxt = lc.detail || subTxt;
+          const canExpand = Boolean(fullTxt && (fullTxt.length > 68 || fullTxt.includes('\n') || fullTxt !== subTxt));
+          const metaTxt = [lc.channel && !titleTxt.includes(lc.channel) ? lc.channel : '', lc.author && !titleTxt.includes(lc.author) ? lc.author : '', lc.occurredAt || ''].filter(Boolean).join(' · ');
+          return `
+            <div class="lc-card${isSugg ? ' is-suggested' : ''}">
+              <div class="lc-card-hd">
+                <span class="lc-badge ${isYx ? 'is-yx' : 'is-dt'}">${isYx ? '云效' : '钉钉'}</span>
+                <span class="lc-title" title="${esc(titleTxt)}">${esc(titleTxt)}</span>
+                ${lc.remoteStatus ? `<span class="lc-status">${esc(lc.remoteStatus)}</span>` : ''}
+                ${lc.commentCount > 0 ? `<span class="lc-status">${lc.commentCount} 评</span>` : ''}
+              </div>
+              ${subTxt ? `<div class="lc-summary${canExpand ? ' is-expandable' : ''}"${canExpand ? ` data-lc-toggle-detail="1" data-lc-short="${esc(subTxt)}" data-lc-full="${esc(fullTxt)}" title="点击展开/收起全文"` : ''}>${esc(subTxt)}</div>` : ''}
+              <div class="lc-foot">
+                <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(metaTxt || lc.reason || '')}</span>
+                <div class="lc-foot-acts">
+                  ${isSugg
+                    ? `<button type="button" class="sb-mini-act" data-resolve-lc="confirm" data-task-id="${esc(t.id)}" data-lc-id="${esc(lc.id)}" style="color:var(--accent-text,var(--accent))">确认</button><button type="button" class="sb-mini-act" data-resolve-lc="dismiss" data-task-id="${esc(t.id)}" data-lc-id="${esc(lc.id)}">忽略</button>`
+                    : `${lc.fedToAgentAt
+                        ? `<span class="lc-fed-tag" title="已同步给智能体">✓ 已同步</span>`
+                        : (!isTerminal ? `<button type="button" class="sb-mini-act" data-feed-linked-one="${esc(t.id)}" data-lc-id="${esc(lc.id)}" style="color:var(--accent-text,var(--accent))" title="${esc(feedLbl)}">${esc(feedShortLbl)}</button>` : '')}
+                      ${/^https?:\/\//i.test(String(lc.remoteUrl || '').trim()) ? `<button type="button" class="sb-mini-act" data-open-url="${esc(lc.remoteUrl)}" title="打开原链接">↗</button>` : ''}
+                      <button type="button" class="sb-mini-act" data-resolve-lc="unlink" data-task-id="${esc(t.id)}" data-lc-id="${esc(lc.id)}" title="取消关联">×</button>`}
+                </div>
+              </div>
+            </div>`;
+        }).join('')}
+      </div>` : '';
+
+    if (compact) {
+      return `
+        <div class="insp-sec">
+          <div class="insp-hd"${items.length ? '' : ' style="margin-bottom:0"'}>
+            <span>关联上下文${confirmed.length ? `（${confirmed.length}）` : ''}</span>
+            <div style="display:flex;gap:4px">
+              ${!isTerminal && unfedCnt > 0 ? `<button type="button" class="sb-mini-act" data-feed-linked-all="${esc(t.id)}" style="color:var(--accent-text,var(--accent))" title="${esc(feedLbl)}">${esc(feedShortLbl)} (${unfedCnt})</button>` : ''}
+              <button type="button" class="sb-mini-act" data-open-link-ctx="${esc(t.id)}" title="搜索并关联云效工作项或钉钉消息">+ 关联</button>
+            </div>
+          </div>
+          ${cardsHtml}
+        </div>`;
+    }
+    return `
+      <div class="sheet-sec"${items.length ? '' : ' style="padding:10px 14px"'}>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px${items.length ? ';margin-bottom:4px' : ''}">
+          <h4 style="margin:0">关联上下文${confirmed.length ? `（${confirmed.length}）` : ''}</h4>
+          <div style="display:flex;gap:6px">
+            ${unfedCnt > 0 ? `<button type="button" class="btn" data-feed-linked-all="${esc(t.id)}" style="height:24px;font-size:11.5px;padding:0 9px">${esc(feedLbl)} (${unfedCnt})</button>` : ''}
+            <button type="button" class="btn" data-open-link-ctx="${esc(t.id)}" style="height:24px;font-size:11.5px;padding:0 9px">+ 关联云效 / 钉钉</button>
+          </div>
+        </div>
+        ${cardsHtml}
+      </div>`;
+  }
+
+  function openLinkContextModal(taskId) {
+    if (!taskId) return;
+    document.getElementById('lcLinkModal')?.remove();
+    const wrap = document.createElement('div');
+    wrap.id = 'lcLinkModal';
+    wrap.className = 'lc-modal-backdrop';
+    wrap.innerHTML = `
+      <div class="lc-modal-box" role="dialog" aria-modal="true" aria-label="关联云效或钉钉内容">
+        <div class="lc-modal-hd">
+          <h3>关联云效工作项 / 钉钉消息</h3>
+          <button type="button" class="btn" id="lcModalClose" style="height:24px;padding:0 8px">关闭</button>
+        </div>
+        <div class="lc-modal-ctrl">
+          <div class="lc-modal-tabs">
+            <button type="button" class="lc-modal-tab active" data-lc-tab="all">全部</button>
+            <button type="button" class="lc-modal-tab" data-lc-tab="yunxiao">云效</button>
+            <button type="button" class="lc-modal-tab" data-lc-tab="dingtalk">钉钉</button>
+          </div>
+          <input type="text" id="lcSearchInput" class="native-input" placeholder="输入云效单号（如 WTFP-2041）或关键词搜索…" style="flex:1;height:28px;font-size:12px" />
+          <button type="button" class="btn primary" id="lcSearchBtn" style="height:28px;font-size:12px;padding:0 12px">搜索</button>
+        </div>
+        <div class="lc-modal-body" id="lcModalBody">
+          <div style="font-size:12px;color:var(--text-3);padding:12px 0;text-align:center">正在加载可关联条目…</div>
+        </div>
+      </div>`;
+    document.body.appendChild(wrap);
+
+    let curKind = 'all';
+    let lastItems = [];
+    let searchTimer = 0;
+    let searchSeq = 0;
+    const onEsc = ev => { if (ev.key === 'Escape') close(); };
+    const close = () => {
+      clearTimeout(searchTimer);
+      searchSeq++;
+      document.removeEventListener('keydown', onEsc);
+      wrap.remove();
+    };
+    document.addEventListener('keydown', onEsc);
+    wrap.addEventListener('click', ev => { if (ev.target === wrap) close(); });
+    wrap.querySelector('#lcModalClose')?.addEventListener('click', close);
+    const inputEl = wrap.querySelector('#lcSearchInput');
+    const bodyEl = wrap.querySelector('#lcModalBody');
+
+    const renderResults = (items, query) => {
+      lastItems = Array.isArray(items) ? items : [];
+      const qTrim = String(query || '').trim();
+      const serialMatch = qTrim.match(/\b([A-Za-z][A-Za-z0-9]{1,9}-\d{1,7})\b/);
+      const quickDirectHtml = (serialMatch && !lastItems.some(x => String(x.sourceRef || '').toUpperCase() === serialMatch[1].toUpperCase()))
+        ? `<div class="lc-search-row">
+            <div style="min-width:0;flex:1">
+              <div class="lc-card-hd"><span class="lc-badge is-yx">云效</span><span class="lc-title">按单号直接关联 ${esc(serialMatch[1].toUpperCase())}</span></div>
+              <div class="lc-summary">自动从云效拉取工作项标题、状态与最近评论</div>
+            </div>
+            <button type="button" class="btn primary" data-lc-bind-direct="${esc(serialMatch[1].toUpperCase())}" style="height:26px;font-size:11.5px;padding:0 10px;flex-shrink:0">关联</button>
+          </div>`
+        : '';
+      if (!lastItems.length && !quickDirectHtml) {
+        bodyEl.innerHTML = `<div style="font-size:12px;color:var(--text-3);padding:20px 0;text-align:center">未找到匹配的云效工作项或钉钉内容</div>`;
+        return;
+      }
+      bodyEl.innerHTML = quickDirectHtml + lastItems.map((it, idx) => {
+        const isYx = it.kind === 'yunxiao';
+        const title = isYx ? `${it.sourceRef ? it.sourceRef + ' ' : ''}${it.title || ''}` : (it.title || it.channel || '钉钉消息');
+        const meta = [it.channel, it.author, it.occurredAt].filter(Boolean).join(' · ');
+        return `
+          <div class="lc-search-row">
+            <div style="min-width:0;flex:1;display:flex;flex-direction:column;gap:3px">
+              <div class="lc-card-hd">
+                <span class="lc-badge ${isYx ? 'is-yx' : 'is-dt'}">${isYx ? '云效' : '钉钉'}</span>
+                <span class="lc-title" title="${esc(title)}">${esc(title)}</span>
+                ${it.remoteStatus ? `<span class="lc-status">${esc(it.remoteStatus)}</span>` : ''}
+              </div>
+              ${it.summary ? `<div class="lc-summary">${esc(it.summary)}</div>` : ''}
+              ${meta ? `<div style="font-size:10.5px;color:var(--text-3)">${esc(meta)}</div>` : ''}
+            </div>
+            <button type="button" class="btn primary" data-lc-bind-idx="${idx}" style="height:26px;font-size:11.5px;padding:0 10px;flex-shrink:0">关联</button>
+          </div>`;
+      }).join('');
+    };
+
+    const doSearch = async () => {
+      const mySeq = ++searchSeq;
+      const q = String(inputEl?.value || '').trim();
+      bodyEl.innerHTML = `<div style="font-size:12px;color:var(--text-3);padding:16px 0;text-align:center">搜索中…</div>`;
+      try {
+        const res = await callBackend('searchLinkableContexts', { taskId, query: q, kind: curKind });
+        if (mySeq !== searchSeq) return;
+        renderResults(res?.items || [], q);
+      } catch (err) {
+        if (mySeq !== searchSeq) return;
+        bodyEl.innerHTML = `<div style="font-size:12px;color:var(--danger);padding:16px 0;text-align:center">搜索失败：${esc(err?.message || err)}</div>`;
+      }
+    };
+
+    wrap.querySelectorAll('[data-lc-tab]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        curKind = btn.dataset.lcTab || 'all';
+        wrap.querySelectorAll('[data-lc-tab]').forEach(b => b.classList.toggle('active', b === btn));
+        void doSearch();
+      });
+    });
+    wrap.querySelector('#lcSearchBtn')?.addEventListener('click', () => void doSearch());
+    inputEl?.addEventListener('keydown', ev => {
+      if (ev.key === 'Enter') { ev.preventDefault(); clearTimeout(searchTimer); void doSearch(); }
+    });
+    inputEl?.addEventListener('input', () => {
+      clearTimeout(searchTimer);
+      const q = String(inputEl.value || '').trim();
+      if (q.length === 1) return;
+      searchTimer = setTimeout(() => void doSearch(), 380);
+    });
+
+    bodyEl?.addEventListener('click', async ev => {
+      const directBtn = ev.target.closest('[data-lc-bind-direct]');
+      const idxBtn = ev.target.closest('[data-lc-bind-idx]');
+      const btn = directBtn || idxBtn;
+      if (!btn) return;
+      const ctxPayload = directBtn
+        ? { kind: 'yunxiao', sourceRef: directBtn.dataset.lcBindDirect, title: directBtn.dataset.lcBindDirect }
+        : lastItems[Number(idxBtn.dataset.lcBindIdx)];
+      if (!ctxPayload) return;
+      btn.disabled = true;
+      btn.textContent = '关联中…';
+      try {
+        const res = await callBackend('linkContextToTask', { taskId, context: ctxPayload, lean: true });
+        const sv = Number(res?.stateVersion || 0);
+        if (sv > (ui.appliedStateVersion || 0)) ui.appliedStateVersion = sv;
+        if (res?.task) {
+          const idx = (ui.snap?.tasks || []).findIndex(x => x.id === taskId);
+          if (idx >= 0) ui.snap.tasks[idx] = res.task;
+          ui.snapSeq++;
+          ui.lastFocusSig = '';
+          renderSidebar();
+          if (ui.canvasMode === 'focus' && ui.selectedId === taskId) renderFocus();
+        }
+        toast('已关联到当前任务');
+        close();
+      } catch (err) {
+        btn.disabled = false;
+        btn.textContent = '关联';
+        toast('关联失败：' + (err?.message || err));
+      }
+    });
+
+    setTimeout(() => { inputEl?.focus(); void doSearch(); }, 20);
   }
 
   function renderSourceNoticeHistoryDrawer(t) {
@@ -15972,6 +16220,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         <div class="banner-strip is-${inboxTone}">
           <span class="banner-msg" title="${esc(stripMdPlain(t.sourceUpdateMsg || ''))}"><i class="s-dot ${inboxDot}" style="margin-right:6px"></i>${renderMdInline(t.sourceUpdateMsg || '来源侧有新进展', t.id, { plain: true })}</span>
           <div class="banner-acts">
+            ${inboxTone !== 'danger' ? `<button type="button" class="btn primary" data-feed-linked-all="${esc(t.id)}" style="height:23px;font-size:11px;padding:0 8px" title="将新增关联内容写入任务补充说明">写入补充说明</button>` : ''}
             ${(t.sourceEvents || []).length ? `<button type="button" class="btn" data-toggle-notice-hist="${esc(t.id)}" style="height:23px;font-size:11px;padding:0 8px">历史 (${(t.sourceEvents || []).length})</button>` : ''}
             <button type="button" class="btn" data-dismiss-upd="${esc(t.id)}" style="height:23px;font-size:11px;padding:0 8px" title="忽略并收起到来源历史（随时可找回）">忽略</button>
           </div>
@@ -16025,6 +16274,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           </div>
         </div>
         ${inboxBanner}
+        ${renderLinkedSuggestBanner(t)}
         ${renderSourceNoticeHistoryDrawer(t)}
         ${window.StarHelmSmart?.renderReleasePipelineTaskBar?.(t) || ''}
         <div class="focus-grid${ui.inspectorCollapsed ? ' is-insp-hidden' : ''}" id="focusGrid">
@@ -16033,6 +16283,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               <div class="inbox-sheet">
                 ${window.StarHelmSmart?.renderInboxSmartStrip?.(t) || ''}
                 ${renderProvenanceStrip(t)}
+                ${renderLinkedContextsSection(t, { compact: false })}
                 ${window.StarHelmSmart?.renderSplitChildrenSection?.(t, { compact: false }) || ''}
                 <div class="sheet-sec">
                   <h4>已解析来源上下文</h4>
@@ -16119,6 +16370,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         <span class="banner-msg" title="${esc(stripMdPlain(updMsg || '来源侧有新进展'))}"><i class="s-dot ${bannerDot}" style="margin-right:6px"></i>${renderMdInline(updMsg || '来源侧有新进展', t.id, { plain: true })}</span>
         <div class="banner-acts">
           ${smartBannerAction}
+          ${bannerTone !== 'danger' && ['running', 'needs_me', 'paused', 'review', 'queued'].includes(t.st) ? `<button type="button" class="btn primary" data-feed-linked-all="${esc(t.id)}" style="height:23px;font-size:11px;padding:0 8px" title="${t.st === 'running' || t.st === 'needs_me' ? '不打断当前轮次，排队发给智能体处理' : '将最新关联内容发给智能体继续处理'}">发给智能体</button>` : ''}
           ${noticeHistCount > 0 ? `<button type="button" class="btn" data-toggle-notice-hist="${esc(t.id)}" style="height:23px;font-size:11px;padding:0 8px" title="查看全部来源变更通知历史">历史 (${noticeHistCount})</button>` : ''}
           <button type="button" class="btn" data-dismiss-upd="${esc(t.id)}" style="height:23px;font-size:11px;padding:0 8px" title="忽略并收起到来源历史（随时可找回）">忽略</button>
         </div>
@@ -16464,6 +16716,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         </div>
       </div>
       ${sourceBanner}
+      ${renderLinkedSuggestBanner(t)}
       ${conflictBanner}
       ${remoteBanner}
       ${renderSourceNoticeHistoryDrawer(t)}
@@ -16704,6 +16957,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const isDesktopBay = t.bay === 'orca' || t.bay === 't3code';
     return `
       ${renderExecutionListSection(t)}
+      ${renderLinkedContextsSection(t, { compact: true })}
       ${window.StarHelmSmart?.renderSplitChildrenSection?.(t, { compact: true }) || ''}
       <div class="insp-sec">
         <div class="insp-hd"><span>需求内容</span><div style="display:flex;gap:4px">${(() => {
@@ -26924,6 +27178,73 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         try { setSnapshot(await callBackend('syncSourceUpdate', { taskId: su.dataset.syncUpd })); toast('已同步来源更新给智能体'); }
         catch (err) { toast('同步更新失败：' + (err?.message || err)); }
       });
+      return;
+    }
+    const feedAllBtn = e.target.closest('[data-feed-linked-all]');
+    const feedOneBtn = e.target.closest('[data-feed-linked-one]');
+    if (feedAllBtn || feedOneBtn) {
+      const btn = feedAllBtn || feedOneBtn;
+      const tid = feedAllBtn ? feedAllBtn.dataset.feedLinkedAll : feedOneBtn.dataset.feedLinkedOne;
+      const lcId = feedOneBtn ? (feedOneBtn.dataset.lcId || '') : '';
+      await runGuardedAction('feedLC:' + tid + ':' + lcId, btn, async () => {
+        try {
+          const res = await callBackend('feedLinkedContextToAgent', { taskId: tid, contextId: lcId, lean: true });
+          const sv = Number(res?.stateVersion || 0);
+          if (sv > (ui.appliedStateVersion || 0)) ui.appliedStateVersion = sv;
+          if (res?.task) {
+            const idx = (ui.snap?.tasks || []).findIndex(x => x.id === tid);
+            if (idx >= 0) ui.snap.tasks[idx] = res.task;
+            ui.snapSeq++;
+            ui.lastFocusSig = '';
+            renderSidebar();
+            if (ui.canvasMode === 'focus' && ui.selectedId === tid) renderFocus();
+          }
+          const m = res?.mode;
+          toast(m === 'queued' ? '已排队，本轮结束后自动发给智能体' : m === 'sent' ? '已发送给智能体继续处理' : '已写入任务补充说明');
+        } catch (err) {
+          toast('发送失败：' + (err?.message || err));
+        }
+      });
+      return;
+    }
+    const resolveLcBtn = e.target.closest('[data-resolve-lc]');
+    if (resolveLcBtn) {
+      const act = resolveLcBtn.dataset.resolveLc;
+      const tid = resolveLcBtn.dataset.taskId;
+      const lcId = resolveLcBtn.dataset.lcId;
+      await runGuardedAction('resolveLC:' + tid + ':' + lcId + ':' + act, resolveLcBtn, async () => {
+        try {
+          const res = await callBackend('resolveLinkedContext', { taskId: tid, contextId: lcId, action: act, lean: true });
+          const sv = Number(res?.stateVersion || 0);
+          if (sv > (ui.appliedStateVersion || 0)) ui.appliedStateVersion = sv;
+          if (res?.task) {
+            const idx = (ui.snap?.tasks || []).findIndex(x => x.id === tid);
+            if (idx >= 0) ui.snap.tasks[idx] = res.task;
+            ui.snapSeq++;
+            ui.lastFocusSig = '';
+            renderSidebar();
+            if (ui.canvasMode === 'focus' && ui.selectedId === tid) renderFocus();
+          }
+          toast(act === 'confirm' ? '已确认关联到当前任务' : act === 'unlink' ? '已取消关联' : '已忽略该推荐');
+        } catch (err) {
+          toast('操作失败：' + (err?.message || err));
+        }
+      });
+      return;
+    }
+    const lcToggleEl = e.target.closest('[data-lc-toggle-detail]');
+    if (lcToggleEl) {
+      const card = lcToggleEl.closest('.lc-card');
+      if (card) {
+        const nextExp = !card.classList.contains('is-expanded');
+        card.classList.toggle('is-expanded', nextExp);
+        lcToggleEl.textContent = nextExp ? (lcToggleEl.dataset.lcFull || '') : (lcToggleEl.dataset.lcShort || '');
+      }
+      return;
+    }
+    const openLinkCtxBtn = e.target.closest('[data-open-link-ctx]');
+    if (openLinkCtxBtn) {
+      openLinkContextModal(openLinkCtxBtn.dataset.openLinkCtx);
       return;
     }
     const du = e.target.closest('[data-dismiss-upd]');

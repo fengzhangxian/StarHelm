@@ -377,6 +377,212 @@ func (s *Syncer) UpdateRemoteTask(ctx context.Context, cfg domain.AppSettings, t
 	return nil
 }
 
+// ResolveYunxiaoOrgID returns the configured or auto-discovered Yunxiao organization ID.
+func (s *Syncer) ResolveYunxiaoOrgID(ctx context.Context, cfg domain.AppSettings) string {
+	for _, a := range s.adapters {
+		if y, ok := a.(*YunxiaoAdapter); ok {
+			return y.ResolveOrgID(ctx, cfg)
+		}
+	}
+	return strings.TrimSpace(cfg.YunxiaoOrgID)
+}
+
+// SearchRemoteYunxiaoWorkItems searches Yunxiao work items by serial number (e.g. WTFP-2041) or keyword
+// via the configured Yunxiao MCP adapter so users can manually bind any work item (even assigned to colleagues).
+func (s *Syncer) SearchRemoteYunxiaoWorkItems(ctx context.Context, cfg domain.AppSettings, query string) []domain.LinkedContext {
+	for _, a := range s.adapters {
+		if y, ok := a.(*YunxiaoAdapter); ok {
+			return y.SearchWorkItemsForLink(ctx, cfg, query)
+		}
+	}
+	return nil
+}
+
+// FetchRemoteYunxiaoWorkItem retrieves fresh metadata (title, status, description, URL, assignee) for one
+// Yunxiao work item by serial or ID.
+func (s *Syncer) FetchRemoteYunxiaoWorkItem(ctx context.Context, cfg domain.AppSettings, serialOrID string) (domain.LinkedContext, bool) {
+	for _, a := range s.adapters {
+		if y, ok := a.(*YunxiaoAdapter); ok {
+			return y.FetchWorkItemForLink(ctx, cfg, serialOrID)
+		}
+	}
+	return domain.LinkedContext{}, false
+}
+
+// correlateYunxiaoTasksToActive matches freshly fetched Yunxiao work items against open DingTalk/local tasks
+// and refreshes already-confirmed Yunxiao linked contexts when their remote status or description changed.
+func (s *Syncer) correlateYunxiaoTasksToActive(ctx context.Context, incoming []domain.Task) int {
+	if len(incoming) == 0 || s.store == nil {
+		return 0
+	}
+	allTasks, err := s.store.ListTasksLight(ctx)
+	if err != nil || len(allTasks) == 0 {
+		return 0
+	}
+	incByExt := make(map[string]domain.Task, len(incoming))
+	incBySerial := make(map[string]domain.Task, len(incoming))
+	for _, inc := range incoming {
+		if ext := strings.TrimSpace(inc.ExternalID); ext != "" {
+			incByExt[ext] = inc
+		}
+		for _, k := range ExtractIssueKeys(inc.SourceLabel + "\n" + inc.Title) {
+			incBySerial[k] = inc
+		}
+	}
+
+	mutated := 0
+	now := time.Now().UTC()
+
+	// 1. Refresh already-confirmed linked Yunxiao items on open tasks
+	for _, t := range allTasks {
+		if !isCorrelatableTaskStatus(t.Status) || len(t.LinkedContexts) == 0 {
+			continue
+		}
+		var updates []domain.Task
+		for _, lc := range t.LinkedContexts {
+			if lc.Kind != "yunxiao" || lc.State != "confirmed" {
+				continue
+			}
+			var hit domain.Task
+			found := false
+			if lc.ExternalID != "" {
+				if v, ok := incByExt[strings.TrimSpace(lc.ExternalID)]; ok {
+					hit = v
+					found = true
+				}
+			}
+			if !found && lc.SourceRef != "" {
+				if v, ok := incBySerial[strings.ToUpper(strings.TrimSpace(lc.SourceRef))]; ok {
+					hit = v
+					found = true
+				}
+			}
+			if found {
+				nextSummary := truncate(strings.TrimSpace(hit.Description), 140)
+				if lc.RemoteStatus != hit.SourceStatus || lc.Title != hit.Title || (nextSummary != "" && lc.Summary != nextSummary && lc.CommentCount == 0) {
+					updates = append(updates, hit)
+				}
+			}
+		}
+		if len(updates) == 0 {
+			continue
+		}
+		_, uErr := s.store.UpdateTask(ctx, t.ID, func(cur *domain.Task) (bool, error) {
+			changed := false
+			for _, hit := range updates {
+				serial := extractYunxiaoSerialFromLabel(hit.SourceLabel)
+				if serial == "" {
+					serial = hit.ExternalID
+				}
+				prevStatus := ""
+				hasComments := false
+				for _, ex := range cur.LinkedContexts {
+					if ex.Kind == "yunxiao" && (strings.EqualFold(ex.SourceRef, serial) || (ex.ExternalID != "" && ex.ExternalID == hit.ExternalID)) {
+						prevStatus = ex.RemoteStatus
+						hasComments = ex.CommentCount > 0
+						break
+					}
+				}
+				lc := domain.LinkedContext{
+					Kind:         "yunxiao",
+					State:        "confirmed",
+					MatchType:    "issue_key",
+					Title:        hit.Title,
+					Author:       fallbackStr(hit.SourceAssignee, hit.SourceRequester),
+					Channel:      hit.SourceProject,
+					SourceRef:    serial,
+					ExternalID:   hit.ExternalID,
+					RemoteURL:    hit.SourceURL,
+					RemoteStatus: hit.SourceStatus,
+					OccurredAt:   hit.SourceCreatedAt,
+					UpdatedAt:    now,
+				}
+				if !hasComments {
+					lc.Summary = truncate(strings.TrimSpace(hit.Description), 140)
+					lc.Detail = truncate(strings.TrimSpace(hit.Description), 1500)
+				}
+				if added, upd := UpsertLinkedContext(cur, lc); added || upd {
+					changed = true
+					if prevStatus != "" && hit.SourceStatus != "" && prevStatus != hit.SourceStatus && isActivelyWorkingStatus(cur.Status) {
+						cur.SourceChanged = true
+						cur.SourceUpdateMsg = fmt.Sprintf("关联云效单 %s 状态变更：%s → %s", serial, prevStatus, hit.SourceStatus)
+						AppendSourceNoticeEvent(cur, "linked_context", hit.SourceStatus, hit.SourceAssignee, cur.SourceUpdateMsg, false)
+					}
+				}
+			}
+			return changed, nil
+		})
+		if uErr == nil {
+			mutated++
+		}
+	}
+
+	// 2. Auto-correlate incoming Yunxiao work items against open DingTalk/local tasks
+	// Pre-filter candidate tasks once (avoids scanning hundreds of archived/done/Yunxiao tasks per incoming item).
+	candidateTasks := make([]domain.Task, 0, 24)
+	for _, t := range allTasks {
+		if t.Source != domain.SourceYunxiao && isCorrelatableTaskStatus(t.Status) {
+			candidateTasks = append(candidateTasks, t)
+		}
+	}
+	if len(candidateTasks) == 0 {
+		return mutated
+	}
+	for _, inc := range incoming {
+		matches := MatchYunxiaoToActiveTasks(candidateTasks, inc)
+		if len(matches) == 0 {
+			continue
+		}
+		serial := extractYunxiaoSerialFromLabel(inc.SourceLabel)
+		if serial == "" {
+			if keys := ExtractIssueKeys(inc.Title); len(keys) > 0 {
+				serial = keys[0]
+			} else {
+				serial = inc.ExternalID
+			}
+		}
+		for _, m := range matches {
+			lc := domain.LinkedContext{
+				Kind:         "yunxiao",
+				State:        m.State,
+				MatchType:    m.MatchType,
+				Confidence:   m.Confidence,
+				Reason:       m.Reason,
+				Title:        inc.Title,
+				Summary:      truncate(strings.TrimSpace(inc.Description), 140),
+				Detail:       truncate(strings.TrimSpace(inc.Description), 1500),
+				Author:       fallbackStr(inc.SourceAssignee, inc.SourceRequester),
+				Channel:      inc.SourceProject,
+				SourceRef:    serial,
+				ExternalID:   inc.ExternalID,
+				RemoteURL:    inc.SourceURL,
+				RemoteStatus: inc.SourceStatus,
+				OccurredAt:   inc.SourceCreatedAt,
+				LinkedAt:     now,
+				UpdatedAt:    now,
+			}
+			didWrite := false
+			_, uErr := s.store.UpdateTask(ctx, m.TaskID, func(cur *domain.Task) (bool, error) {
+				added, upd := UpsertLinkedContext(cur, lc)
+				if !added && !upd {
+					return false, nil
+				}
+				didWrite = true
+				if added && m.State == "confirmed" && isActivelyWorkingStatus(cur.Status) {
+					cur.SourceChanged = true
+					cur.SourceUpdateMsg = fmt.Sprintf("已自动关联云效工作项 %s（%s）", serial, truncate(inc.Title, 40))
+					AppendSourceNoticeEvent(cur, "linked_context", inc.SourceStatus, inc.SourceAssignee, cur.SourceUpdateMsg, false)
+				}
+				return true, nil
+			})
+			if uErr == nil && didWrite {
+				mutated++
+			}
+		}
+	}
+	return mutated
+}
+
 // FetchTaskMeta retrieves tool-specific comments, workflow statuses, and assignable members for a task.
 func (s *Syncer) FetchTaskMeta(ctx context.Context, cfg domain.AppSettings, task domain.Task) (domain.TaskRemoteMeta, error) {
 	if task.Source == domain.SourceLocal || task.ExternalID == "" || IsPureNativeDingTalk(task) || (isDidaTask(task) && !cfg.EffectiveFeatures().Dida365) {
@@ -916,6 +1122,12 @@ func (s *Syncer) syncOneWithChangesLocked(ctx context.Context, cfg domain.AppSet
 		}
 	}
 
+	if a.ID() == "yunxiao" && len(res.Tasks) > 0 {
+		if corrMut := s.correlateYunxiaoTasksToActive(ctx, res.Tasks); corrMut > 0 {
+			mutatedCount += corrMut
+		}
+	}
+
 	// Enforce §4.2 Table & strict source filter alignment:
 	// - When res.Complete == true (no fetch errors), ANY unseen inbox task for this adapter is either closed/deleted at source
 	//   OR no longer matches the user's current Settings filter (time range / inbox toggle / included or excluded lists / projects),
@@ -1163,6 +1375,13 @@ func mergeRichLocalTaskFields(dst *domain.Task, src domain.Task) bool {
 	if !dst.Starred && src.Starred {
 		dst.Starred = true
 		changed = true
+	}
+	if len(src.LinkedContexts) > 0 {
+		for _, lc := range src.LinkedContexts {
+			if added, updated := UpsertLinkedContext(dst, lc); added || updated {
+				changed = true
+			}
+		}
 	}
 	if len(src.SourceMedia) > 0 {
 		mergedMedia := MergeSourceMedia(dst.SourceMedia, src.SourceMedia)

@@ -262,6 +262,8 @@ export interface MobileTaskSummary {
   priority: number;
   pinned?: boolean;
   starred?: boolean;
+  linkedCount?: number;
+  pendingLinkedCount?: number;
   repoName?: string;
   repoPath?: string;
   stationId?: string;
@@ -774,6 +776,40 @@ export interface ApplyTaskSplitResult {
   warnings?: string[];
 }
 
+export interface LinkedContextItem {
+  id: string;
+  kind: 'dingtalk' | 'yunxiao' | string;
+  state: 'confirmed' | 'suggested' | 'dismissed' | string;
+  matchType?: string;
+  confidence?: number;
+  reason?: string;
+  title?: string;
+  summary?: string;
+  detail?: string;
+  author?: string;
+  channel?: string;
+  sourceRef?: string;
+  externalId?: string;
+  remoteUrl?: string;
+  remoteStatus?: string;
+  cid?: string;
+  msgId?: string;
+  commentCount?: number;
+  lastCommentId?: string;
+  media?: Array<{
+    id: string;
+    name: string;
+    kind: string;
+    localPath?: string;
+    remoteUrl?: string;
+    previewUrl?: string;
+  }>;
+  occurredAt?: string;
+  linkedAt?: string;
+  updatedAt?: string;
+  fedToAgentAt?: string;
+}
+
 export interface MobileTaskDetail {
   id: string;
   title: string;
@@ -812,6 +848,7 @@ export interface MobileTaskDetail {
   progress?: number;
   pinned?: boolean;
   starred?: boolean;
+  linkedContexts?: LinkedContextItem[];
   handedOffTo?: string;
   handedOffToId?: string;
   fields?: Array<{ k: string; v: string }>;

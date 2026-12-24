@@ -1248,6 +1248,7 @@ func (s *Scheduler) checkYunxiaoComments(ctx context.Context, bypassLease bool) 
 	}
 	s.mu.Unlock()
 	if len(eligible) == 0 {
+		s.refreshLinkedYunxiaoComments(ctx, cfg)
 		return
 	}
 
@@ -1348,6 +1349,11 @@ func (s *Scheduler) checkYunxiaoComments(ctx context.Context, bypassLease bool) 
 				author, kind, snippet = a, k, sn
 				finalMerged = mergedComments(remote)
 				cur.Comments = finalMerged
+				if author != "" && (cur.Status == domain.StatusRunning || cur.Status == domain.StatusNeedsMe || cur.Status == domain.StatusPaused || cur.Status == domain.StatusReview || cur.Status == domain.StatusQueued) {
+					cur.SourceChanged = true
+					cur.SourceUpdateMsg = fmt.Sprintf("云效有新评论（%s）：%s", author, clipLinkedSnippet(snippet, 90))
+					sources.AppendSourceNoticeEvent(cur, "yunxiao_comment", cur.SourceStatus, author, cur.SourceUpdateMsg, false)
+				}
 				cur.UpdatedAt = time.Now().UTC()
 				return true, nil
 			})
@@ -1386,6 +1392,7 @@ func (s *Scheduler) checkYunxiaoComments(ctx context.Context, bypassLease bool) 
 		}(task)
 	}
 	wg.Wait()
+	s.refreshLinkedYunxiaoComments(ctx, cfg)
 }
 
 // CreateTask creates a new task locally, and optionally pushes it immediately to Dida365 or Yunxiao (two-way sync).

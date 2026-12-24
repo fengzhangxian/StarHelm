@@ -1051,6 +1051,7 @@ func cloneSplitChildren(in []domain.SplitChildRecord) []domain.SplitChildRecord 
 func taskHasExtraCloneableFields(t *domain.Task) bool {
 	return (t.Tags != nil && len(t.Tags) == 0) ||
 		t.SourceEvents != nil ||
+		t.LinkedContexts != nil ||
 		t.Fields != nil ||
 		t.Comments != nil ||
 		t.SourceMedia != nil ||
@@ -1084,6 +1085,20 @@ func cloneTaskExtraInPlace(t *domain.Task) {
 		cp := make([]domain.SourceNoticeEvent, len(t.SourceEvents))
 		copy(cp, t.SourceEvents)
 		t.SourceEvents = cp
+	}
+	if t.LinkedContexts != nil {
+		cp := make([]domain.LinkedContext, len(t.LinkedContexts))
+		for i := range t.LinkedContexts {
+			lc := t.LinkedContexts[i]
+			if lc.Media != nil {
+				m := make([]domain.SourceMedia, len(lc.Media))
+				copy(m, lc.Media)
+				lc.Media = m
+			}
+			lc.FedToAgentAt = cloneTimePtr(lc.FedToAgentAt)
+			cp[i] = lc
+		}
+		t.LinkedContexts = cp
 	}
 	if t.Fields != nil {
 		cp := make([]domain.TaskField, len(t.Fields))
