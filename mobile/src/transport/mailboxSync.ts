@@ -1103,6 +1103,7 @@ function normalizeSnapshotTasks(rawObj: unknown): MobileTaskSummary[] {
       dueAt: typeof t.dueAt === 'string' ? t.dueAt : typeof t.due === 'string' ? t.due : undefined,
       priority: typeof t.priority === 'number' ? t.priority : 0,
       pinned: Boolean(t.pinned),
+      starred: Boolean(t.starred),
       repoName: typeof t.repoName === 'string' ? t.repoName : typeof t.repo === 'string' ? t.repo : undefined,
       stationId: typeof t.stationId === 'string' ? t.stationId : undefined,
       model: typeof t.model === 'string' ? t.model : undefined,
@@ -1171,6 +1172,7 @@ interface TaskReplayState {
   dueAt?: string;
   priority: number;
   pinned: boolean;
+  starred: boolean;
   repoName?: string;
   stationId?: string;
   model?: string;
@@ -1572,6 +1574,7 @@ export function replaySyncOpsToTasks(
       dueAt: t.dueAt,
       priority: typeof t.priority === 'number' ? t.priority : 0,
       pinned: Boolean(t.pinned),
+      starred: Boolean(t.starred),
       repoName: t.repoName,
       stationId: t.stationId,
       model: t.model,
@@ -1737,6 +1740,7 @@ export function replaySyncOpsToTasks(
         tags: new Set<string>(),
         priority: 0,
         pinned: false,
+        starred: false,
         hasCheckpoint: false,
         createdAt: b?.fallbackIso || '',
         createdAtExplicit: false,
@@ -1838,6 +1842,9 @@ export function replaySyncOpsToTasks(
         break;
       case 'pinned':
         st.pinned = Boolean(val);
+        break;
+      case 'starred':
+        st.starred = Boolean(val);
         break;
       case 'repo_label':
       case 'repoName':
@@ -2002,7 +2009,7 @@ export function replaySyncOpsToTasks(
 
   const out: MobileTaskSummary[] = [];
   for (const [syncKey, st] of states.entries()) {
-    if (st.manuallyArchived) {
+    if (st.manuallyArchived && !st.starred) {
       continue;
     }
     if (tombstones.has(syncKey)) {
@@ -2058,6 +2065,7 @@ export function replaySyncOpsToTasks(
       dueAt: st.dueAt,
       priority: st.priority,
       pinned: st.pinned,
+      starred: st.starred,
       repoName: st.repoName,
       stationId: st.stationId,
       model: st.model,

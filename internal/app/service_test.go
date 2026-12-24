@@ -407,6 +407,23 @@ func TestServiceDefaultWorkspaceAndRemoveRepo(t *testing.T) {
 		t.Fatalf("expected closed task to be StatusDone and unpinned, got st=%s pinned=%v", got1.Status, got1.Pinned)
 	}
 
+	// 5b) toggleStarTask works on any status (done/shelved/inbox), survives status changes, and protects from ArchiveAllHistory
+	starResAny, err := svc.Call(ctx, "toggleStarTask", mustMarshal(map[string]any{"taskId": t1.ID, "lean": true}))
+	if err != nil || starResAny.(map[string]any)["starred"] != true {
+		t.Fatalf("toggleStarTask failed on done task: res=%v err=%v", starResAny, err)
+	}
+	if _, err := sched.ArchiveAllHistory(ctx); err != nil {
+		t.Fatalf("ArchiveAllHistory failed: %v", err)
+	}
+	gotStarred, _ := st.GetTask(ctx, t1.ID)
+	if gotStarred == nil || !gotStarred.Starred || gotStarred.Status != domain.StatusDone {
+		t.Fatalf("expected starred done task to remain starred and unarchived, got %+v", gotStarred)
+	}
+	unstarResAny, err := svc.Call(ctx, "toggleStarTask", mustMarshal(map[string]any{"taskId": t1.ID, "lean": true}))
+	if err != nil || unstarResAny.(map[string]any)["starred"] != false {
+		t.Fatalf("toggleStarTask unstar failed: res=%v err=%v", unstarResAny, err)
+	}
+
 	// 6) attachBytes -> removeAttachment removes both SQLite record and read-only file on disk
 	tAtt, _ := sched.CreateTask(ctx, "local", "派发附件删除测试", "", "", "", 0, false)
 	attResAny, err := svc.Call(ctx, "attachBytes", mustMarshal(map[string]any{

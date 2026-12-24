@@ -2202,7 +2202,7 @@ func (s *Store) ListTasksForMobile(ctx context.Context) ([]domain.Task, error) {
 	var out []domain.Task
 	err := s.withTaskCache(ctx, true, func(st *taskCacheState) {
 		for i := range st.orderedTasks {
-			if st.orderedTasks[i].Status == domain.StatusArchived && !isHandedOffTaskForMobile(st.orderedTasks[i]) {
+			if st.orderedTasks[i].Status == domain.StatusArchived && !st.orderedTasks[i].Starred && !isHandedOffTaskForMobile(st.orderedTasks[i]) {
 				continue
 			}
 			t := cloneTaskBase(st.orderedTasks[i])

@@ -1428,6 +1428,7 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 				"stationId":    t.StationID,
 				"repoPath":     t.RepoPath,
 				"pinned":       t.Pinned,
+				"starred":      t.Starred,
 				"tags":         t.Tags,
 				"subtaskCount": len(t.Subtasks),
 			}

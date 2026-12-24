@@ -71,6 +71,7 @@ interface TaskAttributeSheetProps {
   onOpenSplit?: () => void;
   onCloseTask?: () => void;
   onTogglePin: () => Promise<void>;
+  onToggleStar?: () => Promise<void>;
   onToggleShelve: () => Promise<void>;
   onReopenTask: () => Promise<void>;
   onArchiveTask: () => Promise<void>;
@@ -96,6 +97,7 @@ export function TaskAttributeSheet({
   onOpenSplit,
   onCloseTask,
   onTogglePin,
+  onToggleStar,
   onToggleShelve,
   onReopenTask,
   onArchiveTask,
@@ -465,6 +467,35 @@ export function TaskAttributeSheet({
                       }}
                     >
                       {task.st === 'shelved' ? '恢复搁置' : '暂时搁置'}
+                    </Text>
+                  </Pressable>
+                )}
+                {onToggleStar && (
+                  <Pressable
+                    disabled={!canEdit || saving}
+                    onPress={async () => {
+                      Haptics.selectionAsync().catch(() => {});
+                      await onToggleStar();
+                      onClose();
+                    }}
+                    style={[
+                      styles.presetChip,
+                      {
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 5,
+                        backgroundColor: task.starred ? theme.warnSoft : theme.sub,
+                        borderColor: task.starred ? theme.warnBorder : theme.border,
+                      },
+                    ]}
+                  >
+                    <Ionicons
+                      name={task.starred ? 'bookmark' : 'bookmark-outline'}
+                      size={14}
+                      color={task.starred ? theme.warn : theme.text2}
+                    />
+                    <Text style={{ color: task.starred ? theme.warn : theme.text1, fontSize: 13, fontWeight: '600' }}>
+                      {task.starred ? '取消收藏' : '收藏'}
                     </Text>
                   </Pressable>
                 )}
@@ -1050,6 +1081,18 @@ export function TaskAttributeSheet({
               disabled={!canEdit}
               onPress={() => onSwitchMode('edit')}
             />
+            {onToggleStar && (
+              <ActionRow
+                theme={theme}
+                icon={task.starred ? 'bookmark' : 'bookmark-outline'}
+                label={task.starred ? '取消收藏' : '收藏任务'}
+                disabled={!canEdit || saving}
+                onPress={async () => {
+                  await onToggleStar();
+                  onClose();
+                }}
+              />
+            )}
             <ActionRow
               theme={theme}
               icon={task.pinned ? 'pin' : 'pin-outline'}

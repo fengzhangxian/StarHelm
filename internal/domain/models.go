@@ -346,6 +346,7 @@ type Task struct {
 	ScheduledDispatchAt *time.Time       `json:"scheduledDispatchAt,omitempty"`
 	ScheduledDispatch   *DispatchRequest `json:"scheduledDispatch,omitempty"`
 	Pinned              bool             `json:"pinned,omitempty"`
+	Starred             bool             `json:"starred,omitempty"`
 	ManuallyArchived    bool             `json:"manuallyArchived,omitempty"`
 	HandedOffTo         string           `json:"handedOffTo,omitempty"`
 	HandedOffToID       string           `json:"handedOffToId,omitempty"`

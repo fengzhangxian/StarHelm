@@ -63,6 +63,7 @@ export type TaskSectionTone =
   | 'accent'
   | 'muted'
   | 'done'
+  | 'starred'
   | 'shelved'
   | 'attn'
   | 'active'
@@ -92,6 +93,7 @@ export type TaskListRow =
     };
 
 export const DESKTOP_GROUP_DOT_COLORS = {
+  starred: '#f59e0b',
   shelved: '#7c5cff',
   attn: '#b26bff',
   active: '#38bdf8',
@@ -808,6 +810,7 @@ export function buildTaskBucketRows(opts: BuildBucketsOptions): BuildBucketsResu
 
   // Desktop-aligned left sidebar grouping for the default All + All view
   if (timeScope === 'all' && statusFilter === 'all') {
+    const starredRaw: MobileTaskSummary[] = [];
     const shelvedRaw: MobileTaskSummary[] = [];
     const attnRaw: MobileTaskSummary[] = [];
     const activeRaw: MobileTaskSummary[] = [];
@@ -825,6 +828,10 @@ export function buildTaskBucketRows(opts: BuildBucketsOptions): BuildBucketsResu
       if (!meta) continue;
       if (!matchesAdvancedFiltersWithMeta(t, meta, filters, qLower)) continue;
 
+      if (t.starred) {
+        starredRaw.push(t);
+        continue;
+      }
       if (isHandedOffTask(t)) {
         handedOffRaw.push(t);
         continue;
@@ -868,6 +875,7 @@ export function buildTaskBucketRows(opts: BuildBucketsOptions): BuildBucketsResu
       }
     }
 
+    const starred = sortTaskList(starredRaw, filters.sortBy, filters.sortOrder, idx.now, idx);
     const shelved = sortTaskList(shelvedRaw, filters.sortBy, filters.sortOrder, idx.now, idx);
     const attn = sortTaskList(attnRaw, filters.sortBy, filters.sortOrder, idx.now, idx);
     const active = sortTaskList(activeRaw, filters.sortBy, filters.sortOrder, idx.now, idx);
@@ -883,6 +891,7 @@ export function buildTaskBucketRows(opts: BuildBucketsOptions): BuildBucketsResu
     const isSearching = qLower.length > 0;
     const hasNarrowFilter = hasNarrowTaskFilter(filters, qLower);
     const nonHistoryCount =
+      starred.length +
       shelved.length +
       attn.length +
       active.length +
@@ -935,6 +944,18 @@ export function buildTaskBucketRows(opts: BuildBucketsOptions): BuildBucketsResu
         }
       }
     };
+
+    // 0. 收藏 (default expanded; exclusive across all statuses)
+    pushDesktopSection({
+      sectionId: 'starred',
+      title: '收藏',
+      tone: 'starred',
+      dotColor: DESKTOP_GROUP_DOT_COLORS.starred,
+      list: starred,
+      defaultExpanded: true,
+      autoExpand: isSearching,
+      includeOverdue: true,
+    });
 
     // 1. 搁置 (default collapsed)
     pushDesktopSection({
@@ -1030,10 +1051,18 @@ export function buildTaskBucketRows(opts: BuildBucketsOptions): BuildBucketsResu
       autoExpand: isSearching,
     });
 
+    const starredActiveCount = starred.reduce((acc, t) => acc + (isActiveTaskStatus(t.status) ? 1 : 0), 0);
     return {
       rows,
       visibleTasks,
-      totalActiveCount: attn.length + active.length + inbox.length + splitTrack.length + autoRunning.length + autoAttention.length,
+      totalActiveCount:
+        starredActiveCount +
+        attn.length +
+        active.length +
+        inbox.length +
+        splitTrack.length +
+        autoRunning.length +
+        autoAttention.length,
       overdueIds: allOverdueIds,
       doneCount: history.length,
     };

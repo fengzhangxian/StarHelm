@@ -2896,6 +2896,7 @@ export default function App() {
           due: task.dueAt ?? cachedDetail.due,
           priority: task.priority ?? cachedDetail.priority,
           pinned: task.pinned ?? cachedDetail.pinned,
+          starred: task.starred ?? cachedDetail.starred,
         });
       } else {
         setLoadingTaskDetail(isOnlineConnected || needsOfflineHydration);
@@ -2920,6 +2921,7 @@ export default function App() {
           due: task.dueAt,
           priority: task.priority,
           pinned: task.pinned,
+          starred: task.starred,
           repo: task.repoName,
           repoPath: task.repoPath,
           bay: task.stationId,
@@ -3518,6 +3520,7 @@ export default function App() {
       'mobile.shelveTask',
       'mobile.unshelveTask',
       'mobile.togglePinTask',
+      'mobile.toggleStarTask',
       'mobile.archiveTask',
     ]);
 
@@ -3531,7 +3534,9 @@ export default function App() {
       const ops: MobileOfflineOpInput[] = [];
       let nextStatus: MobileTaskSummary['status'] | undefined;
       let nextPinned: boolean | undefined;
+      let nextStarred: boolean | undefined;
       const isArchive = action === 'mobile.archiveTask';
+      const keepArchivedInList = isArchive && Boolean(taskSnapshot.starred);
 
       if (action === 'mobile.closeTask') {
         nextStatus = 'done';
@@ -3560,7 +3565,15 @@ export default function App() {
         if (syncKey) {
           ops.push({ entityType: 'task', entityKey: syncKey, field: 'pinned', opKind: 'set', value: nextPinned, nowMs });
         }
+      } else if (action === 'mobile.toggleStarTask') {
+        nextStarred = typeof payload.starred === 'boolean' ? payload.starred : !Boolean(taskSnapshot.starred);
+        if (syncKey) {
+          ops.push({ entityType: 'task', entityKey: syncKey, field: 'starred', opKind: 'set', value: nextStarred, nowMs });
+        }
       } else if (isArchive) {
+        if (keepArchivedInList) {
+          nextStatus = 'archived';
+        }
         if (syncKey) {
           ops.push({
             entityType: 'task',
@@ -3581,7 +3594,7 @@ export default function App() {
           syncKey: syncKey || undefined,
           ops,
           optimisticTasks: list =>
-            isArchive
+            isArchive && !keepArchivedInList
               ? list.filter(t => t.id !== tid)
               : list.map(t =>
                   t.id === tid
@@ -3589,12 +3602,13 @@ export default function App() {
                         ...t,
                         ...(nextStatus !== undefined ? { status: nextStatus } : {}),
                         ...(nextPinned !== undefined ? { pinned: nextPinned } : {}),
+                        ...(nextStarred !== undefined ? { starred: nextStarred } : {}),
                         updatedAt: nowIso,
                       }
                     : t,
                 ),
           optimisticDetail: prev =>
-            isArchive
+            isArchive && !keepArchivedInList
               ? prev && prev.id === tid
                 ? null
                 : prev
@@ -3603,6 +3617,7 @@ export default function App() {
                     ...prev,
                     ...(nextStatus !== undefined ? { st: nextStatus } : {}),
                     ...(nextPinned !== undefined ? { pinned: nextPinned } : {}),
+                    ...(nextStarred !== undefined ? { starred: nextStarred } : {}),
                   }
                 : prev,
         });
@@ -4480,6 +4495,55 @@ export default function App() {
     [activeHost?.hostId, callSpaceRouted, scheduleRefreshTasksFromHost, submitOfflineLedgerMutation],
   );
 
+  const handleQuickToggleStar = useCallback(
+    async (taskItem: MobileTaskSummary) => {
+      const sk = String(taskItem.syncKey || '').trim();
+      const prevStarred = Boolean(taskItem.starred);
+      const nextStarred = !prevStarred;
+      if (!clientRef.current || connStateRef.current !== 'connected') {
+        const nowMs = Date.now();
+        const nowIso = new Date(nowMs).toISOString();
+        try {
+          await submitOfflineLedgerMutation({
+            action: 'mobile.toggleStarTask',
+            payload: { taskId: taskItem.id, starred: nextStarred, ...(sk ? { syncKey: sk } : {}) },
+            syncKey: sk || undefined,
+            ops: sk
+              ? [{ entityType: 'task', entityKey: sk, field: 'starred', opKind: 'set', value: nextStarred, nowMs }]
+              : undefined,
+            optimisticTasks: list =>
+              list.map(t => (t.id === taskItem.id ? { ...t, starred: nextStarred, updatedAt: nowIso } : t)),
+            optimisticDetail: prev =>
+              prev && prev.id === taskItem.id ? { ...prev, starred: nextStarred } : prev,
+          });
+        } catch (e) {
+          Alert.alert('离线收藏失败', e instanceof Error ? e.message : String(e));
+        }
+        return;
+      }
+      applyOptimisticTaskUpdate(
+        list => list.map(t => (t.id === taskItem.id ? { ...t, starred: nextStarred } : t)),
+        prev => (prev && prev.id === taskItem.id ? { ...prev, starred: nextStarred } : prev),
+      );
+      try {
+        await callSpaceRouted(
+          'mobile.toggleStarTask',
+          { taskId: taskItem.id, starred: nextStarred, lean: true },
+          { task: taskItem },
+          { idempotent: true },
+        );
+        if (activeHost?.hostId && clientRef.current) scheduleRefreshTasksFromHost(clientRef.current, activeHost.hostId, 120);
+      } catch (e) {
+        applyOptimisticTaskUpdate(
+          list => list.map(t => (t.id === taskItem.id ? { ...t, starred: prevStarred } : t)),
+          prev => (prev && prev.id === taskItem.id ? { ...prev, starred: prevStarred } : prev),
+        );
+        Alert.alert('收藏失败', e instanceof Error ? e.message : String(e));
+      }
+    },
+    [activeHost?.hostId, applyOptimisticTaskUpdate, callSpaceRouted, scheduleRefreshTasksFromHost, submitOfflineLedgerMutation],
+  );
+
   const handleQuickReopenTask = useCallback(
     async (taskItem: MobileTaskSummary) => {
       const sk = String(taskItem.syncKey || '').trim();
@@ -5042,6 +5106,13 @@ export default function App() {
                 pinned: !selectedTask.pinned,
               });
             }}
+            onToggleStar={async () => {
+              await handleTaskAction('mobile.toggleStarTask', {
+                taskId: selectedTask.id,
+                starred: !selectedTask.starred,
+                lean: true,
+              });
+            }}
             onToggleShelve={async () => {
               if (selectedTask.st === 'shelved') {
                 await handleTaskAction('mobile.unshelveTask', { taskId: selectedTask.id });
@@ -5338,6 +5409,7 @@ export default function App() {
                   onQuickCloseTask={handleQuickCloseTask}
                   onQuickToggleShelve={handleQuickToggleShelve}
                   onQuickTogglePin={handleQuickTogglePin}
+                  onQuickToggleStar={handleQuickToggleStar}
                   onQuickReopenTask={handleQuickReopenTask}
                   onReconnect={handleManualReconnect}
                 />

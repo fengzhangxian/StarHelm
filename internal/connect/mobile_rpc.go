@@ -166,6 +166,7 @@ var mobileAllowedActions = map[string]bool{
 	"mobile.postponeOverdue":          true,
 	"mobile.parseQuickCapture":        true,
 	"mobile.togglePinTask":            true,
+	"mobile.toggleStarTask":           true,
 	"mobile.shelveTask":               true,
 	"mobile.unshelveTask":             true,
 	"mobile.archiveTask":              true,
@@ -304,6 +305,7 @@ type MobileTaskSummary struct {
 	DueAt           string            `json:"dueAt,omitempty"`
 	Priority        int               `json:"priority"`
 	Pinned          bool              `json:"pinned,omitempty"`
+	Starred         bool              `json:"starred,omitempty"`
 	RepoName        string            `json:"repoName,omitempty"`
 	RepoPath        string            `json:"repoPath,omitempty"`
 	StationID       domain.StationID  `json:"stationId,omitempty"`
@@ -612,6 +614,7 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 		"mobile.postponeTasks":          "postponeTasks",
 		"mobile.postponeOverdue":        "postponeOverdueTasks",
 		"mobile.togglePinTask":          "togglePinTask",
+		"mobile.toggleStarTask":         "toggleStarTask",
 		"mobile.shelveTask":             "shelveTask",
 		"mobile.unshelveTask":           "unshelveTask",
 		"mobile.archiveTask":            "archiveTask",
@@ -1173,6 +1176,7 @@ func projectMobileTaskSummary(t domain.Task) MobileTaskSummary {
 		DueAt:           strings.TrimSpace(t.DueAt),
 		Priority:        t.Priority,
 		Pinned:          t.Pinned,
+		Starred:         t.Starred,
 		RepoName:        repoName,
 		RepoPath:        t.RepoPath,
 		StationID:       t.StationID,
@@ -1425,11 +1429,11 @@ func (m *Manager) handleMobileListTasks(ctx context.Context) connectproto.Mobile
 	}
 	items := make([]MobileTaskSummary, 0, len(tasks))
 	for _, t := range tasks {
-		if t.ManuallyArchived {
+		if t.ManuallyArchived && !t.Starred {
 			continue
 		}
 		sm := projectMobileTaskSummary(t)
-		if t.Status == domain.StatusArchived && (sm.HandedOffTo == "" || sm.ParentBatchID != "") {
+		if t.Status == domain.StatusArchived && !t.Starred && (sm.HandedOffTo == "" || sm.ParentBatchID != "") {
 			continue
 		}
 		if sm.SyncKey == "" && m.store != nil {

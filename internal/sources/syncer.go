@@ -1160,6 +1160,10 @@ func mergeRichLocalTaskFields(dst *domain.Task, src domain.Task) bool {
 		dst.Pinned = true
 		changed = true
 	}
+	if !dst.Starred && src.Starred {
+		dst.Starred = true
+		changed = true
+	}
 	if len(src.SourceMedia) > 0 {
 		mergedMedia := MergeSourceMedia(dst.SourceMedia, src.SourceMedia)
 		if len(mergedMedia) != len(dst.SourceMedia) {

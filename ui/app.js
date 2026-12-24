@@ -111,6 +111,7 @@
     filterPanelOpen: false,
     searchQuery: '',
     showHistory: (() => { try { return localStorage.getItem('starhelm_pref_show_history') === '1'; } catch (_) { return false; } })(),
+    showStarred: (() => { try { return localStorage.getItem('starhelm_pref_show_starred') !== '0'; } catch (_) { return true; } })(),
     showShelved: (() => { try { return localStorage.getItem('starhelm_pref_show_shelved') !== '0'; } catch (_) { return true; } })(),
     showAttn: (() => { try { return localStorage.getItem('starhelm_pref_show_attn') !== '0'; } catch (_) { return true; } })(),
     showActive: (() => { try { return localStorage.getItem('starhelm_pref_show_active') !== '0'; } catch (_) { return true; } })(),
@@ -6017,7 +6018,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (ui.srcFilter !== 'all' && ui.srcFilter !== 'smart' && !avail.some(a => a.key === ui.srcFilter)) {
       ui.srcFilter = 'all';
     }
-    const visTasks = (ui.snap?.tasks || []).filter(t => t.st !== 'archived' && (ui.showHistory || (t.st !== 'done' && t.st !== 'cancelled')));
+    const visTasks = (ui.snap?.tasks || []).filter(t => t.starred || (t.st !== 'archived' && (ui.showHistory || (t.st !== 'done' && t.st !== 'cancelled'))));
     const counts = { all: visTasks.length, smart: inboxCnt };
     visTasks.forEach(t => { counts[t.source] = (counts[t.source] || 0) + 1; });
 
@@ -6524,7 +6525,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }
 
   function matchTaskWithFilterObj(t, f, ctxDates) {
-    if (!f.showArchived && t.st === 'archived' && !String(f.searchQuery || '').trim()) return false;
+    if (!f.showArchived && t.st === 'archived' && !t.starred && !String(f.searchQuery || '').trim()) return false;
     if (f.srcFilter && f.srcFilter !== 'all' && f.srcFilter !== 'smart' && t.source !== f.srcFilter) return false;
     if (f.quickPinnedOnly && !t.pinned) return false;
     const startOfToday = ctxDates.startOfToday;
@@ -7254,7 +7255,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ? `${rhInfo.kind}:${rhInfo.hostId}:${rhInfo.hostName}:${rhInfo.online ? 1 : 0}:${rhInfo.reachable ? 1 : 0}`
       : '';
     return [
-      t.id, t.st, t.pinned ? 1 : 0, hasUnsentDraft(t) ? 1 : 0, t.title, t.source, t.srcLbl, t.sourceRequester, t.sourceChannel,
+      t.id, t.st, t.pinned ? 1 : 0, t.starred ? 1 : 0, hasUnsentDraft(t) ? 1 : 0, t.title, t.source, t.srcLbl, t.sourceRequester, t.sourceChannel,
       t.sourceProject, t.sourceCategory, t.dingTalkCat, t.priority, t.due, overdueFlag, t.sourceCreatedAt, t.sourceAssignee || '',
       t.handedOffTo || '', t.handedOffAt || '',
       t.bayName, t.stalled ? 1 : 0, t.writebackStatus, t.queueOrder, t.shelvedUntil || '', t.scheduledDispatchAt || '', t.endedAt || t.completedAt || '', t.endedFrom || '', subSig, splitSig, remoteHostSig
@@ -7316,7 +7317,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return cachedHtml;
     }
 
-    const dotCls = t.st === 'needs_me' ? 'warn pulse' : t.st === 'paused' ? 'warn' : t.st === 'review' ? 'review' : t.st === 'shelved' ? 'shelved' : t.st === 'running' ? (t.stalled ? 'warn pulse' : 'run pulse') : t.st === 'failed' ? 'err' : 'muted';
+    const dotCls = isHandedOff ? 'handoff' : t.st === 'needs_me' ? 'warn pulse' : t.st === 'paused' ? 'warn' : t.st === 'review' ? 'review' : t.st === 'shelved' ? 'shelved' : t.st === 'running' ? (t.stalled ? 'warn pulse' : 'run pulse') : t.st === 'failed' ? 'err' : 'muted';
     const isHistRow = t.st === 'done' || t.st === 'failed' || t.st === 'cancelled';
     const finFmt = isHistRow ? fmtCompactFinishedTime(t, startOfToday, endOfToday) : { short: '', full: '' };
     const histStLbl = t.st === 'failed' ? '失败' : t.st === 'cancelled' ? '已取消' : (t.writebackStatus === 'failed' ? '回写失败' : '完成');
@@ -7325,14 +7326,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       : isHistRow ? (finFmt.short ? `${finFmt.short} ${histStLbl}` : histStLbl)
       : isHandedOff ? `转给 ${handoffTo}`
       : t.st === 'archived' ? '已归档'
-      : (t.due || t.sourceCreatedAt || '');
+      : (t.due || t.sourceCreatedAt || (t.starred && t.st === 'inbox' ? '待派发' : ''));
     const rightTip = isHistRow && finFmt.full ? `${histStLbl}时间：${finFmt.full}` : (isHandedOff ? `已转交给 ${handoffTo}${t.handedOffAt ? ' · ' + fmtLocalDateTimeStr(new Date(t.handedOffAt)) : ''}（点击可改派或收回）` : rightTxt);
     const dMs = taskDueMs(t);
     const isOverdue = isTaskOverdue(t, startOfToday);
     const isToday = t.st === 'inbox' && !isOverdue && (String(rightTxt).includes('今日') || (dMs >= startOfToday && dMs < endOfToday));
-    const lead = t.st === 'inbox'
+    const lead = (t.st === 'inbox' && !t.starred)
       ? `<button class="chk-box ${checked ? 'on' : ''}" data-chk="${esc(t.id)}" title="勾选批量派发（支持 Shift 连选 / Ctrl 多选）">${checked ? chkIdx + 1 : ''}</button>`
-      : `<i class="s-dot ${dotCls}"></i>`;
+      : `<i class="s-dot ${t.st === 'inbox' ? 'warn' : dotCls}"></i>`;
     const qControls = qIdx !== -1 && queuedLen > 1
       ? `<span style="display:inline-flex;gap:2px;margin-left:4px"><button class="sb-mini-act" data-qup="${esc(t.id)}" ${qIdx === 0 ? 'disabled' : ''} title="排队前移" style="padding:0 3px">↑</button><button class="sb-mini-act" data-qdn="${esc(t.id)}" ${qIdx === queuedLen - 1 ? 'disabled' : ''} title="排队后移" style="padding:0 3px">↓</button></span>`
       : '';
@@ -7345,13 +7346,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const hasDraft = hasUnsentDraft(t);
     const delayStyle = isFresh && animDelayMs ? ` style="animation-delay:${animDelayMs}ms"` : '';
     const reopenInfo = isHistRow && !t.parentBatchId ? getReopenTargetInfo(t) : null;
+    const starIconSvg = t.starred
+      ? '<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>'
+      : '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>';
+    const starBtnHtml = `<button type="button" class="ri-hov-btn${t.starred ? ' is-starred-on' : ''}" data-star-task="${esc(t.id)}" title="${t.starred ? '取消收藏' : '收藏到「收藏」分组'}">${starIconSvg}</button>`;
     const hoverActs = t.st !== 'archived' ? `
       <span class="ri-hover-acts">
         ${reopenInfo ? `<button type="button" class="ri-hov-btn is-run" data-reopen-task="${esc(t.id)}" data-reopen-target="" title="${esc(reopenInfo.tip)}">↩</button>` : ''}
         <button type="button" class="ri-hov-btn is-due" data-quick-due-btn="${esc(t.id)}" title="${t.due ? '快捷修改截止时间（当前：' + esc(t.due) + '）' : '快捷设置截止时间'}">${ICONS.calendar}</button>
+        ${starBtnHtml}
         <button type="button" class="ri-hov-btn${t.pinned ? ' is-on' : ''}" data-pin-task="${esc(t.id)}" title="${t.pinned ? '取消置顶' : '置顶到最前'}">★</button>
         ${t.st === 'inbox' ? `<button type="button" class="ri-hov-btn is-run" data-quick-run="${esc(t.id)}" title="按默认工位与工作目录一键直跑 (Shift+Enter)">▶</button>` : ''}
-      </span>` : '';
+      </span>` : `<span class="ri-hover-acts">${starBtnHtml}</span>`;
     const canAppendTo = isAppendableTask(t);
     const canDragRow = t.st !== 'done' && t.st !== 'cancelled' && t.st !== 'archived';
     const subCnt = Array.isArray(t.subtasks) ? t.subtasks.length : 0;
@@ -7395,7 +7401,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             ? (rightTxt
                 ? (isOverdue
                     ? `<span class="ri-due-wrap"><button type="button" class="ri-time is-quick-due is-overdue" data-quick-due-btn="${esc(t.id)}" title="已逾期：${esc(rightTxt)}（点击快捷修改）">逾期 ${esc(rightDisplayTxt)}</button>${postponeRowBtn}</span>`
-                    : `<button type="button" class="ri-time is-quick-due ${isToday ? 'is-today' : ''}" data-quick-due-btn="${esc(t.id)}" title="${isToday ? '今日截止（点击快捷修改）' : esc(rightTxt) + '（点击快捷修改）'}">${esc(rightDisplayTxt)}</button>`)
+                    : `<button type="button" class="ri-time is-quick-due ${isToday ? 'is-today' : ''}" data-quick-due-btn="${esc(t.id)}" title="${(!t.due && !t.sourceCreatedAt) ? '待派发 · 点击设置截止时间' : (isToday ? '今日截止（点击快捷修改）' : esc(rightTxt) + '（点击快捷修改）')}">${esc(rightDisplayTxt)}</button>`)
                 : `<button type="button" class="ri-time is-quick-due is-empty-due" data-quick-due-btn="${esc(t.id)}" title="点击快捷设置截止时间">设截止</button>`)
             : (rightTxt
                 ? `${isOverdue ? '<span class="ri-due-wrap">' + postponeRowBtn : ''}<span class="ri-time ${isToday ? 'is-today' : ''}" title="${isOverdue ? '已逾期：' + esc(t.due) : isToday ? '今日截止' : esc(rightTip)}" ${t.st === 'running' ? `data-tm="${esc(t.id)}"` : ''} style="${t.st === 'needs_me' || t.stalled ? 'color:var(--warn)' : t.st === 'review' ? 'color:var(--review-fg, #c084fc)' : t.st === 'shelved' ? 'color:var(--text-3)' : (t.st === 'failed' || t.writebackStatus === 'failed') ? 'color:var(--danger)' : ''}">${esc(rightDisplayTxt)}${qControls}</span>${isOverdue ? '</span>' : ''}`
@@ -7404,7 +7410,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ? `<span class="ri-top-r">${hasDraft ? '<span class="ri-draft-tag" title="有未发送的草稿">草稿</span>' : ''}${splitBadgeHtml}</span>`
       : '';
     const html = `
-      <div class="row-item ${sel} ${checked ? 'is-checked' : ''} ${t.pinned ? 'is-pinned' : ''} ${isUrgentCp ? 'is-urgent-cp' : ''} ${t.st === 'shelved' ? 'is-shelved' : ''} ${t.st === 'archived' ? 'is-archived' : ''} ${isFresh ? 'is-fresh' : ''}" role="button" tabindex="0"${delayStyle} ${canDragRow ? `data-drag="${esc(t.id)}"` : ''} ${canAppendTo ? `data-append-target="${esc(t.id)}"` : ''} data-select="${esc(t.id)}">
+      <div class="row-item ${sel} ${checked ? 'is-checked' : ''} ${t.pinned ? 'is-pinned' : ''} ${t.starred ? 'is-starred' : ''} ${isUrgentCp ? 'is-urgent-cp' : ''} ${t.st === 'shelved' ? 'is-shelved' : ''} ${t.st === 'archived' ? 'is-archived' : ''} ${isFresh ? 'is-fresh' : ''}" role="button" tabindex="0"${delayStyle} ${canDragRow ? `data-drag="${esc(t.id)}"` : ''} ${canAppendTo ? `data-append-target="${esc(t.id)}"` : ''} data-select="${esc(t.id)}">
         <div class="ri-top">
           <div class="ri-left">${canDragRow ? '<span class="ri-grip" aria-hidden="true" title="按住拖拽可派发、合并或搁置">⋮⋮</span>' : ''}${lead}<span class="ri-title" title="${esc(t.title || '(无标题)')}">${t.pinned ? '<span class="ri-pin-ico" title="已置顶">★ </span>' : ''}${esc(String(t.title || '').trim() || '(无标题)')}</span>${isSampleTask(t) ? '<span class="sample-badge">示例</span>' : ''}${subCnt > 0 ? `<span class="ri-sub-cnt" title="当前执行清单含 ${subCnt} 项">×${subCnt}</span>` : ''}</div>
           ${topRightHtml}
@@ -7513,7 +7519,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.srcFilter, ui.catFilter, ui.timeFilter,
       ui.prioFilter, ui.reqFilter, ui.splitFilter || 'all', ui.quickDueOnly ? 1 : 0, ui.quickPinnedOnly ? 1 : 0, ui.activeSavedFilterId || '',
       ui.sortBy, ui.sortDir, ui.searchQuery,
-      ui.showHistory ? 1 : 0, ui.histAutoCollapsedSig || '', ui.showOlderHistory ? 1 : 0, ui.showShelved ? 1 : 0,
+      ui.showHistory ? 1 : 0, ui.histAutoCollapsedSig || '', ui.showOlderHistory ? 1 : 0, ui.showStarred ? 1 : 0, ui.showShelved ? 1 : 0,
       ui.showAttn ? 1 : 0, ui.showActive ? 1 : 0, ui.showInbox ? 1 : 0, ui.showSplitTrack ? 1 : 0, ui.showAutoTasks ? 1 : 0, ui.splitRefreshingAll ? 1 : 0, ui.showHandedOff ? 1 : 0, ui.showArchivedGrp ? 1 : 0,
       [...(ui._sbForceCollapsed || [])].sort().join(','),
       ui.showArchived ? 1 : 0, ui.batchChecked.join(','), Object.keys(ui.drafts || {}).length,
@@ -7608,6 +7614,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       f: { ...currentSidebarFilterObj(), showArchived: true },
       ctxDates: { startOfToday: startOfTodayFrame, endOfToday: startOfTodayFrame + 86400000 },
     };
+    const starredRaw = [];
     const autoRunningRaw = [];
     const autoAttentionRaw = [];
     const autoDoneRaw = [];
@@ -7622,8 +7629,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     let nonArchTotal = 0;
     for (let i = 0; i < tasks.length; i++) {
       const t = tasks[i];
-      if (t.st !== 'archived') nonArchTotal++;
+      if (t.st !== 'archived' || t.starred) nonArchTotal++;
       if (!matchSidebarFilter(t)) continue;
+      if (t.starred) {
+        starredRaw.push(t);
+        continue;
+      }
       if (isHandedOffTask(t)) {
         handedOffRaw.push(t);
         continue;
@@ -7661,6 +7672,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           break;
       }
     }
+    const starred = sortSidebarTasks(starredRaw);
     const autoTasks = [...sortActiveSidebarTasks(autoRunningRaw), ...sortSidebarTasks(autoAttentionRaw), ...sortSidebarTasks(autoDoneRaw)];
     const attn = sortSidebarTasks(attnRaw);
     const active = sortActiveSidebarTasks(activeRaw);
@@ -7690,6 +7702,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const digFn = t => sidebarTaskDigest(t, startOfTodayFrame, splitJobsMap);
     const uiStatePart = `${ui.canvasMode}|${ui.selectedId}|${uiStructPart}`;
     const listsDigest = [
+      starred.map(digFn).join('\n'),
       attn.map(digFn).join('\n'),
       active.map(digFn).join('\n'),
       splitTrack.map(digFn).join('\n'),
@@ -7730,9 +7743,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           }
         }
       }
-      for (const list of [attn, active]) {
+      for (const list of [starred, attn, active]) {
         for (let i = 0; i < list.length; i++) {
           const t = list[i];
+          if (t.st === 'inbox' || t.st === 'done' || t.st === 'failed' || t.st === 'cancelled' || t.st === 'archived' || t.st === 'shelved') continue;
           const subEl = sbWrapEl.querySelector(`[data-sub="${CSS.escape(t.id)}"]`);
           if (!subEl) continue;
           const b = srcBadge(t);
@@ -7750,7 +7764,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
 
-    const totalMatched = attn.length + active.length + inbox.length + splitTrack.length + autoTasks.length + shelved.length + history.length;
+    const totalMatched = starred.length + attn.length + active.length + inbox.length + splitTrack.length + autoTasks.length + shelved.length + history.length;
     const sumEl = $('#sbFilterSummary');
     if (sumEl) {
       sumEl.textContent = totalMatched === nonArchTotal && !archived.length
@@ -7924,7 +7938,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui._lastSbForceFilterKey = sbFilterAnimKey;
     }
     const sbExpandKey = [
-      ui.showShelved ? 1 : 0, ui.showAttn ? 1 : 0, ui.showActive ? 1 : 0,
+      ui.showStarred ? 1 : 0, ui.showShelved ? 1 : 0, ui.showAttn ? 1 : 0, ui.showActive ? 1 : 0,
       ui.showInbox ? 1 : 0, ui.showSplitTrack ? 1 : 0, ui.showAutoTasks ? 1 : 0, ui.showHistory ? 1 : 0,
       ui.showOlderHistory ? 1 : 0, ui.showHandedOff ? 1 : 0, ui.showArchivedGrp ? 1 : 0,
       [...(ui._sbForceCollapsed || [])].sort().join(','),
@@ -8031,6 +8045,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ${privBannerHTML}
       ${dwsBannerHTML}
       ${activeFilterStrip}
+      ${starred.length ? (() => {
+        const autoExpandStarred = !ui._sbForceCollapsed?.has('starred') && (ui.showStarred || Boolean(ui.searchQuery.trim()));
+        return `<div class="sb-group" id="sbStarredGroup" data-sb-group="starred">${sbGroupHd({ id: 'btnToggleStarred', key: 'starred', title: '收藏', count: starred.length, expanded: autoExpandStarred, tone: 'starred', rightHtml: mkPostponeGrpBtn('starred', starred, '收藏') })}${autoExpandStarred ? starred.map(t => rowHTML(t, 0)).join('') : ''}</div>`;
+      })() : ''}
       <div class="sb-group${shelved.length ? '' : ' is-empty-shelved'}" id="sbShelvedGroup" data-sb-group="shelved">
         ${shelved.length ? `
           ${sbGroupHd({ id: 'btnToggleShelved', key: 'shelved', title: '搁置', count: shelved.length, expanded: ui.showShelved, tone: 'shelved', rightHtml: mkPostponeGrpBtn('shelved', shelved, '搁置') })}
@@ -8047,7 +8065,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         return `<div class="sb-group" id="sbAttnGroup" data-sb-group="attn">${sbGroupHd({ key: 'attn', title: '需要你确认', count: attn.length, expanded: ui.showAttn, tone: 'attn', rightHtml: postBtn + rightBtn })}${ui.showAttn ? attn.map(t => rowHTML(t, 0)).join('') : ''}</div>`;
       })() : '<div class="sb-group is-empty-restore" id="sbAttnGroup" data-sb-group="attn"><div class="sb-drop-zone is-restore-zone" id="sbRestoreReviewDrop">松手恢复到「待验收」</div></div>'}
       ${active.length ? `<div class="sb-group" data-sb-group="active">${sbGroupHd({ key: 'active', title: '执行与排队', count: active.length, expanded: ui.showActive, tone: 'active', rightHtml: mkPostponeGrpBtn('active', active, '执行与排队') })}${ui.showActive ? active.map(t => rowHTML(t, 0)).join('') : ''}</div>` : ''}
-      ${(inbox.length > 0 || !hasAnyFilter || (attn.length + active.length + splitTrack.length + shelved.length + history.length === 0)) ? `<div class="sb-group" id="sbInboxGroup" data-sb-group="inbox">
+      ${(inbox.length > 0 || !hasAnyFilter || (starred.length + attn.length + active.length + splitTrack.length + shelved.length + history.length === 0)) ? `<div class="sb-group" id="sbInboxGroup" data-sb-group="inbox">
         ${(inbox.length > 0 || !hasAnyFilter) ? sbGroupHd({
           key: 'inbox', title: '待派发', count: inbox.length, expanded: ui.showInbox, tone: 'inbox', cntId: 'sbInboxCnt',
           rightHtml: mkPostponeGrpBtn('inbox', inbox, '待派发') + (inbox.length > 1 ? `<button type="button" class="sb-mini-act" id="btnSelectAllInbox" title="${allChecked ? '取消多选' : '全选待派发任务打包'}">${allChecked ? '取消' : '全选'}</button>` : ''),
@@ -8072,7 +8090,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         return `<div class="sb-group" id="sbAutoTasksGroup" data-sb-group="autoTasks">${sbGroupHd({ id: 'btnToggleAutoTasks', key: 'autoTasks', title: autoTitle, count: autoTasks.length, expanded: autoExpandAuto, tone: 'auto' })}${autoExpandAuto ? autoTasks.map(t => rowHTML(t, 0)).join('') : ''}</div>`;
       })() : ''}
       ${history.length ? (() => {
-        const histAutoSig = (hasAnyFilter && attn.length + active.length + inbox.length + splitTrack.length + shelved.length === 0)
+        const histAutoSig = (hasAnyFilter && starred.length + attn.length + active.length + inbox.length + splitTrack.length + shelved.length === 0)
           ? filterObjSig(currentSidebarFilterObj())
           : '';
         ui._histAutoFilterSig = histAutoSig;
@@ -15976,6 +15994,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         <div class="session-bar">
           <div class="sb-title-wrap">
             <span class="sb-tag">${esc(t.srcLbl)}</span>
+            ${t.starred ? `<button type="button" class="sb-star-indicator" data-star-task="${esc(t.id)}" title="已收藏（点击取消收藏）" aria-label="取消收藏"><svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg></button>` : ''}
             ${renderSplitHeaderPillHTML(t)}
             <span class="sb-title is-editable" data-inline-edit="title" data-inline-task="${esc(t.id)}" title="${esc(t.title)}（双击直接修改标题）">${esc(t.title)}</span>
             ${isSampleTask(t) ? '<span class="sample-badge">新手示例</span>' : ''}
@@ -15995,6 +16014,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             <div class="sb-more-wrap">
               <button class="btn" type="button" data-toggle-sb-more="1" title="更多操作" aria-label="更多操作">${ICONS.more}</button>
               <div class="sb-more-menu" id="sbMoreMenu">
+                <button class="sb-more-item" type="button" data-star-task="${esc(t.id)}"><span>${t.starred ? '取消收藏' : '收藏任务'}</span></button>
                 <button class="sb-more-item" type="button" data-toggle-inspector="1"><span>${ui.inspectorCollapsed ? '显示右侧属性栏' : '收起属性栏（宽屏）'}</span></button>
                 <button class="sb-more-item" type="button" data-open-close-task="${esc(t.id)}"><span>${t.source === 'yunxiao' ? '流转 / 完结' : '直接完成 / 关闭'}</span></button>
                 ${(t.sourceEvents || []).length ? `<button class="sb-more-item" type="button" data-toggle-notice-hist="${esc(t.id)}"><span>来源变更历史 (${(t.sourceEvents || []).length})</span></button>` : ''}
@@ -16400,6 +16420,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       <div class="session-bar">
         <div class="sb-title-wrap">
           <i class="s-dot ${t.st === 'needs_me' || t.stalled ? 'warn pulse' : t.st === 'review' ? 'review' : t.st === 'shelved' ? 'shelved' : t.st === 'running' ? 'run pulse' : 'muted'}"></i>
+          ${t.starred ? `<button type="button" class="sb-star-indicator" data-star-task="${esc(t.id)}" title="已收藏（点击取消收藏）" aria-label="取消收藏"><svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg></button>` : ''}
           ${renderSplitHeaderPillHTML(t)}
           <span class="sb-title is-editable" data-inline-edit="title" data-inline-task="${esc(t.id)}" title="${esc(t.title)}（双击直接修改标题）">${esc(t.title)}</span>
           ${isSampleTask(t) ? '<span class="sample-badge">新手示例</span>' : ''}
@@ -16427,6 +16448,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <div class="sb-more-wrap">
             <button class="btn" type="button" data-toggle-sb-more="1" title="更多操作（需求内容 / 原文 / 宽屏 / 归档）" aria-label="更多操作">${ICONS.more}</button>
             <div class="sb-more-menu" id="sbMoreMenu">
+              <button class="sb-more-item" type="button" data-star-task="${esc(t.id)}"><span>${t.starred ? '取消收藏' : '收藏任务'}</span></button>
               <button class="sb-more-item" type="button" data-open-req="${esc(t.id)}"><span>查看完整需求内容</span></button>
               <button class="sb-more-item" type="button" data-rv="${curStreamView === 'raw' ? '0' : '1'}"><span>${curStreamView === 'raw' ? '切回对话流视图' : '查看原文日志'}</span></button>
               <button class="sb-more-item" type="button" data-toggle-inspector="1"><span>${ui.inspectorCollapsed ? '显示右侧属性栏' : '收起属性栏（宽屏）'}</span></button>
@@ -22856,7 +22878,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           writebackError: '',
           manuallyReopened: true,
         });
-        if (nextSt === 'review') ui.showAttn = true;
+        if (prevSnap?.starred) ui.showStarred = true;
+        else if (nextSt === 'review') ui.showAttn = true;
         else if (nextSt === 'inbox') {
           if (isSplitBack) ui.showSplitTrack = true;
           else ui.showInbox = true;
@@ -22878,7 +22901,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             lastError: res.task.lastError || '',
             writebackError: res.task.writebackError || '',
           };
-          if (cleanTask.st === 'review') ui.showAttn = true;
+          if (cleanTask.starred) ui.showStarred = true;
+          else if (cleanTask.st === 'review') ui.showAttn = true;
           else if (cleanTask.st === 'inbox') {
             if (getTaskSplitChildCount(cleanTask) > 0) ui.showSplitTrack = true;
             else ui.showInbox = true;
@@ -23548,7 +23572,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const tid = dashTask.dataset.dashOpenTask;
       const item = (ui.snap?.tasks || []).find(x => x.id === tid);
       if (item) {
-        if (isAutomationTask(item) && item.st !== 'archived' && !isHandedOffTask(item)) {
+        if (item.starred) {
+          ui.showStarred = true;
+          ui._sbForceCollapsed?.delete('starred');
+        } else if (isAutomationTask(item) && item.st !== 'archived' && !isHandedOffTask(item)) {
           ui.showAutoTasks = true;
         } else if (item.st === 'done' || item.st === 'failed' || item.st === 'cancelled') {
           ui.showHistory = true;
@@ -23589,6 +23616,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const hdEl = grpToggle.closest?.('.sb-group-hd[data-sb-hd]') || grpToggle;
       const gk = grpToggle.dataset.toggleSbGroup || hdEl?.dataset?.sbHd || '';
       const map = {
+        starred: ['showStarred', 'starhelm_pref_show_starred'],
         shelved: ['showShelved', 'starhelm_pref_show_shelved'],
         attn: ['showAttn', 'starhelm_pref_show_attn'],
         active: ['showActive', 'starhelm_pref_show_active'],
@@ -23651,6 +23679,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (jumpTaskBtn) {
       const tid = jumpTaskBtn.dataset.jumpTask;
       if (tid) jumpToTask(tid);
+      return;
+    }
+    const starBtn = e.target.closest('[data-star-task]');
+    if (starBtn) {
+      e.stopPropagation();
+      closeFloatingPopovers();
+      const tid = starBtn.dataset.starTask;
+      await toggleTaskStarWithToast(tid, starBtn);
       return;
     }
     const pinBtn = e.target.closest('[data-pin-task]');
@@ -31802,7 +31838,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (nextTask) {
           ui.selectedId = nextTask.id;
           ui.showHomeSanctuary = false;
-          if (nextTask.st === 'review') ui.showAttn = true;
+          if (nextTask.starred) { ui.showStarred = true; ui._sbForceCollapsed?.delete('starred'); }
+          else if (nextTask.st === 'review') ui.showAttn = true;
           else if (nextTask.st === 'inbox') ui.showInbox = true;
         } else {
           ui.selectedId = '';
@@ -31823,7 +31860,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (nextTask) {
           ui.selectedId = nextTask.id;
           ui.showHomeSanctuary = false;
-          if (nextTask.st === 'review') ui.showAttn = true;
+          if (nextTask.starred) { ui.showStarred = true; ui._sbForceCollapsed?.delete('starred'); }
+          else if (nextTask.st === 'review') ui.showAttn = true;
           else if (nextTask.st === 'inbox') ui.showInbox = true;
         } else {
           ui.selectedId = '';
@@ -35816,6 +35854,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <button type="button" class="ctx-item" data-ctx-batch="dispatch"><span>批量派发 ${batchIds.length} 项至智能体…</span></button>
           <button type="button" class="ctx-item" data-ctx-batch="due"><span>批量修改截止时间…</span></button>
           <button type="button" class="ctx-item" data-ctx-batch="prio"><span>批量设置优先级…</span></button>
+          <button type="button" class="ctx-item" data-ctx-batch="star"><span>${batchTasks.every(k => k.starred) ? `批量取消收藏 (${batchIds.length})` : `批量收藏 (${batchIds.length})`}</span></button>
           ${appendBatchSection}
           ${remoteBatchBtns}
           <button type="button" class="ctx-item" data-ctx-batch="done"><span>批量标记已完成（仅本地）</span></button>
@@ -35859,6 +35898,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         <div class="ctx-hd-sub"><span>${esc(t.srcLbl || '本地任务')}</span>${remoteBadgeHtml}<span>当前：${esc(isArchived ? '已归档' : formatSourceStatus(t.sourceStatus, t))}</span></div>
       </div>
       ${isArchived ? `
+        <button type="button" class="ctx-item" data-ctx-act="star"><span>${t.starred ? '取消收藏' : '收藏任务'}</span><small><svg width="11" height="11" viewBox="0 0 24 24" fill="${t.starred ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg></small></button>
         <button type="button" class="ctx-item" data-ctx-act="unarchive-inbox"><span>恢复到待派发</span></button>
         <button type="button" class="ctx-item" data-ctx-act="unarchive-done"><span>移回已完成列表</span></button>
         ${(canFeature('gitWorkbench') || t.release?.stage) && t.release?.stage !== 'pending_prod' ? `<button type="button" class="ctx-item" data-ctx-act="stage-pending-prod"><span>补录到待发生产清单</span></button>` : ''}
@@ -35868,6 +35908,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         <div class="ctx-sec-lbl"><span>更改任务状态</span><small>${syncHint}</small></div>
         <div id="ctxStatusHost">${renderTaskCtxStatusChips(t, cachedMeta)}</div>
         <div class="ctx-sep"></div>
+        <button type="button" class="ctx-item" data-ctx-act="star"><span>${t.starred ? '取消收藏' : '收藏任务'}</span><small><svg width="11" height="11" viewBox="0 0 24 24" fill="${t.starred ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg></small></button>
         <button type="button" class="ctx-item" data-ctx-act="pin"><span>${t.pinned ? '取消置顶' : '置顶到最前'}</span><small>★</small></button>
         ${remoteOwner ? `<button type="button" class="ctx-item" data-ctx-act="handoff-local"><span>接管到本机</span><small>🖥</small></button>` : ''}
         ${t.st === 'inbox' ? `<button type="button" class="ctx-item" data-ctx-act="quick-run"><span>${qHost ? `一键直跑 → ${esc(qHost.hostName)}` : '一键按默认配置直跑'}</span><small>▶</small></button>` : ''}
@@ -36012,6 +36053,37 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         openBatchPrioPopover(makeVirtualAnchor(lx, ly), ids);
         return;
       }
+      if (act === 'star' && ids.length) {
+        await runGuardedAction('ctxBatch', null, async () => {
+          const allStarred = ids.every(id => Boolean((ui.snap?.tasks || []).find(x => x.id === id)?.starred));
+          const targetStar = !allStarred;
+          const changed = [];
+          for (const bid of ids) {
+            const tObj = (ui.snap?.tasks || []).find(x => x.id === bid);
+            if (!tObj || Boolean(tObj.starred) === targetStar) continue;
+            const prevStar = Boolean(tObj.starred);
+            tObj.starred = targetStar;
+            try {
+              const res = await callBackend('toggleStarTask', { taskId: bid, starred: targetStar, lean: true });
+              const sv = Number(res?.stateVersion || 0);
+              if (sv > (ui.appliedStateVersion || 0)) ui.appliedStateVersion = sv;
+              tObj.starred = Boolean(res?.starred);
+              changed.push({ id: bid, prevStar });
+            } catch {
+              tObj.starred = prevStar;
+            }
+          }
+          if (targetStar && changed.length) {
+            ui.showStarred = true;
+            ui._sbForceCollapsed?.delete('starred');
+          }
+          ui.batchChecked = ui.batchChecked.filter(id => !ids.includes(id));
+          renderSidebar();
+          if (ui.canvasMode === 'focus' && ids.includes(ui.selectedId)) renderFocus();
+          toast(changed.length ? (targetStar ? `已批量收藏 ${changed.length} 项任务` : `已批量取消收藏 ${changed.length} 项任务`) : '批量收藏操作失败');
+        });
+        return;
+      }
       if (act === 'done' && ids.length) {
         await runGuardedAction('ctxBatch', null, async () => {
           try {
@@ -36084,7 +36156,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const t = (ui.snap?.tasks || []).find(x => x.id === tid);
     closeTaskCtxMenu();
     if (!t) return;
-    if (act === 'pin') {
+    if (act === 'star') {
+      await toggleTaskStarWithToast(tid, null);
+    } else if (act === 'pin') {
       await runGuardedAction('pin:' + tid, null, async () => {
         const prevPin = Boolean(t.pinned);
         t.pinned = !prevPin;
@@ -42761,6 +42835,71 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
   });
 
+  async function toggleTaskStarWithToast(tid, triggerEl) {
+    if (!tid) return;
+    await runGuardedAction('star:' + tid, triggerEl || null, async () => {
+      const tObj = (ui.snap?.tasks || []).find(x => x.id === tid);
+      if (!tObj) return;
+      const prevStar = Boolean(tObj.starred);
+      const nextStar = !prevStar;
+      tObj.starred = nextStar;
+      if (nextStar) {
+        ui.showStarred = true;
+        ui._sbForceCollapsed?.delete('starred');
+        if (ui.batchChecked.includes(tid)) ui.batchChecked = ui.batchChecked.filter(x => x !== tid);
+      }
+      renderSidebar();
+      if (ui.canvasMode === 'focus' && ui.selectedId === tid) renderFocus();
+      try {
+        const res = await callBackend('toggleStarTask', { taskId: tid, starred: nextStar, lean: true });
+        const sv = Number(res?.stateVersion || 0);
+        if (sv > (ui.appliedStateVersion || 0)) ui.appliedStateVersion = sv;
+        if (res?.snapshot) setSnapshot(res.snapshot);
+        const nowStarred = Boolean(res?.starred);
+        const curObj = (ui.snap?.tasks || []).find(x => x.id === tid);
+        if (curObj) curObj.starred = nowStarred;
+        renderSidebar();
+        if (ui.canvasMode === 'focus' && ui.selectedId === tid) renderFocus();
+        toast(nowStarred ? '已加入「收藏」分组' : '已取消收藏', {
+          onUndo: async () => {
+            const undoStar = !nowStarred;
+            const target = (ui.snap?.tasks || []).find(x => x.id === tid);
+            if (target) target.starred = undoStar;
+            if (undoStar) {
+              ui.showStarred = true;
+              ui._sbForceCollapsed?.delete('starred');
+            }
+            renderSidebar();
+            if (ui.canvasMode === 'focus' && ui.selectedId === tid) renderFocus();
+            try {
+              const r2 = await callBackend('toggleStarTask', { taskId: tid, starred: undoStar, lean: true });
+              const sv2 = Number(r2?.stateVersion || 0);
+              if (sv2 > (ui.appliedStateVersion || 0)) ui.appliedStateVersion = sv2;
+              if (r2?.snapshot) setSnapshot(r2.snapshot);
+              const cur2 = (ui.snap?.tasks || []).find(x => x.id === tid);
+              if (cur2) cur2.starred = Boolean(r2?.starred);
+              renderSidebar();
+              if (ui.canvasMode === 'focus' && ui.selectedId === tid) renderFocus();
+              toast(r2?.starred ? '已恢复收藏' : '已撤销收藏');
+            } catch (uErr) {
+              const cur2 = (ui.snap?.tasks || []).find(x => x.id === tid);
+              if (cur2) cur2.starred = nowStarred;
+              renderSidebar();
+              if (ui.canvasMode === 'focus' && ui.selectedId === tid) renderFocus();
+              toast('撤销收藏失败：' + (uErr?.message || uErr));
+            }
+          }
+        });
+      } catch (err) {
+        const curObj = (ui.snap?.tasks || []).find(x => x.id === tid);
+        if (curObj) curObj.starred = prevStar;
+        renderSidebar();
+        if (ui.canvasMode === 'focus' && ui.selectedId === tid) renderFocus();
+        toast('收藏操作失败：' + (err?.message || err));
+      }
+    });
+  }
+
   function jumpToTask(tid) {
     if (!tid) return;
     const item = (ui.snap?.tasks || []).find(x => x.id === tid);
@@ -42779,7 +42918,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.lastSidebarSig = '';
       ui.lastSidebarStructSig = '';
     }
-    if (isAutomationTask(item) && item.st !== 'archived' && !isHandedOffTask(item)) { ui.showAutoTasks = true; ui._sbForceCollapsed?.delete('autoTasks'); }
+    if (item.starred) { ui.showStarred = true; ui._sbForceCollapsed?.delete('starred'); }
+    else if (isAutomationTask(item) && item.st !== 'archived' && !isHandedOffTask(item)) { ui.showAutoTasks = true; ui._sbForceCollapsed?.delete('autoTasks'); }
     else if (item.st === 'done' || item.st === 'failed' || item.st === 'cancelled') { ui.showHistory = true; ui.showOlderHistory = true; ui.histAutoCollapsedSig = ''; ui._sbForceCollapsed?.delete('history'); }
     else if (isHandedOffTask(item)) { ui.showHandedOff = true; ui._sbForceCollapsed?.delete('handedOff'); }
     else if (item.st === 'archived') { ui.showArchived = true; ui.showArchivedGrp = true; ui._sbForceCollapsed?.delete('archived'); }

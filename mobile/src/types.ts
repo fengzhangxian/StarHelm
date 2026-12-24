@@ -261,6 +261,7 @@ export interface MobileTaskSummary {
   dueAt?: string;
   priority: number;
   pinned?: boolean;
+  starred?: boolean;
   repoName?: string;
   repoPath?: string;
   stationId?: string;
@@ -810,6 +811,7 @@ export interface MobileTaskDetail {
   tags?: string[];
   progress?: number;
   pinned?: boolean;
+  starred?: boolean;
   handedOffTo?: string;
   handedOffToId?: string;
   fields?: Array<{ k: string; v: string }>;

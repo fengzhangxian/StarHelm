@@ -114,6 +114,7 @@ interface TaskDetailScreenProps {
   onEditTask?: (patch: TaskEditPatch) => Promise<void>;
   onPostponeTask?: () => Promise<void>;
   onTogglePin?: () => Promise<void>;
+  onToggleStar?: () => Promise<void>;
   onToggleShelve?: () => Promise<void>;
   onReopenTask?: () => Promise<void>;
   onArchiveTask?: () => Promise<void>;
@@ -201,6 +202,7 @@ export function TaskDetailScreen({
   onEditTask,
   onPostponeTask,
   onTogglePin,
+  onToggleStar,
   onToggleShelve,
   onReopenTask,
   onArchiveTask,
@@ -902,10 +904,15 @@ export function TaskDetailScreen({
             </View>
           </GlassSurface>
         </Pressable>
-        <Text style={[styles.navTitle, { color: theme.text1 }]} numberOfLines={1}>
-          {task.pinned ? '📌 ' : ''}
-          {task.title}
-        </Text>
+        <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', marginHorizontal: 6, gap: 4 }}>
+          {task.starred ? (
+            <Ionicons name="bookmark" size={13} color={theme.warn} />
+          ) : null}
+          <Text style={[styles.navTitle, { color: theme.text1, flex: 0, flexShrink: 1, marginHorizontal: 0 }]} numberOfLines={1}>
+            {task.pinned ? '📌 ' : ''}
+            {task.title}
+          </Text>
+        </View>
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
           <Pressable
             onPress={() => {
@@ -2537,6 +2544,13 @@ export function TaskDetailScreen({
         onTogglePin={async () => {
           if (onTogglePin) await onTogglePin();
         }}
+        onToggleStar={
+          onToggleStar
+            ? async () => {
+                await onToggleStar();
+              }
+            : undefined
+        }
         onToggleShelve={async () => {
           if (onToggleShelve) await onToggleShelve();
         }}

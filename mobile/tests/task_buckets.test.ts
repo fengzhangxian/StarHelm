@@ -307,3 +307,49 @@ test('advanced filters and countActiveFilters work accurately', () => {
   assert.equal(tmCounts.today, 1);
   assert.equal(tmCounts.tomorrow, 0);
 });
+
+test('buildTaskBucketRows puts starred tasks of any status exclusively in top 收藏 section', () => {
+  const now = new Date(2026, 11, 19, 10, 0, 0);
+  const tasks: MobileTaskSummary[] = [
+    mkTask({ id: 'st_done', title: '收藏已完成', status: 'done', starred: true }),
+    mkTask({ id: 'st_shelved', title: '收藏搁置', status: 'shelved', starred: true }),
+    mkTask({ id: 'st_arch', title: '收藏归档', status: 'archived', starred: true }),
+    mkTask({ id: 'st_ho', title: '收藏已转交', status: 'archived', handedOffTo: '张三', starred: true }),
+    mkTask({ id: 'st_inbox', title: '收藏待派发', status: 'inbox', starred: true }),
+    mkTask({ id: 'st_auto', title: 'auto_tsk_star', status: 'done', sourceLabel: '自动化', starred: true }),
+    mkTask({ id: 'in_norm', title: '普通待派发', status: 'inbox' }),
+    mkTask({ id: 'dn_norm', title: '普通已完成', status: 'done' }),
+  ];
+
+  const res = buildTaskBucketRows({
+    tasks,
+    timeScope: 'all',
+    statusFilter: 'all',
+    filters: DEFAULT_TASK_FILTER_STATE,
+    query: '',
+    collapsedSections: {},
+    doneExpanded: false,
+    now,
+  });
+
+  const sections = res.rows.filter(r => r.type === 'section');
+  assert.deepEqual(
+    sections.map(s => [s.sectionId, s.title, s.count, s.collapsed, s.dotColor]),
+    [
+      ['starred', '收藏', 6, false, DESKTOP_GROUP_DOT_COLORS.starred],
+      ['inbox', '待派发', 1, false, DESKTOP_GROUP_DOT_COLORS.inbox],
+      ['history', '已完成与异常', 1, true, DESKTOP_GROUP_DOT_COLORS.history],
+    ],
+  );
+
+  // Every starred task appears once in starred section and nowhere else
+  const taskRows = res.rows.filter(r => r.type === 'task');
+  const starredRowIds = taskRows.filter(r => r.sectionId === 'starred').map(r => r.task.id);
+  assert.equal(starredRowIds.length, 6);
+  for (const id of ['st_done', 'st_shelved', 'st_arch', 'st_ho', 'st_inbox', 'st_auto']) {
+    assert.equal(starredRowIds.includes(id), true);
+    assert.equal(taskRows.filter(r => r.task.id === id).length, 1);
+  }
+  // totalActiveCount still includes the active starred inbox task + normal inbox task
+  assert.equal(res.totalActiveCount, 2);
+});

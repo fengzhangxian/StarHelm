@@ -1489,6 +1489,25 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		snap, _ := s.sched.Snapshot(ctx)
 		return map[string]any{"pinned": val, "snapshot": snap}, nil
 
+	case "toggleStarTask":
+		var p struct {
+			TaskID  string `json:"taskId"`
+			Starred *bool  `json:"starred"`
+			Lean    bool   `json:"lean"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.TaskID) == "" {
+			return nil, errors.New("任务 ID 不能为空")
+		}
+		val, err := s.sched.SetTaskStarred(ctx, p.TaskID, p.Starred)
+		if err != nil {
+			return nil, err
+		}
+		if p.Lean {
+			return map[string]any{"starred": val, "taskId": strings.TrimSpace(p.TaskID), "stateVersion": s.sched.CurrentStateVersion()}, nil
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{"starred": val, "snapshot": snap}, nil
+
 	case "batchTransitionTasks":
 		var p struct {
 			TaskIDs    []string `json:"taskIds"`
@@ -6222,6 +6241,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			DueAt               string                  `json:"due,omitempty"`
 			Priority            int                     `json:"priority"`
 			Pinned              bool                    `json:"pinned,omitempty"`
+			Starred             bool                    `json:"starred,omitempty"`
 			Tags                []string                `json:"tags,omitempty"`
 			OwnerHostID         string                  `json:"ownerHostId,omitempty"`
 			OwnerHostName       string                  `json:"ownerHostName,omitempty"`
@@ -6259,6 +6279,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				DueAt:               t.DueAt,
 				Priority:            t.Priority,
 				Pinned:              t.Pinned,
+				Starred:             t.Starred,
 				Tags:                t.Tags,
 				OwnerHostID:         t.OwnerHostID,
 				OwnerHostName:       t.OwnerHostName,

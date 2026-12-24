@@ -1747,7 +1747,7 @@ var knownTaskSyncFields = map[string]bool{
 	"dingtalk_sender_id": true, "title": true, "description": true, "priority": true,
 	"start_at": true, "due_at": true, "progress": true, "fields": true,
 	"source_media": true, "latest_progress": true, "scheduled_dispatch_at": true,
-	"scheduled_dispatch": true, "pinned": true, "handed_off_to": true,
+	"scheduled_dispatch": true, "pinned": true, "starred": true, "handed_off_to": true,
 	"handed_off_to_id": true, "handed_off_at": true, "queue_order": true,
 	"station_id": true, "station_name": true, "owner_host_id": true,
 	"owner_host_name": true, "target_host_id": true, "sub_agent": true,
@@ -3168,6 +3168,7 @@ func (s *Store) buildTaskFieldOps(
 	newSched := sanitizeScheduledDispatchToSyncKeysTx(ctx, tx, newTask.ScheduledDispatch, taskSyncByID)
 	emitIfChanged("scheduled_dispatch", oldSched, newSched, true)
 	emitIfChanged("pinned", ot.Pinned, newTask.Pinned, true)
+	emitIfChanged("starred", ot.Starred, newTask.Starred, true)
 	emitIfChanged("handed_off_to", ot.HandedOffTo, newTask.HandedOffTo, true)
 	emitIfChanged("handed_off_to_id", ot.HandedOffToID, newTask.HandedOffToID, true)
 	emitIfChanged("handed_off_at", ot.HandedOffAt, newTask.HandedOffAt, true)
@@ -6175,6 +6176,9 @@ func mergeDuplicateTaskIntoCanonicalTx(
 	if srcWins("pinned") {
 		merged.Pinned = t.Pinned
 	}
+	if srcWins("starred") {
+		merged.Starred = t.Starred
+	}
 	if srcWins("source_url") {
 		merged.SourceURL = t.SourceURL
 	}
@@ -6782,6 +6786,8 @@ func (s *Store) applyRemoteTaskOpTx(ctx context.Context, tx *sql.Tx, syncKey str
 		}
 	case op.Field == "pinned":
 		_ = json.Unmarshal(rawVal, &t.Pinned)
+	case op.Field == "starred":
+		_ = json.Unmarshal(rawVal, &t.Starred)
 	case op.Field == "handed_off_to":
 		_ = json.Unmarshal(rawVal, &t.HandedOffTo)
 	case op.Field == "handed_off_to_id":

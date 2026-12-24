@@ -159,6 +159,7 @@ interface TasksScreenProps {
   onQuickCloseTask?: (task: MobileTaskSummary) => Promise<void>;
   onQuickToggleShelve?: (task: MobileTaskSummary) => Promise<void>;
   onQuickTogglePin?: (task: MobileTaskSummary) => Promise<void>;
+  onQuickToggleStar?: (task: MobileTaskSummary) => Promise<void>;
   onQuickReopenTask?: (task: MobileTaskSummary) => Promise<void>;
   onReconnect?: () => void;
 }
@@ -649,6 +650,7 @@ const TaskListRowItem = React.memo(function TaskListRowItem({
   onQuickReopenTask,
   onQuickToggleShelve,
   onQuickTogglePin,
+  onQuickToggleStar,
   onPostponeTask,
   onDispatchTask,
   onDragStartTask,
@@ -679,6 +681,7 @@ const TaskListRowItem = React.memo(function TaskListRowItem({
   onQuickReopenTask?: (task: MobileTaskSummary) => Promise<void>;
   onQuickToggleShelve?: (task: MobileTaskSummary) => Promise<void>;
   onQuickTogglePin?: (task: MobileTaskSummary) => Promise<void>;
+  onQuickToggleStar?: (task: MobileTaskSummary) => Promise<void>;
   onPostponeTask?: (taskId: string) => void;
   onDispatchTask: (task: MobileTaskSummary) => void;
   onDragStartTask: (task: MobileTaskSummary, x: number, y: number) => void;
@@ -747,6 +750,17 @@ const TaskListRowItem = React.memo(function TaskListRowItem({
         onPress: () => void onQuickToggleShelve(task),
       });
     }
+    if (onQuickToggleStar) {
+      acts.push({
+        key: 'star',
+        label: task.starred ? '取消收藏' : '收藏',
+        icon: task.starred ? 'bookmark' : 'bookmark-outline',
+        bg: task.starred ? theme.warnSoft : theme.sub,
+        border: task.starred ? theme.warnBorder : theme.border,
+        fg: task.starred ? theme.warn : theme.text2,
+        onPress: () => void onQuickToggleStar(task),
+      });
+    }
     if (onQuickTogglePin) {
       acts.push({
         key: 'pin',
@@ -767,6 +781,7 @@ const TaskListRowItem = React.memo(function TaskListRowItem({
     onQuickCloseTask,
     onQuickReopenTask,
     onQuickToggleShelve,
+    onQuickToggleStar,
     onQuickTogglePin,
   ]);
 
@@ -1091,6 +1106,7 @@ export const TasksScreen = React.memo(function TasksScreen({
   onQuickCloseTask,
   onQuickToggleShelve,
   onQuickTogglePin,
+  onQuickToggleStar,
   onQuickReopenTask,
 }: TasksScreenProps) {
   const { width: screenWidth } = useWindowDimensions();
@@ -1205,8 +1221,10 @@ export const TasksScreen = React.memo(function TasksScreen({
     let pureDidaCount = 0;
     for (let i = 0; i < tasks.length; i++) {
       const t = tasks[i];
-      if (isHandedOffTask(t) || isAutomationTask(t)) continue;
-      if (t.status === 'archived' || t.status === 'done' || t.status === 'failed' || t.status === 'cancelled') continue;
+      if (!t.starred) {
+        if (isHandedOffTask(t) || isAutomationTask(t)) continue;
+        if (t.status === 'archived' || t.status === 'done' || t.status === 'failed' || t.status === 'cancelled') continue;
+      }
       if (!matchesTimeScope(t, timeScope, taskMeta.now)) continue;
       if (!matchesAdvancedFilters(t, baseFilter, query, taskMeta.now)) continue;
       countMap.all += 1;
@@ -1860,6 +1878,7 @@ export const TasksScreen = React.memo(function TasksScreen({
           onQuickReopenTask={onQuickReopenTask}
           onQuickToggleShelve={onQuickToggleShelve}
           onQuickTogglePin={onQuickTogglePin}
+          onQuickToggleStar={onQuickToggleStar}
           onPostponeTask={onPostponeTasks ? handlePostponeSingle : undefined}
           onDispatchTask={handleDispatchFromRow}
           onDragStartTask={handleDragStartFromRow}
@@ -1897,6 +1916,7 @@ export const TasksScreen = React.memo(function TasksScreen({
       onQuickReopenTask,
       onQuickToggleShelve,
       onQuickTogglePin,
+      onQuickToggleStar,
       handlePostponeSingle,
       handleDispatchFromRow,
       handleDragStartFromRow,

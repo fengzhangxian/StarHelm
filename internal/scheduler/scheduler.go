@@ -13795,7 +13795,7 @@ func (s *Scheduler) ArchiveAllHistory(ctx context.Context) (int, error) {
 		if t.Status == domain.StatusDone && (t.WritebackStatus == domain.WritebackPending || t.WritebackStatus == domain.WritebackFailed) {
 			continue
 		}
-		if isPendingProdRelease(t) {
+		if isPendingProdRelease(t) || t.Starred {
 			continue
 		}
 		if err := s.archiveTaskQuiet(ctx, t.ID); err == nil {
@@ -14281,7 +14281,7 @@ func (s *Scheduler) AutoArchiveStaleHistory(ctx context.Context, now time.Time) 
 		if t.Status == domain.StatusDone && (t.WritebackStatus == domain.WritebackPending || t.WritebackStatus == domain.WritebackFailed) {
 			continue
 		}
-		if isPendingProdRelease(t) {
+		if isPendingProdRelease(t) || t.Starred {
 			continue
 		}
 		refTime := t.UpdatedAt
@@ -14302,7 +14302,7 @@ func (s *Scheduler) AutoArchiveStaleHistory(ctx context.Context, now time.Time) 
 	return archived
 }
 
-// SetTaskPinned toggles or sets the pinned/starred state of a task so it stays at the top of its sidebar group.
+// SetTaskPinned toggles or sets the pinned state of a task so it stays at the top of its sidebar group.
 func (s *Scheduler) SetTaskPinned(ctx context.Context, taskID string, pinned *bool) (bool, error) {
 	var nextVal bool
 	updated, err := s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
@@ -14312,6 +14312,29 @@ func (s *Scheduler) SetTaskPinned(ctx context.Context, taskID string, pinned *bo
 			nextVal = !cur.Pinned
 		}
 		cur.Pinned = nextVal
+		return true, nil
+	})
+	if err != nil {
+		return false, err
+	}
+	if updated == nil {
+		return false, errors.New("任务不存在")
+	}
+	s.emit("state:changed", nil)
+	return nextVal, nil
+}
+
+// SetTaskStarred toggles or sets the starred/favorited state of any task (any status, including done/shelved/archived)
+// so it is grouped exclusively under the sidebar's "收藏" section until unstarred.
+func (s *Scheduler) SetTaskStarred(ctx context.Context, taskID string, starred *bool) (bool, error) {
+	var nextVal bool
+	updated, err := s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+		if starred != nil {
+			nextVal = *starred
+		} else {
+			nextVal = !cur.Starred
+		}
+		cur.Starred = nextVal
 		return true, nil
 	})
 	if err != nil {
