@@ -15904,23 +15904,43 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return `<button type="button" class="btn notice-hist-btn${isOpen ? ' is-open' : ''}${hasActive ? ' has-active' : ''}" data-toggle-notice-hist="${esc(t.id)}" title="${esc(tip)}">${hasActive ? '<i class="s-dot warn"></i>' : ''}${esc(lbl)}</button>`;
   }
 
+  function cleanLinkedPreviewText(raw) {
+    return String(raw || '')
+      .replace(/\r\n/g, '\n')
+      .replace(/注意\s*[:：]\s*如需下载[^\n]*/gi, '')
+      .replace(/\[([^\]]{0,32})\]\((?:mediaId|fileId)=[^)\s\n]*\)?/gi, (_, lbl) => {
+        const l = String(lbl || '').trim();
+        if (l.includes('图')) return '[图片]';
+        if (l.includes('文件')) return '[文件]';
+        if (l.includes('视频')) return '[视频]';
+        if (l.includes('语音')) return '[语音]';
+        return l ? `[${l}]` : '[附件]';
+      })
+      .replace(/\b(?:mediaId|fileId)\s*[:=]\s*\S+/gi, '')
+      .replace(/[ \t]{2,}/g, ' ')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+
   function renderLinkedSuggestBannerInner(t) {
     const suggested = (t?.linkedContexts || []).filter(lc => lc && lc.state === 'suggested');
     if (!suggested.length) return '';
     return suggested.slice(0, 2).map(lc => {
       const kindLbl = lc.kind === 'yunxiao' ? '云效' : '钉钉';
       const badgeCls = lc.kind === 'yunxiao' ? 'is-yx' : 'is-dt';
+      const cleanSum = cleanLinkedPreviewText(lc.summary || lc.detail || '');
       const label = lc.kind === 'yunxiao'
         ? `${lc.sourceRef ? lc.sourceRef + ' · ' : ''}${lc.title || ''}`
-        : `${lc.title || lc.channel || '钉钉讨论'}${lc.summary ? '：' + lc.summary : ''}`;
+        : `${lc.title || lc.channel || '钉钉讨论'}${cleanSum ? '：' + cleanSum : ''}`;
       return `
         <div class="lc-suggest-bar">
-          <div class="lc-suggest-l">
+          <div class="lc-suggest-l" data-open-lc-detail="${esc(lc.id)}" data-task-id="${esc(t.id)}" title="点击查看完整消息内容与图片">
             <span class="lc-badge ${badgeCls}">${kindLbl}</span>
-            <span class="lc-suggest-txt" title="${esc(label)}">可能相关 · ${esc(label)}</span>
+            <span class="lc-suggest-txt">可能相关 · ${esc(label)}</span>
             ${lc.reason ? `<span class="lc-suggest-sub">${esc(lc.reason)}</span>` : ''}
           </div>
           <div class="lc-suggest-acts">
+            <button type="button" class="btn" data-open-lc-detail="${esc(lc.id)}" data-task-id="${esc(t.id)}" style="height:22px;font-size:11px;padding:0 7px">查看</button>
             <button type="button" class="btn primary" data-resolve-lc="confirm" data-task-id="${esc(t.id)}" data-lc-id="${esc(lc.id)}" style="height:22px;font-size:11px;padding:0 8px">确认关联</button>
             <button type="button" class="btn" data-resolve-lc="dismiss" data-task-id="${esc(t.id)}" data-lc-id="${esc(lc.id)}" style="height:22px;font-size:11px;padding:0 7px">忽略</button>
           </div>
@@ -15974,19 +15994,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           const titleTxt = isYx
             ? `${lc.sourceRef ? lc.sourceRef + ' ' : ''}${lc.title || '云效工作项'}`
             : (lc.title || lc.channel || '钉钉消息');
-          const subTxt = lc.summary || lc.detail || '';
-          const fullTxt = lc.detail || subTxt;
-          const canExpand = Boolean(fullTxt && (fullTxt.length > 68 || fullTxt.includes('\n') || fullTxt !== subTxt));
+          const subTxt = cleanLinkedPreviewText(lc.summary || lc.detail || '');
           const metaTxt = [lc.channel && !titleTxt.includes(lc.channel) ? lc.channel : '', lc.author && !titleTxt.includes(lc.author) ? lc.author : '', lc.occurredAt || ''].filter(Boolean).join(' · ');
           return `
             <div class="lc-card${isSugg ? ' is-suggested' : ''}">
               <div class="lc-card-hd">
                 <span class="lc-badge ${isYx ? 'is-yx' : 'is-dt'}">${isYx ? '云效' : '钉钉'}</span>
-                <span class="lc-title" title="${esc(titleTxt)}">${esc(titleTxt)}</span>
+                <span class="lc-title is-clickable" data-open-lc-detail="${esc(lc.id)}" data-task-id="${esc(t.id)}" title="点击查看详情">${esc(titleTxt)}</span>
                 ${lc.remoteStatus ? `<span class="lc-status">${esc(lc.remoteStatus)}</span>` : ''}
                 ${lc.commentCount > 0 ? `<span class="lc-status">${lc.commentCount} 评</span>` : ''}
               </div>
-              ${subTxt ? `<div class="lc-summary${canExpand ? ' is-expandable' : ''}"${canExpand ? ` data-lc-toggle-detail="1" data-lc-short="${esc(subTxt)}" data-lc-full="${esc(fullTxt)}" title="点击展开/收起全文"` : ''}>${esc(subTxt)}</div>` : ''}
+              ${subTxt ? `<div class="lc-summary is-expandable" data-open-lc-detail="${esc(lc.id)}" data-task-id="${esc(t.id)}" title="点击查看完整内容与图片">${esc(subTxt)}</div>` : ''}
               <div class="lc-foot">
                 <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(metaTxt || lc.reason || '')}</span>
                 <div class="lc-foot-acts">
@@ -16027,6 +16045,181 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         </div>
         ${cardsHtml}
       </div>`;
+  }
+
+  function openLinkedContextDetailModal(taskId, lcId) {
+    if (!taskId || !lcId) return;
+    const tObj = getTaskById(taskId);
+    const lcInit = (tObj?.linkedContexts || []).find(x => x && x.id === lcId);
+    if (!lcInit) return;
+
+    document.getElementById('lcDetailModal')?.remove();
+    const wrap = document.createElement('div');
+    wrap.id = 'lcDetailModal';
+    wrap.className = 'lc-modal-backdrop';
+    document.body.appendChild(wrap);
+
+    let alive = true;
+    const onEsc = ev => {
+      if (ev.key === 'Escape' && !$('#imageLightboxModal')?.classList.contains('open')) close();
+    };
+    const close = () => {
+      alive = false;
+      document.removeEventListener('keydown', onEsc);
+      wrap.remove();
+    };
+    document.addEventListener('keydown', onEsc);
+    wrap.addEventListener('click', ev => { if (ev.target === wrap) close(); });
+
+    const renderContent = (lc, previews, loading) => {
+      const isYx = lc.kind === 'yunxiao';
+      const isSugg = lc.state === 'suggested';
+      const titleTxt = isYx
+        ? `${lc.sourceRef ? lc.sourceRef + ' · ' : ''}${lc.title || '云效工作项'}`
+        : (lc.title || lc.channel || '钉钉讨论');
+      const bodyRaw = cleanLinkedPreviewText(lc.detail || lc.summary || '');
+      const hasUrl = /^https?:\/\//i.test(String(lc.remoteUrl || '').trim());
+      const metaParts = [
+        lc.channel ? `来源：${lc.channel}` : '',
+        lc.author ? `发送人：${lc.author}` : '',
+        lc.occurredAt ? `时间：${lc.occurredAt}` : '',
+        lc.remoteStatus ? `状态：${lc.remoteStatus}` : '',
+        lc.commentCount > 0 ? `${lc.commentCount} 条评论` : '',
+        lc.reason ? `依据：${lc.reason}` : '',
+      ].filter(Boolean);
+      const isTerminal = ['done', 'cancelled', 'archived'].includes(tObj?.st || '');
+      const isAgentTask = ['running', 'needs_me', 'paused', 'review', 'queued'].includes(tObj?.st || '');
+      const feedLbl = isAgentTask ? '发给智能体' : '写入补充说明';
+
+      const mediaList = Array.isArray(previews) ? previews : [];
+      const mediaHtml = mediaList.length ? `
+        <div class="lc-detail-media-grid">
+          ${mediaList.map((m, idx) => {
+            if (m.dataUrl) {
+              return `
+                <div class="lc-detail-img-card" data-lc-preview-img="${idx}" title="点击放大查看原图">
+                  <img src="${esc(m.dataUrl)}" alt="${esc(m.name || '图片')}" />
+                  <div class="lc-detail-img-cap">${esc(m.name || '钉钉图片')}</div>
+                </div>`;
+            }
+            return `
+              <div class="lc-detail-img-card" style="padding:10px;cursor:default">
+                <div style="font-size:12px;font-weight:600;color:var(--text-1)">${esc(m.name || '附件')}</div>
+                <div style="font-size:11px;color:${m.error ? 'var(--err)' : 'var(--text-3)'};margin-top:4px">${esc(m.error ? ('加载失败：' + m.error) : (m.localPath || '非图片附件'))}</div>
+              </div>`;
+          }).join('')}
+        </div>` : '';
+
+      wrap.innerHTML = `
+        <div class="lc-modal-box" style="width:min(640px,94vw);max-height:82vh" role="dialog" aria-modal="true" aria-label="关联内容详情">
+          <div class="lc-modal-hd">
+            <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1">
+              <span class="lc-badge ${isYx ? 'is-yx' : 'is-dt'}">${isYx ? '云效' : '钉钉'}</span>
+              <h3 style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(titleTxt)}</h3>
+              <span class="lc-status">${isSugg ? '待确认' : '已关联'}</span>
+            </div>
+            <button type="button" class="btn" id="lcDetailClose" style="height:24px;padding:0 8px;flex-shrink:0">关闭</button>
+          </div>
+          ${metaParts.length ? `<div class="lc-detail-meta">${metaParts.map(p => `<span>${esc(p)}</span>`).join('')}</div>` : ''}
+          <div class="lc-detail-body md-prose">
+            ${bodyRaw ? renderMarkdown(bodyRaw, taskId) : '<div style="color:var(--text-3)">暂无正文内容</div>'}
+            ${loading ? '<div style="font-size:12px;color:var(--text-3);margin-top:10px">正在拉取图片与完整上下文…</div>' : ''}
+            ${mediaHtml}
+          </div>
+          <div class="lc-detail-foot">
+            <div>
+              ${hasUrl ? `<button type="button" class="btn" data-open-url="${esc(lc.remoteUrl)}" style="height:26px;font-size:11.5px;padding:0 10px">打开原单 ↗</button>` : ''}
+            </div>
+            <div style="display:flex;align-items:center;gap:6px">
+              ${isSugg
+                ? `<button type="button" class="btn" data-lc-modal-act="dismiss" style="height:26px;font-size:12px;padding:0 10px">忽略</button>
+                   <button type="button" class="btn primary" data-lc-modal-act="confirm" style="height:26px;font-size:12px;padding:0 12px">确认关联</button>`
+                : `${!isTerminal && !lc.fedToAgentAt ? `<button type="button" class="btn primary" data-lc-modal-feed="1" style="height:26px;font-size:12px;padding:0 12px">${esc(feedLbl)}</button>` : ''}
+                   <button type="button" class="btn" data-lc-modal-act="unlink" style="height:26px;font-size:12px;padding:0 10px">取消关联</button>`}
+            </div>
+          </div>
+        </div>`;
+
+      wrap.querySelector('#lcDetailClose')?.addEventListener('click', close);
+      wrap.querySelectorAll('[data-lc-preview-img]').forEach(card => {
+        card.addEventListener('click', () => {
+          const item = mediaList[Number(card.dataset.lcPreviewImg)];
+          if (!item?.dataUrl) return;
+          const imgs = mediaList
+            .filter(x => x && x.dataUrl)
+            .map((x, i) => ({
+              key: `lc:${lc.id}:${i}:${x.mediaId || x.name || ''}`,
+              kind: 'src',
+              title: x.name || '钉钉图片',
+              src: x.dataUrl,
+              localPath: x.localPath || '',
+              thumbSrc: x.dataUrl,
+            }));
+          const startIdx = Math.max(0, imgs.findIndex(x => x.src === item.dataUrl));
+          if (imgs.length > 1 && typeof showLightboxGalleryIndex === 'function') {
+            lbGallery.items = imgs;
+            lbGallery.index = startIdx;
+            lbGallery.thumbsSig = '';
+            void showLightboxGalleryIndex(startIdx);
+          } else if (typeof openLightbox === 'function') {
+            openLightbox(item.name || '钉钉图片', item.dataUrl, item.localPath || '', taskId, item.mediaId || '', false, false);
+          }
+        });
+      });
+      wrap.querySelectorAll('[data-lc-modal-act]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const act = btn.dataset.lcModalAct;
+          close();
+          const fake = document.createElement('button');
+          fake.dataset.resolveLc = act;
+          fake.dataset.taskId = taskId;
+          fake.dataset.lcId = lcId;
+          document.body.appendChild(fake);
+          fake.click();
+          fake.remove();
+        });
+      });
+      wrap.querySelector('[data-lc-modal-feed]')?.addEventListener('click', () => {
+        close();
+        const fake = document.createElement('button');
+        fake.dataset.feedLinkedOne = taskId;
+        fake.dataset.lcId = lcId;
+        document.body.appendChild(fake);
+        fake.click();
+        fake.remove();
+      });
+    };
+
+    const mightNeedHydrate = Boolean(
+      (lcInit.kind === 'dingtalk' && (
+        (Array.isArray(lcInit.media) && lcInit.media.length > 0) ||
+        /mediaId=|fileId=|\[图片|\[文件|注意\s*[:：]\s*如需下载/i.test(`${lcInit.summary || ''}\n${lcInit.detail || ''}`)
+      )) ||
+      (lcInit.kind === 'yunxiao' && (!lcInit.detail || !String(lcInit.detail).includes('【最近评论】')))
+    );
+    renderContent(lcInit, [], mightNeedHydrate);
+
+    void callBackend('getLinkedContextDetail', { taskId, contextId: lcId })
+      .then(res => {
+        if (!alive) return;
+        const freshLc = res?.context || lcInit;
+        const previews = Array.isArray(res?.mediaPreviews) ? res.mediaPreviews : [];
+        // Update local cached summary/detail silently so banner text also refreshes cleanly
+        const curT = getTaskById(taskId);
+        const curIdx = curT ? (ui.snap?.tasks || []).indexOf(curT) : -1;
+        if (curT && curIdx >= 0 && Array.isArray(curT.linkedContexts)) {
+          const nextLinked = curT.linkedContexts.map(x => (x && x.id === lcId ? { ...x, ...freshLc } : x));
+          const updated = { ...curT, linkedContexts: nextLinked };
+          setTaskAt(curIdx, updated);
+          if (ui.canvasMode === 'focus' && ui.selectedId === taskId) {
+            syncFocusLinkedContextsInPlace(updated);
+          }
+        }
+        renderContent(freshLc, previews, false);
+      })
+      .catch(() => {
+        if (alive) renderContent(lcInit, [], false);
+      });
   }
 
   function openLinkContextModal(taskId) {
@@ -27536,6 +27729,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           toast('操作失败：' + (err?.message || err));
         }
       });
+      return;
+    }
+    const openLcDetailEl = e.target.closest('[data-open-lc-detail]');
+    if (openLcDetailEl) {
+      e.stopPropagation();
+      openLinkedContextDetailModal(openLcDetailEl.dataset.taskId, openLcDetailEl.dataset.openLcDetail);
       return;
     }
     const lcToggleEl = e.target.closest('[data-lc-toggle-detail]');

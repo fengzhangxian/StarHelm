@@ -115,11 +115,42 @@ func (w *dingTalkWorker) correlateDingTalkEventToOtherTasks(
 	if cleanText == "" {
 		cleanText = strings.TrimSpace(meta.Text)
 	}
-	snippet := clipLinkedSnippet(cleanText, 120)
-	detail := cleanText
-	if q := strings.TrimSpace(meta.QuotedText); q != "" {
-		detail = fmt.Sprintf("引用：%s\n%s", clipLinkedSnippet(q, 180), cleanText)
+	displayText := sources.CleanLinkedDisplayText(cleanText)
+	if displayText == "" {
+		displayText = "[图片/附件消息]"
 	}
+	snippet := clipLinkedSnippet(displayText, 120)
+	var detailBuf strings.Builder
+	if q := sources.CleanLinkedDisplayText(strings.TrimSpace(meta.QuotedText)); q != "" {
+		fmt.Fprintf(&detailBuf, "引用：%s\n\n", clipLinkedSnippet(q, 240))
+	}
+	detailBuf.WriteString(displayText)
+	// Attach up to 4 neighboring context messages so users can judge relevance when opening detail.
+	if len(ctxMsgs) > 0 {
+		var ctxLines []string
+		for _, cm := range ctxMsgs {
+			if strings.TrimSpace(meta.MsgID) != "" && strings.EqualFold(strings.TrimSpace(cm.MsgID), strings.TrimSpace(meta.MsgID)) {
+				continue
+			}
+			ct := sources.CleanLinkedDisplayText(sources.CleanDingTalkTextLinks(cm.Text))
+			if ct == "" {
+				continue
+			}
+			cs := strings.TrimSpace(cm.Sender)
+			if cs == "" {
+				cs = "同事"
+			}
+			ctxLines = append(ctxLines, fmt.Sprintf("- %s：%s", cs, clipLinkedSnippet(ct, 220)))
+			if len(ctxLines) >= 4 {
+				break
+			}
+		}
+		if len(ctxLines) > 0 {
+			detailBuf.WriteString("\n\n【相邻上下文】\n")
+			detailBuf.WriteString(strings.Join(ctxLines, "\n"))
+		}
+	}
+	detail := detailBuf.String()
 
 	refs := sources.ExtractDingTalkMediaRefs(meta.Text)
 	mediaItems := make([]dingTalkMediaDownloadItem, 0, len(refs))
@@ -172,7 +203,7 @@ func (w *dingTalkWorker) correlateDingTalkEventToOtherTasks(
 				if len(stubs) > 0 {
 					cur.SourceMedia = sources.MergeSourceMedia(cur.SourceMedia, stubs)
 				}
-				msg := fmt.Sprintf("钉钉关联新内容（%s · %s）：%s", ch, sender, clipLinkedSnippet(cleanText, 85))
+				msg := fmt.Sprintf("钉钉关联新内容（%s · %s）：%s", ch, sender, clipLinkedSnippet(displayText, 85))
 				cur.SourceChanged = true
 				cur.SourceUpdateMsg = msg
 				sources.AppendSourceNoticeEvent(cur, "linked_context", cur.SourceStatus, sender, msg, false)
@@ -705,6 +736,234 @@ func (s *Scheduler) ResolveLinkedContext(ctx context.Context, taskID, contextID,
 	}
 	s.emit("state:changed", nil)
 	return updated, nil
+}
+
+// LinkedContextMediaPreview is a ready-to-render attachment/image preview returned by GetLinkedContextDetail.
+type LinkedContextMediaPreview struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Kind      string `json:"kind"` // image | file
+	MimeType  string `json:"mimeType,omitempty"`
+	LocalPath string `json:"localPath,omitempty"`
+	DataURL   string `json:"dataUrl,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+// GetLinkedContextDetail hydrates full content, neighboring context, and on-demand media previews
+// (including downloading DingTalk images even before a suggested link is confirmed) so the user
+// can inspect full details before deciding whether to confirm or dismiss.
+func (s *Scheduler) GetLinkedContextDetail(ctx context.Context, taskID, contextID string) (domain.LinkedContext, []LinkedContextMediaPreview, error) {
+	if s == nil || s.store == nil {
+		return domain.LinkedContext{}, nil, errors.New("store unavailable")
+	}
+	taskID = strings.TrimSpace(taskID)
+	contextID = strings.TrimSpace(contextID)
+	if taskID == "" || contextID == "" {
+		return domain.LinkedContext{}, nil, errors.New("参数无效")
+	}
+	task, err := s.store.GetTask(ctx, taskID)
+	if err != nil || task == nil {
+		return domain.LinkedContext{}, nil, errors.New("任务不存在")
+	}
+	lcIdx := -1
+	for i, item := range task.LinkedContexts {
+		if item.ID == contextID {
+			lcIdx = i
+			break
+		}
+	}
+	if lcIdx < 0 {
+		return domain.LinkedContext{}, nil, errors.New("未找到该关联记录")
+	}
+	lc := task.LinkedContexts[lcIdx]
+	rawSummary := lc.Summary
+	rawDetail := lc.Detail
+
+	cfg, _ := s.store.LoadSettings(ctx)
+	changed := false
+
+	// 1. Clean legacy dws hints / raw mediaId placeholders for crisp display
+	if cleaned := sources.CleanLinkedDisplayText(lc.Summary); cleaned != "" && cleaned != lc.Summary {
+		lc.Summary = clipLinkedSnippet(cleaned, 140)
+		changed = true
+	}
+	if cleaned := sources.CleanLinkedDisplayText(lc.Detail); cleaned != "" && cleaned != lc.Detail {
+		lc.Detail = cleaned
+		changed = true
+	}
+
+	var previews []LinkedContextMediaPreview
+	if lc.Kind == "dingtalk" {
+		// Collect media stubs from lc.Media AND any raw mediaId/fileId embedded in legacy Summary/Detail
+		mediaList := append([]domain.SourceMedia(nil), lc.Media...)
+		seenRes := make(map[string]bool, len(mediaList))
+		for _, sm := range mediaList {
+			if rid := strings.TrimSpace(sm.RemoteID); rid != "" {
+				seenRes[rid] = true
+			}
+		}
+		for _, ref := range sources.ExtractDingTalkMediaRefs(rawDetail + "\n" + rawSummary) {
+			rid := strings.TrimSpace(ref.ResourceID)
+			if rid == "" || seenRes[rid] {
+				continue
+			}
+			seenRes[rid] = true
+			idType := ref.IDType
+			if idType == "" {
+				idType = "mediaId"
+			}
+			mediaList = append(mediaList, domain.SourceMedia{
+				ID:          fmt.Sprintf("lc_m_%s", sources.StableLinkedContextID(idType, rid)),
+				Name:        firstNonEmpty(ref.Label, "钉钉图片"),
+				Kind:        firstNonEmpty(ref.Kind, "image"),
+				RemoteID:    rid,
+				RemoteURL:   fmt.Sprintf("dingtalk-media://%s:%s", idType, rid),
+				RemoteCID:   lc.CID,
+				RemoteMsgID: lc.MsgID,
+			})
+		}
+
+		mediaDir := ""
+		if s.workspace != nil {
+			mediaDir = s.workspace.SourceMediaDir(taskID)
+		}
+		for i := range mediaList {
+			sm := &mediaList[i]
+			lp := strings.TrimSpace(sm.LocalPath)
+			if lp == "" && strings.TrimSpace(sm.RemoteID) != "" && mediaDir != "" {
+				idType := "mediaId"
+				if strings.Contains(sm.RemoteURL, "fileId:") {
+					idType = "fileId"
+				}
+				dlCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
+				dlPath, dlName, dlSize, dlMime, dErr := sources.DownloadDingTalkMediaResourceWithMsg(
+					dlCtx, cfg, *task, sm.RemoteID, idType, firstNonEmpty(sm.RemoteCID, lc.CID), firstNonEmpty(sm.RemoteMsgID, lc.MsgID), mediaDir,
+				)
+				cancel()
+				if dErr == nil && strings.TrimSpace(dlPath) != "" {
+					sm.LocalPath = dlPath
+					if strings.TrimSpace(dlName) != "" {
+						sm.Name = dlName
+					}
+					if dlSize > 0 {
+						sm.SizeBytes = dlSize
+					}
+					if strings.TrimSpace(dlMime) != "" {
+						sm.MimeType = dlMime
+						if strings.HasPrefix(strings.ToLower(dlMime), "image/") {
+							sm.Kind = "image"
+						}
+					}
+					lp = dlPath
+					changed = true
+				} else if dErr != nil {
+					previews = append(previews, LinkedContextMediaPreview{
+						ID:    sm.ID,
+						Name:  firstNonEmpty(sm.Name, "钉钉附件"),
+						Kind:  firstNonEmpty(sm.Kind, "image"),
+						Error: dErr.Error(),
+					})
+					continue
+				}
+			}
+			prev := LinkedContextMediaPreview{
+				ID:        sm.ID,
+				Name:      firstNonEmpty(sm.Name, "钉钉附件"),
+				Kind:      firstNonEmpty(sm.Kind, "image"),
+				MimeType:  sm.MimeType,
+				LocalPath: lp,
+			}
+			if lp != "" && s.workspace != nil && (prev.Kind == "image" || strings.HasPrefix(strings.ToLower(prev.MimeType), "image/")) {
+				if dataURL, rErr := s.workspace.ReadImageThumbnailFromPath(lp, prev.MimeType, 1200); rErr == nil && dataURL != "" {
+					prev.DataURL = dataURL
+				}
+			}
+			previews = append(previews, prev)
+		}
+		if len(mediaList) > 0 {
+			lc.Media = mediaList
+		}
+	} else if lc.Kind == "yunxiao" && s.syncer != nil && sources.IsSourceConfigured(cfg, "yunxiao") {
+		// On-demand hydrate full Yunxiao description + latest comments for inspection
+		lookup := firstNonEmpty(lc.SourceRef, lc.ExternalID)
+		if lookup != "" && (strings.TrimSpace(lc.Detail) == "" || lc.ExternalID == "") {
+			if remote, ok := s.syncer.FetchRemoteYunxiaoWorkItem(ctx, cfg, lookup); ok {
+				if lc.Title == "" {
+					lc.Title = remote.Title
+				}
+				if lc.Summary == "" {
+					lc.Summary = remote.Summary
+				}
+				if len(remote.Detail) > len(lc.Detail) {
+					lc.Detail = remote.Detail
+				}
+				if lc.ExternalID == "" {
+					lc.ExternalID = remote.ExternalID
+				}
+				if lc.RemoteURL == "" {
+					lc.RemoteURL = remote.RemoteURL
+				}
+				if remote.RemoteStatus != "" {
+					lc.RemoteStatus = remote.RemoteStatus
+				}
+				changed = true
+			}
+		}
+		resolvedOrgID := s.syncer.ResolveYunxiaoOrgID(ctx, cfg)
+		if lc.ExternalID != "" && resolvedOrgID != "" && !strings.Contains(lc.Detail, "【最近评论】") {
+			cCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			cmts, cErr := s.syncer.FetchRemoteComments(cCtx, cfg, domain.Task{
+				ID:          lc.ID,
+				Source:      domain.SourceYunxiao,
+				SourceOrgID: resolvedOrgID,
+				ExternalID:  lc.ExternalID,
+				SourceLabel: lc.SourceRef,
+			})
+			cancel()
+			if cErr == nil && len(cmts) > 0 {
+				lc.CommentCount = len(cmts)
+				var cb strings.Builder
+				if strings.TrimSpace(lc.Detail) != "" {
+					cb.WriteString(strings.TrimSpace(lc.Detail))
+					cb.WriteString("\n\n")
+				}
+				cb.WriteString("【最近评论】")
+				maxC := len(cmts)
+				if maxC > 5 {
+					maxC = 5
+				}
+				for i := 0; i < maxC; i++ {
+					fmt.Fprintf(&cb, "\n- %s (%s): %s", cmts[i].Author, cmts[i].CreatedAt, clipLinkedSnippet(cmts[i].Content, 260))
+				}
+				lc.Detail = cb.String()
+				changed = true
+			}
+		}
+	}
+
+	if changed {
+		_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+			for i := range cur.LinkedContexts {
+				if cur.LinkedContexts[i].ID == contextID {
+					cur.LinkedContexts[i].Summary = lc.Summary
+					cur.LinkedContexts[i].Detail = lc.Detail
+					cur.LinkedContexts[i].Media = lc.Media
+					if lc.RemoteStatus != "" {
+						cur.LinkedContexts[i].RemoteStatus = lc.RemoteStatus
+					}
+					if lc.RemoteURL != "" {
+						cur.LinkedContexts[i].RemoteURL = lc.RemoteURL
+					}
+					if lc.CommentCount > cur.LinkedContexts[i].CommentCount {
+						cur.LinkedContexts[i].CommentCount = lc.CommentCount
+					}
+					return true, nil
+				}
+			}
+			return false, nil
+		})
+	}
+	return lc, previews, nil
 }
 
 // FeedLinkedContextToAgent formats confirmed linked context(s) (plus any active SourceUpdateMsg)

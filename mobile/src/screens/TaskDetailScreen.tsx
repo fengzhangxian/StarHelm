@@ -31,6 +31,7 @@ import {
   type AttributeSheetMode,
 } from '../components/TaskAttributeSheet';
 import { DingTalkReplySheet } from '../components/DingTalkReplySheet';
+import { BottomSheet } from '../components/BottomSheet';
 import { usePreviewActions } from '../context/PreviewContext';
 import { formatDueBadge } from '../utils/agentSteps';
 import { formatTaskDateChip } from '../utils/taskBuckets';
@@ -136,6 +137,10 @@ interface TaskDetailScreenProps {
   onDingTalkSent?: (res: DingTalkReplyResult) => void;
   onSearchLinkableContexts?: (query: string, kind: string) => Promise<LinkedContextItem[]>;
   onLinkContext?: (ctx: Partial<LinkedContextItem>) => Promise<void>;
+  onGetLinkedContextDetail?: (contextId: string) => Promise<{
+    context?: LinkedContextItem;
+    mediaPreviews?: Array<{ id: string; name: string; kind: string; mimeType?: string; localPath?: string; dataUrl?: string; error?: string }>;
+  } | null>;
   onResolveLinkedContext?: (contextId: string, action: 'confirm' | 'dismiss' | 'unlink') => Promise<void>;
   onFeedLinkedContext?: (contextId?: string) => Promise<void>;
 }
@@ -225,6 +230,7 @@ export function TaskDetailScreen({
   onDingTalkSent,
   onSearchLinkableContexts,
   onLinkContext,
+  onGetLinkedContextDetail,
   onResolveLinkedContext,
   onFeedLinkedContext,
 }: TaskDetailScreenProps) {
@@ -242,6 +248,54 @@ export function TaskDetailScreen({
   const [linkSearching, setLinkSearching] = useState(false);
   const [linkCandidates, setLinkCandidates] = useState<LinkedContextItem[]>([]);
   const [linkBusyId, setLinkBusyId] = useState('');
+  const [lcInspectItem, setLcInspectItem] = useState<LinkedContextItem | null>(null);
+  const [lcInspectLoading, setLcInspectLoading] = useState(false);
+  const [lcInspectMedia, setLcInspectMedia] = useState<
+    Array<{ id: string; name: string; kind: string; mimeType?: string; localPath?: string; dataUrl?: string; error?: string }>
+  >([]);
+  const lcInspectSeqRef = useRef(0);
+
+  const cleanLcDisplayText = useCallback((raw?: string) => {
+    return String(raw || '')
+      .replace(/\r\n/g, '\n')
+      .replace(/注意\s*[:：]\s*如需下载[^\n]*/gi, '')
+      .replace(/\[([^\]]{0,32})\]\((?:mediaId|fileId)=[^)\s\n]*\)?/gi, (_, lbl: string) => {
+        const l = String(lbl || '').trim();
+        if (l.includes('图')) return '[图片]';
+        if (l.includes('文件')) return '[文件]';
+        if (l.includes('视频')) return '[视频]';
+        if (l.includes('语音')) return '[语音]';
+        return l ? `[${l}]` : '[附件]';
+      })
+      .replace(/\b(?:mediaId|fileId)\s*[:=]\s*\S+/gi, '')
+      .replace(/[ \t]{2,}/g, ' ')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }, []);
+
+  const openLinkedContextInspect = useCallback(
+    (lc: LinkedContextItem) => {
+      const seq = ++lcInspectSeqRef.current;
+      setLcInspectItem(lc);
+      setLcInspectMedia([]);
+      if (!online || !onGetLinkedContextDetail) {
+        setLcInspectLoading(false);
+        return;
+      }
+      setLcInspectLoading(true);
+      void onGetLinkedContextDetail(lc.id)
+        .then(res => {
+          if (!mountedRef.current || lcInspectSeqRef.current !== seq) return;
+          if (res?.context) setLcInspectItem(prev => (prev && prev.id === lc.id ? { ...prev, ...res.context } : res.context!));
+          setLcInspectMedia(Array.isArray(res?.mediaPreviews) ? res.mediaPreviews : []);
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (mountedRef.current && lcInspectSeqRef.current === seq) setLcInspectLoading(false);
+        });
+    },
+    [online, onGetLinkedContextDetail],
+  );
   const mountedRef = useRef(true);
   const lastTaskIdRef = useRef(task.id);
   const sendingRef = useRef(false);
@@ -297,7 +351,7 @@ export function TaskDetailScreen({
   const commentInputRef = useRef<TextInput | null>(null);
 
   const insets = useSafeAreaInsets();
-  const { openFilePreview } = usePreviewActions();
+  const { openFilePreview, openImagePreview } = usePreviewActions();
   const uiTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
   const scheduleUiTimer = (fn: () => void, ms: number) => {
     const id = setTimeout(() => {
@@ -1599,21 +1653,24 @@ export function TaskDetailScreen({
                               gap: 6,
                             }}
                           >
-                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                              <Text style={{ color: theme.warn, fontSize: 11, fontWeight: '700' }}>
-                                {lc.kind === 'yunxiao' ? '云效' : '钉钉'} · 可能相关
-                              </Text>
-                              {lc.reason ? (
-                                <Text style={{ color: theme.text3, fontSize: 11, flex: 1 }} numberOfLines={1}>
-                                  {lc.reason}
+                            <Pressable onPress={() => openLinkedContextInspect(lc)} style={{ gap: 4 }}>
+                              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                                <Text style={{ color: theme.warn, fontSize: 11, fontWeight: '700' }}>
+                                  {lc.kind === 'yunxiao' ? '云效' : '钉钉'} · 可能相关
                                 </Text>
-                              ) : null}
-                            </View>
-                            <Text style={{ color: theme.text1, fontSize: 13, fontWeight: '600' }} numberOfLines={2}>
-                              {lc.kind === 'yunxiao'
-                                ? `${lc.sourceRef ? `${lc.sourceRef} ` : ''}${lc.title || ''}`
-                                : `${lc.title || lc.channel || '钉钉讨论'}${lc.summary ? `：${lc.summary}` : ''}`}
-                            </Text>
+                                {lc.reason ? (
+                                  <Text style={{ color: theme.text3, fontSize: 11, flex: 1 }} numberOfLines={1}>
+                                    {lc.reason}
+                                  </Text>
+                                ) : null}
+                                <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '600' }}>查看详情 ›</Text>
+                              </View>
+                              <Text style={{ color: theme.text1, fontSize: 13, fontWeight: '600' }} numberOfLines={2}>
+                                {lc.kind === 'yunxiao'
+                                  ? `${lc.sourceRef ? `${lc.sourceRef} ` : ''}${lc.title || ''}`
+                                  : `${lc.title || lc.channel || '钉钉讨论'}${cleanLcDisplayText(lc.summary || lc.detail) ? `：${cleanLcDisplayText(lc.summary || lc.detail)}` : ''}`}
+                              </Text>
+                            </Pressable>
                             {onResolveLinkedContext ? (
                               <View style={{ flexDirection: 'row', gap: 8 }}>
                                 <Pressable
@@ -1864,24 +1921,26 @@ export function TaskDetailScreen({
                                       gap: 4,
                                     }}
                                   >
-                                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                                      <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }}>
-                                        {lc.kind === 'yunxiao' ? '云效' : '钉钉'}
-                                      </Text>
-                                      <Text style={{ color: theme.text1, fontSize: 12.5, fontWeight: '600', flex: 1 }} numberOfLines={1}>
-                                        {lc.kind === 'yunxiao'
-                                          ? `${lc.sourceRef ? `${lc.sourceRef} ` : ''}${lc.title || ''}`
-                                          : lc.title || lc.channel || '钉钉消息'}
-                                      </Text>
-                                      {lc.remoteStatus ? (
-                                        <Text style={{ color: theme.text3, fontSize: 11 }}>{lc.remoteStatus}</Text>
+                                    <Pressable onPress={() => openLinkedContextInspect(lc)} style={{ gap: 4 }}>
+                                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                                        <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }}>
+                                          {lc.kind === 'yunxiao' ? '云效' : '钉钉'}
+                                        </Text>
+                                        <Text style={{ color: theme.text1, fontSize: 12.5, fontWeight: '600', flex: 1 }} numberOfLines={1}>
+                                          {lc.kind === 'yunxiao'
+                                            ? `${lc.sourceRef ? `${lc.sourceRef} ` : ''}${lc.title || ''}`
+                                            : lc.title || lc.channel || '钉钉消息'}
+                                        </Text>
+                                        {lc.remoteStatus ? (
+                                          <Text style={{ color: theme.text3, fontSize: 11 }}>{lc.remoteStatus}</Text>
+                                        ) : null}
+                                      </View>
+                                      {cleanLcDisplayText(lc.summary || lc.detail) ? (
+                                        <Text style={{ color: theme.text2, fontSize: 12 }} numberOfLines={2}>
+                                          {cleanLcDisplayText(lc.summary || lc.detail)}
+                                        </Text>
                                       ) : null}
-                                    </View>
-                                    {lc.summary ? (
-                                      <Text style={{ color: theme.text2, fontSize: 12 }} numberOfLines={2}>
-                                        {lc.summary}
-                                      </Text>
-                                    ) : null}
+                                    </Pressable>
                                     <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 2 }}>
                                       <Text style={{ color: theme.text3, fontSize: 11 }}>
                                         {[lc.author, lc.occurredAt].filter(Boolean).join(' · ')}
@@ -2963,6 +3022,176 @@ export function TaskDetailScreen({
             onSentSuccess={onDingTalkSent}
           />
         )}
+
+        <BottomSheet
+          visible={Boolean(lcInspectItem)}
+          title={
+            lcInspectItem
+              ? `${lcInspectItem.kind === 'yunxiao' ? '云效' : '钉钉'} · ${lcInspectItem.state === 'suggested' ? '关联推荐详情' : '已关联详情'}`
+              : '关联详情'
+          }
+          theme={theme}
+          onClose={() => {
+            lcInspectSeqRef.current += 1;
+            setLcInspectItem(null);
+            setLcInspectMedia([]);
+            setLcInspectLoading(false);
+          }}
+        >
+          {lcInspectItem ? (
+            <ScrollView style={{ maxHeight: 460 }} showsVerticalScrollIndicator={false}>
+              <View style={{ gap: 10, paddingBottom: 14 }}>
+                <Text style={{ color: theme.text1, fontSize: 15, fontWeight: '700', lineHeight: 21 }}>
+                  {lcInspectItem.kind === 'yunxiao'
+                    ? `${lcInspectItem.sourceRef ? `${lcInspectItem.sourceRef} ` : ''}${lcInspectItem.title || ''}`
+                    : lcInspectItem.title || lcInspectItem.channel || '钉钉消息'}
+                </Text>
+                <Text style={{ color: theme.text3, fontSize: 12 }}>
+                  {[
+                    lcInspectItem.channel,
+                    lcInspectItem.author,
+                    lcInspectItem.occurredAt,
+                    lcInspectItem.remoteStatus,
+                    lcInspectItem.reason,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </Text>
+                <View
+                  style={{
+                    padding: 10,
+                    borderRadius: RADIUS.md,
+                    backgroundColor: theme.sub,
+                  }}
+                >
+                  <Text selectable style={{ color: theme.text1, fontSize: 13.5, lineHeight: 20 }}>
+                    {cleanLcDisplayText(lcInspectItem.detail || lcInspectItem.summary) || '暂无正文内容'}
+                  </Text>
+                </View>
+                {lcInspectLoading ? (
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 6 }}>
+                    <ActivityIndicator size="small" color={theme.accent} />
+                    <Text style={{ color: theme.text3, fontSize: 12 }}>正在拉取图片与完整上下文…</Text>
+                  </View>
+                ) : null}
+                {lcInspectMedia.length > 0 ? (
+                  <View style={{ gap: 8 }}>
+                    {lcInspectMedia.map(m =>
+                      m.dataUrl ? (
+                        <Pressable
+                          key={m.id}
+                          onPress={() => openImagePreview(m.dataUrl!, { title: m.name || '钉钉图片', taskId: task.id })}
+                          style={{
+                            borderRadius: RADIUS.md,
+                            overflow: 'hidden',
+                            borderWidth: 1,
+                            borderColor: theme.border,
+                            backgroundColor: theme.sub,
+                          }}
+                        >
+                          <Image source={{ uri: m.dataUrl }} style={{ width: '100%', height: 200 }} resizeMode="contain" />
+                          <Text style={{ color: theme.text2, fontSize: 11.5, padding: 6 }} numberOfLines={1}>
+                            {m.name || '钉钉图片'} · 点击查看大图
+                          </Text>
+                        </Pressable>
+                      ) : (
+                        <View
+                          key={m.id}
+                          style={{
+                            padding: 8,
+                            borderRadius: RADIUS.sm,
+                            backgroundColor: theme.sub,
+                          }}
+                        >
+                          <Text style={{ color: theme.text2, fontSize: 12 }}>
+                            {m.name || '附件'}
+                            {m.error ? `（加载失败：${m.error}）` : ''}
+                          </Text>
+                        </View>
+                      ),
+                    )}
+                  </View>
+                ) : null}
+                <View style={{ flexDirection: 'row', gap: 8, marginTop: 4 }}>
+                  {lcInspectItem.state === 'suggested' && onResolveLinkedContext ? (
+                    <>
+                      <Pressable
+                        disabled={!online || linkBusyId === lcInspectItem.id}
+                        onPress={async () => {
+                          const id = lcInspectItem.id;
+                          setLcInspectItem(null);
+                          setLinkBusyId(id);
+                          try {
+                            await onResolveLinkedContext(id, 'confirm');
+                          } finally {
+                            setLinkBusyId('');
+                          }
+                        }}
+                        style={{
+                          flex: 1,
+                          paddingVertical: 10,
+                          borderRadius: RADIUS.md,
+                          backgroundColor: theme.accent,
+                          alignItems: 'center',
+                        }}
+                      >
+                        <Text style={{ color: '#fff', fontSize: 13.5, fontWeight: '700' }}>确认关联</Text>
+                      </Pressable>
+                      <Pressable
+                        disabled={!online || linkBusyId === lcInspectItem.id}
+                        onPress={async () => {
+                          const id = lcInspectItem.id;
+                          setLcInspectItem(null);
+                          setLinkBusyId(id);
+                          try {
+                            await onResolveLinkedContext(id, 'dismiss');
+                          } finally {
+                            setLinkBusyId('');
+                          }
+                        }}
+                        style={{
+                          paddingHorizontal: 18,
+                          paddingVertical: 10,
+                          borderRadius: RADIUS.md,
+                          backgroundColor: theme.sub,
+                          alignItems: 'center',
+                        }}
+                      >
+                        <Text style={{ color: theme.text2, fontSize: 13.5, fontWeight: '600' }}>忽略</Text>
+                      </Pressable>
+                    </>
+                  ) : null}
+                  {lcInspectItem.state === 'confirmed' && !lcInspectItem.fedToAgentAt && onFeedLinkedContext && !['done', 'cancelled', 'archived'].includes(task.st) ? (
+                    <Pressable
+                      disabled={!online || linkBusyId === lcInspectItem.id}
+                      onPress={async () => {
+                        const id = lcInspectItem.id;
+                        setLcInspectItem(null);
+                        setLinkBusyId(id);
+                        try {
+                          await onFeedLinkedContext(id);
+                        } finally {
+                          setLinkBusyId('');
+                        }
+                      }}
+                      style={{
+                        flex: 1,
+                        paddingVertical: 10,
+                        borderRadius: RADIUS.md,
+                        backgroundColor: theme.accent,
+                        alignItems: 'center',
+                      }}
+                    >
+                      <Text style={{ color: '#fff', fontSize: 13.5, fontWeight: '700' }}>
+                        {['running', 'needs_me', 'paused', 'review', 'queued'].includes(task.st) ? '发给智能体' : '写入补充说明'}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+              </View>
+            </ScrollView>
+          ) : null}
+        </BottomSheet>
     </KeyboardAvoidingView>
   );
 }

@@ -164,6 +164,7 @@ import type {
   DingTalkReplyRequest,
   DingTalkReplyResult,
   DingTalkVoiceProfile,
+  LinkedContextItem,
   MobileBootstrapData,
   MobileFeaturePrefs,
   MobileHandoffTaskResult,
@@ -5501,6 +5502,18 @@ export default function App() {
               } catch (e) {
                 Alert.alert('关联失败', e instanceof Error ? e.message : String(e));
               }
+            }}
+            onGetLinkedContextDetail={async contextId => {
+              if (!selectedTask || !clientRef.current) return null;
+              return callSpaceRouted<{
+                context?: LinkedContextItem;
+                mediaPreviews?: Array<{ id: string; name: string; kind: string; mimeType?: string; localPath?: string; dataUrl?: string; error?: string }>;
+              }>(
+                'mobile.getLinkedContextDetail',
+                { taskId: selectedTask.id, contextId },
+                { task: selectedTask },
+                { timeoutMs: 25_000 },
+              );
             }}
             onResolveLinkedContext={async (contextId, action) => {
               if (!selectedTask || !clientRef.current) return;

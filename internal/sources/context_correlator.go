@@ -15,6 +15,47 @@ import (
 )
 
 var correlatorURLRe = regexp.MustCompile(`https?://\S+`)
+var correlatorDwsHintRe = regexp.MustCompile(`(?i)注意\s*[:：]\s*如需下载[^\n]*`)
+var correlatorMediaTokRe = regexp.MustCompile(`\[([^\]]{0,32})\]\((?:mediaId|fileId)=[^)\s\n]*\)?`)
+var correlatorBareMediaRe = regexp.MustCompile(`(?i)\b(?:mediaId|fileId)\s*[:=]\s*\S+`)
+
+// CleanLinkedDisplayText strips noisy dws CLI download hints and raw `(mediaId=...)` / `(fileId=...)`
+// tokens from DingTalk messages so banners, cards, and detail views read naturally.
+func CleanLinkedDisplayText(raw string) string {
+	s := strings.ReplaceAll(raw, "\r\n", "\n")
+	s = correlatorDwsHintRe.ReplaceAllString(s, "")
+	s = correlatorMediaTokRe.ReplaceAllStringFunc(s, func(tok string) string {
+		m := correlatorMediaTokRe.FindStringSubmatch(tok)
+		lbl := ""
+		if len(m) >= 2 {
+			lbl = strings.TrimSpace(m[1])
+		}
+		switch {
+		case strings.Contains(lbl, "图"):
+			return "[图片]"
+		case strings.Contains(lbl, "文件"):
+			return "[文件]"
+		case strings.Contains(lbl, "视频"):
+			return "[视频]"
+		case strings.Contains(lbl, "语音"):
+			return "[语音]"
+		case lbl != "":
+			return "[" + lbl + "]"
+		default:
+			return "[附件]"
+		}
+	})
+	s = correlatorBareMediaRe.ReplaceAllString(s, "")
+	lines := strings.Split(s, "\n")
+	out := make([]string, 0, len(lines))
+	for _, ln := range lines {
+		ln = strings.TrimSpace(ln)
+		if ln != "" {
+			out = append(out, ln)
+		}
+	}
+	return strings.TrimSpace(strings.Join(out, "\n"))
+}
 
 var genericSemanticStopIdents = map[string]bool{
 	"http": true, "https": true, "www": true, "com": true, "cn": true, "net": true, "org": true,
@@ -38,10 +79,15 @@ var genericSemanticStopBigrams = map[string]bool{
 	"运营": true, "指标": true, "社区": true, "链接": true, "消息": true, "通知": true, "状态": true,
 }
 
-// StripURLsForSemantic strips raw URLs so bare repository/doc links (e.g. codeup.aliyun.com/...)
-// never pollute semantic token matching; issue keys are still extracted from raw text beforehand.
+// StripURLsForSemantic strips raw URLs, dws CLI download hints, and mediaId/fileId placeholders
+// so bare repository links or image-only messages never pollute semantic token matching;
+// issue keys are still extracted from raw text beforehand.
 func StripURLsForSemantic(text string) string {
-	return strings.TrimSpace(correlatorURLRe.ReplaceAllString(text, " "))
+	s := correlatorDwsHintRe.ReplaceAllString(text, " ")
+	s = correlatorMediaTokRe.ReplaceAllString(s, " ")
+	s = correlatorBareMediaRe.ReplaceAllString(s, " ")
+	s = correlatorURLRe.ReplaceAllString(s, " ")
+	return strings.TrimSpace(s)
 }
 
 func countMeaningfulRunes(s string) int {

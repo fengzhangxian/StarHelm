@@ -4225,6 +4225,20 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		snap, _ := s.sched.Snapshot(ctx)
 		return map[string]any{"task": updated, "snapshot": snap}, nil
 
+	case "getLinkedContextDetail":
+		var p struct {
+			TaskID    string `json:"taskId"`
+			ContextID string `json:"contextId"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.TaskID) == "" || strings.TrimSpace(p.ContextID) == "" {
+			return nil, errors.New("参数无效")
+		}
+		item, previews, err := s.sched.GetLinkedContextDetail(ctx, p.TaskID, p.ContextID)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"context": item, "mediaPreviews": previews}, nil
+
 	case "feedLinkedContextToAgent":
 		var p struct {
 			TaskID    string `json:"taskId"`

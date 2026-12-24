@@ -238,3 +238,33 @@ func TestCorrelatorSuppressesAutomationRawURLAndGenericWorkspaceNoise(t *testing
 		t.Fatalf("expected 0 matches for generic OONA/后台/社区/数据 overlap, got %+v", mYx)
 	}
 }
+
+func TestCleanLinkedDisplayTextAndIgnorePureMediaHintNoise(t *testing.T) {
+	raw := "Protea: [图片消息](mediaId=$iwEcAqNqcGcDAQTRBJsF0Qn8BrA5YkIogYTQigr7mL9pGiAAB9IBxB_uCAAJomltCgAL0gACgH4) 注意: 如需下载使用dws chat message download --cid xxx --media-id yyy\n请看附件 [设计稿.pdf](fileId=f_12345)"
+	cleaned := CleanLinkedDisplayText(raw)
+	if cleaned != "Protea: [图片]\n请看附件 [设计稿.pdf]" {
+		t.Fatalf("unexpected cleaned text: %q", cleaned)
+	}
+
+	now := time.Now().UTC()
+	tasks := []domain.Task{
+		{
+			ID:          "dt_dws_1",
+			Source:      domain.SourceDingTalkDida,
+			Title:       "优化 dws chat message download 图片拉取超时",
+			Description: "排查 dws chat message download mediaId 下载失败问题",
+			Status:      domain.StatusRunning,
+			UpdatedAt:   now,
+		},
+	}
+	matches := MatchDingTalkToActiveTasks(tasks, DingTalkEventMeta{
+		CID:      "cid_other_group",
+		ConvName: "OONA 开发沟通群",
+		MsgID:    "msg_img_only",
+		Sender:   "Protea",
+		Text:     "[图片消息](mediaId=$iwEcAqNqcGcDAQTRBJsF0Qn8BrA5YkIogYTQigr7mL9pGiAAB9IBxB_uCAAJomltCgAL0gACgH4) 注意: 如需下载使用dws chat message download --cid xxx",
+	})
+	if len(matches) != 0 {
+		t.Fatalf("expected 0 matches for pure image + dws download hint message, got %+v", matches)
+	}
+}
