@@ -16047,6 +16047,64 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       </div>`;
   }
 
+  async function runFeedLinkedContextAction(tid, lcId, btn) {
+    return runGuardedAction('feedLC:' + tid + ':' + (lcId || ''), btn, async () => {
+      try {
+        const res = await callBackend('feedLinkedContextToAgent', { taskId: tid, contextId: lcId || '', lean: true });
+        if (res?.task) {
+          applyTaskDelta(res.task, res?.stateVersion, { preserveHydrated: true });
+        }
+        const m = res?.mode;
+        toast(m === 'queued' ? '已排队，本轮结束后自动发给智能体' : m === 'sent' ? '已发送给智能体继续处理' : '已写入任务补充说明');
+      } catch (err) {
+        toast('发送失败：' + (err?.message || err));
+      }
+    });
+  }
+
+  async function runResolveLinkedContextAction(tid, lcId, act, btn) {
+    return runGuardedAction('resolveLC:' + tid + ':' + lcId + ':' + act, btn, async () => {
+      const prevTask = getTaskById(tid);
+      const prevIdx = prevTask ? (ui.snap?.tasks || []).indexOf(prevTask) : -1;
+      // 0ms optimistic UI update (keeps ui.taskByIdMap in sync & avoids tearing down live terminal)
+      if (prevTask && prevIdx >= 0 && Array.isArray(prevTask.linkedContexts)) {
+        const nextState = act === 'confirm' ? 'confirmed' : 'dismissed';
+        const nextLinked = act === 'unlink'
+          ? prevTask.linkedContexts.filter(x => x && x.id !== lcId)
+          : prevTask.linkedContexts.map(x => (x && x.id === lcId ? { ...x, state: nextState } : x));
+        const optimistic = { ...prevTask, linkedContexts: nextLinked };
+        setTaskAt(prevIdx, optimistic);
+        if (ui.canvasMode === 'focus' && ui.selectedId === tid) {
+          if (!syncFocusLinkedContextsInPlace(optimistic)) {
+            ui.lastFocusSig = '';
+            renderFocus();
+          } else {
+            ui.lastFocusSig = `${ui.canvasMode}|${ui.rawView}|${getTaskStreamView(optimistic)}|${computeSelectedTaskSig(optimistic)}`;
+          }
+        }
+      }
+      try {
+        const res = await callBackend('resolveLinkedContext', { taskId: tid, contextId: lcId, action: act, lean: true });
+        if (res?.task) {
+          applyTaskDelta(res.task, res?.stateVersion, { preserveHydrated: true });
+        }
+        toast(act === 'confirm' ? '已确认关联到当前任务' : act === 'unlink' ? '已取消关联' : '已忽略该推荐');
+      } catch (err) {
+        // Roll back optimistic mutation on failure
+        if (prevTask && prevIdx >= 0) {
+          setTaskAt(prevIdx, prevTask);
+          if (ui.canvasMode === 'focus' && ui.selectedId === tid) {
+            if (!syncFocusLinkedContextsInPlace(prevTask)) {
+              ui.lastFocusSig = '';
+              renderFocus();
+            }
+          }
+        }
+        toast('操作失败：' + (err?.message || err));
+      }
+    });
+  }
+
   function openLinkedContextDetailModal(taskId, lcId) {
     if (!taskId || !lcId) return;
     const tObj = getTaskById(taskId);
@@ -16060,18 +16118,23 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     document.body.appendChild(wrap);
 
     let alive = true;
+    let fetchSeq = 0;
     const onEsc = ev => {
       if (ev.key === 'Escape' && !$('#imageLightboxModal')?.classList.contains('open')) close();
     };
     const close = () => {
       alive = false;
+      fetchSeq++;
       document.removeEventListener('keydown', onEsc);
       wrap.remove();
     };
     document.addEventListener('keydown', onEsc);
     wrap.addEventListener('click', ev => { if (ev.target === wrap) close(); });
 
-    const renderContent = (lc, previews, loading) => {
+    const renderContent = (lc, previews, loading, errMsg) => {
+      const prevBody = wrap.querySelector('.lc-detail-body');
+      const savedScrollTop = prevBody ? prevBody.scrollTop : 0;
+      const liveTask = getTaskById(taskId) || tObj;
       const isYx = lc.kind === 'yunxiao';
       const isSugg = lc.state === 'suggested';
       const titleTxt = isYx
@@ -16087,8 +16150,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         lc.commentCount > 0 ? `${lc.commentCount} 条评论` : '',
         lc.reason ? `依据：${lc.reason}` : '',
       ].filter(Boolean);
-      const isTerminal = ['done', 'cancelled', 'archived'].includes(tObj?.st || '');
-      const isAgentTask = ['running', 'needs_me', 'paused', 'review', 'queued'].includes(tObj?.st || '');
+      const isTerminal = ['done', 'cancelled', 'archived'].includes(liveTask?.st || '');
+      const isAgentTask = ['running', 'needs_me', 'paused', 'review', 'queued'].includes(liveTask?.st || '');
       const feedLbl = isAgentTask ? '发给智能体' : '写入补充说明';
 
       const mediaList = Array.isArray(previews) ? previews : [];
@@ -16102,12 +16165,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                   <div class="lc-detail-img-cap">${esc(m.name || '钉钉图片')}</div>
                 </div>`;
             }
+            const canOpenFile = Boolean(m.localPath && !m.error);
             return `
-              <div class="lc-detail-img-card" style="padding:10px;cursor:default">
-                <div style="font-size:12px;font-weight:600;color:var(--text-1)">${esc(m.name || '附件')}</div>
-                <div style="font-size:11px;color:${m.error ? 'var(--err)' : 'var(--text-3)'};margin-top:4px">${esc(m.error ? ('加载失败：' + m.error) : (m.localPath || '非图片附件'))}</div>
+              <div class="lc-detail-img-card${canOpenFile ? '' : ' is-static'}" style="padding:10px"${canOpenFile ? ` data-lc-open-file="${idx}" title="点击用本机应用打开"` : ''}>
+                <div style="font-size:12px;font-weight:600;color:var(--text-1);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(m.name || '附件')}</div>
+                <div style="font-size:11px;color:${m.error ? 'var(--danger)' : 'var(--accent-text,var(--accent))'};margin-top:4px">${esc(m.error ? ('加载失败：' + m.error) : (canOpenFile ? '点击打开本地文件 ↗' : '非图片附件'))}</div>
               </div>`;
           }).join('')}
+        </div>` : '';
+
+      const errHtml = errMsg ? `
+        <div class="lc-detail-err">
+          <span>拉取完整内容失败：${esc(errMsg)}</span>
+          <button type="button" class="btn" id="lcDetailRetry" style="height:22px;font-size:11px;padding:0 8px;flex-shrink:0">重试</button>
         </div>` : '';
 
       wrap.innerHTML = `
@@ -16124,6 +16194,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <div class="lc-detail-body md-prose">
             ${bodyRaw ? renderMarkdown(bodyRaw, taskId) : '<div style="color:var(--text-3)">暂无正文内容</div>'}
             ${loading ? '<div style="font-size:12px;color:var(--text-3);margin-top:10px">正在拉取图片与完整上下文…</div>' : ''}
+            ${errHtml}
             ${mediaHtml}
           </div>
           <div class="lc-detail-foot">
@@ -16140,7 +16211,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           </div>
         </div>`;
 
+      const nextBody = wrap.querySelector('.lc-detail-body');
+      if (nextBody && savedScrollTop > 0) nextBody.scrollTop = savedScrollTop;
+
       wrap.querySelector('#lcDetailClose')?.addEventListener('click', close);
+      wrap.querySelector('#lcDetailRetry')?.addEventListener('click', () => loadRemoteDetail(lc));
       wrap.querySelectorAll('[data-lc-preview-img]').forEach(card => {
         card.addEventListener('click', () => {
           const item = mediaList[Number(card.dataset.lcPreviewImg)];
@@ -16148,7 +16223,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           const imgs = mediaList
             .filter(x => x && x.dataUrl)
             .map((x, i) => ({
-              key: `lc:${lc.id}:${i}:${x.mediaId || x.name || ''}`,
+              key: `lc:${lc.id}:${i}:${x.id || x.name || ''}`,
               kind: 'src',
               title: x.name || '钉钉图片',
               src: x.dataUrl,
@@ -16162,7 +16237,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             lbGallery.thumbsSig = '';
             void showLightboxGalleryIndex(startIdx);
           } else if (typeof openLightbox === 'function') {
-            openLightbox(item.name || '钉钉图片', item.dataUrl, item.localPath || '', taskId, item.mediaId || '', false, false);
+            openLightbox(item.name || '钉钉图片', item.dataUrl, item.localPath || '', taskId, item.id || '', false, false);
+          }
+        });
+      });
+      wrap.querySelectorAll('[data-lc-open-file]').forEach(card => {
+        card.addEventListener('click', () => {
+          const item = mediaList[Number(card.dataset.lcOpenFile)];
+          if (item?.localPath) {
+            void callBackend('openLocalFile', { path: item.localPath, taskId }).catch(e => {
+              toast('打开文件失败：' + (e?.message || e));
+            });
           }
         });
       });
@@ -16170,24 +16255,40 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         btn.addEventListener('click', () => {
           const act = btn.dataset.lcModalAct;
           close();
-          const fake = document.createElement('button');
-          fake.dataset.resolveLc = act;
-          fake.dataset.taskId = taskId;
-          fake.dataset.lcId = lcId;
-          document.body.appendChild(fake);
-          fake.click();
-          fake.remove();
+          void runResolveLinkedContextAction(taskId, lcId, act, null);
         });
       });
       wrap.querySelector('[data-lc-modal-feed]')?.addEventListener('click', () => {
         close();
-        const fake = document.createElement('button');
-        fake.dataset.feedLinkedOne = taskId;
-        fake.dataset.lcId = lcId;
-        document.body.appendChild(fake);
-        fake.click();
-        fake.remove();
+        void runFeedLinkedContextAction(taskId, lcId, null);
       });
+    };
+
+    const loadRemoteDetail = (baseLc) => {
+      const seq = ++fetchSeq;
+      renderContent(baseLc, [], true, '');
+      void callBackend('getLinkedContextDetail', { taskId, contextId: lcId })
+        .then(res => {
+          if (!alive || seq !== fetchSeq) return;
+          const freshLc = res?.context || baseLc;
+          const previews = Array.isArray(res?.mediaPreviews) ? res.mediaPreviews : [];
+          // Update local cached summary/detail silently so banner text also refreshes cleanly
+          const curT = getTaskById(taskId);
+          const curIdx = curT ? (ui.snap?.tasks || []).indexOf(curT) : -1;
+          if (curT && curIdx >= 0 && Array.isArray(curT.linkedContexts)) {
+            const nextLinked = curT.linkedContexts.map(x => (x && x.id === lcId ? { ...x, ...freshLc } : x));
+            const updated = { ...curT, linkedContexts: nextLinked };
+            setTaskAt(curIdx, updated);
+            if (ui.canvasMode === 'focus' && ui.selectedId === taskId) {
+              syncFocusLinkedContextsInPlace(updated);
+            }
+          }
+          renderContent(freshLc, previews, false, '');
+        })
+        .catch(err => {
+          if (!alive || seq !== fetchSeq) return;
+          renderContent(baseLc, [], false, String(err?.message || err || '网络或服务异常'));
+        });
     };
 
     const mightNeedHydrate = Boolean(
@@ -16197,29 +16298,23 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       )) ||
       (lcInit.kind === 'yunxiao' && (!lcInit.detail || !String(lcInit.detail).includes('【最近评论】')))
     );
-    renderContent(lcInit, [], mightNeedHydrate);
-
-    void callBackend('getLinkedContextDetail', { taskId, contextId: lcId })
-      .then(res => {
-        if (!alive) return;
-        const freshLc = res?.context || lcInit;
-        const previews = Array.isArray(res?.mediaPreviews) ? res.mediaPreviews : [];
-        // Update local cached summary/detail silently so banner text also refreshes cleanly
-        const curT = getTaskById(taskId);
-        const curIdx = curT ? (ui.snap?.tasks || []).indexOf(curT) : -1;
-        if (curT && curIdx >= 0 && Array.isArray(curT.linkedContexts)) {
-          const nextLinked = curT.linkedContexts.map(x => (x && x.id === lcId ? { ...x, ...freshLc } : x));
-          const updated = { ...curT, linkedContexts: nextLinked };
-          setTaskAt(curIdx, updated);
-          if (ui.canvasMode === 'focus' && ui.selectedId === taskId) {
-            syncFocusLinkedContextsInPlace(updated);
+    if (mightNeedHydrate) {
+      loadRemoteDetail(lcInit);
+    } else {
+      renderContent(lcInit, [], false, '');
+      // Still fetch silently in case server has newly downloaded media or comments
+      const seq = ++fetchSeq;
+      void callBackend('getLinkedContextDetail', { taskId, contextId: lcId })
+        .then(res => {
+          if (!alive || seq !== fetchSeq) return;
+          const freshLc = res?.context || lcInit;
+          const previews = Array.isArray(res?.mediaPreviews) ? res.mediaPreviews : [];
+          if (previews.length > 0 || freshLc.detail !== lcInit.detail || freshLc.summary !== lcInit.summary) {
+            renderContent(freshLc, previews, false, '');
           }
-        }
-        renderContent(freshLc, previews, false);
-      })
-      .catch(() => {
-        if (alive) renderContent(lcInit, [], false);
-      });
+        })
+        .catch(() => {});
+    }
   }
 
   function openLinkContextModal(taskId) {
@@ -27670,18 +27765,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const btn = feedAllBtn || feedOneBtn;
       const tid = feedAllBtn ? feedAllBtn.dataset.feedLinkedAll : feedOneBtn.dataset.feedLinkedOne;
       const lcId = feedOneBtn ? (feedOneBtn.dataset.lcId || '') : '';
-      await runGuardedAction('feedLC:' + tid + ':' + lcId, btn, async () => {
-        try {
-          const res = await callBackend('feedLinkedContextToAgent', { taskId: tid, contextId: lcId, lean: true });
-          if (res?.task) {
-            applyTaskDelta(res.task, res?.stateVersion, { preserveHydrated: true });
-          }
-          const m = res?.mode;
-          toast(m === 'queued' ? '已排队，本轮结束后自动发给智能体' : m === 'sent' ? '已发送给智能体继续处理' : '已写入任务补充说明');
-        } catch (err) {
-          toast('发送失败：' + (err?.message || err));
-        }
-      });
+      await runFeedLinkedContextAction(tid, lcId, btn);
       return;
     }
     const resolveLcBtn = e.target.closest('[data-resolve-lc]');
@@ -27689,46 +27773,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const act = resolveLcBtn.dataset.resolveLc;
       const tid = resolveLcBtn.dataset.taskId;
       const lcId = resolveLcBtn.dataset.lcId;
-      await runGuardedAction('resolveLC:' + tid + ':' + lcId + ':' + act, resolveLcBtn, async () => {
-        const prevTask = getTaskById(tid);
-        const prevIdx = prevTask ? (ui.snap?.tasks || []).indexOf(prevTask) : -1;
-        // 0ms optimistic UI update (keeps ui.taskByIdMap in sync & avoids tearing down live terminal)
-        if (prevTask && prevIdx >= 0 && Array.isArray(prevTask.linkedContexts)) {
-          const nextState = act === 'confirm' ? 'confirmed' : 'dismissed';
-          const nextLinked = act === 'unlink'
-            ? prevTask.linkedContexts.filter(x => x && x.id !== lcId)
-            : prevTask.linkedContexts.map(x => (x && x.id === lcId ? { ...x, state: nextState } : x));
-          const optimistic = { ...prevTask, linkedContexts: nextLinked };
-          setTaskAt(prevIdx, optimistic);
-          if (ui.canvasMode === 'focus' && ui.selectedId === tid) {
-            if (!syncFocusLinkedContextsInPlace(optimistic)) {
-              ui.lastFocusSig = '';
-              renderFocus();
-            } else {
-              ui.lastFocusSig = `${ui.canvasMode}|${ui.rawView}|${getTaskStreamView(optimistic)}|${computeSelectedTaskSig(optimistic)}`;
-            }
-          }
-        }
-        try {
-          const res = await callBackend('resolveLinkedContext', { taskId: tid, contextId: lcId, action: act, lean: true });
-          if (res?.task) {
-            applyTaskDelta(res.task, res?.stateVersion, { preserveHydrated: true });
-          }
-          toast(act === 'confirm' ? '已确认关联到当前任务' : act === 'unlink' ? '已取消关联' : '已忽略该推荐');
-        } catch (err) {
-          // Roll back optimistic mutation on failure
-          if (prevTask && prevIdx >= 0) {
-            setTaskAt(prevIdx, prevTask);
-            if (ui.canvasMode === 'focus' && ui.selectedId === tid) {
-              if (!syncFocusLinkedContextsInPlace(prevTask)) {
-                ui.lastFocusSig = '';
-                renderFocus();
-              }
-            }
-          }
-          toast('操作失败：' + (err?.message || err));
-        }
-      });
+      await runResolveLinkedContextAction(tid, lcId, act, resolveLcBtn);
       return;
     }
     const openLcDetailEl = e.target.closest('[data-open-lc-detail]');

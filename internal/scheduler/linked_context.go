@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -794,6 +795,24 @@ func (s *Scheduler) GetLinkedContextDetail(ctx context.Context, taskID, contextI
 
 	var previews []LinkedContextMediaPreview
 	if lc.Kind == "dingtalk" {
+		// Recover CID / MsgID from legacy SourceRef ("cid:msgId") if missing on the struct
+		effCID := strings.TrimSpace(lc.CID)
+		effMsgID := strings.TrimSpace(lc.MsgID)
+		if (effCID == "" || effMsgID == "") && strings.Contains(lc.SourceRef, ":") && !strings.HasPrefix(lc.SourceRef, "dtlog:") {
+			ref := strings.TrimPrefix(strings.TrimSpace(lc.SourceRef), "dingtalk:")
+			if idx := strings.IndexByte(ref, ':'); idx > 0 {
+				if effCID == "" {
+					effCID = strings.TrimSpace(ref[:idx])
+				}
+				if effMsgID == "" {
+					rest := strings.TrimSpace(ref[idx+1:])
+					if !strings.HasPrefix(rest, "ts_") {
+						effMsgID = rest
+					}
+				}
+			}
+		}
+
 		// Collect media stubs from lc.Media AND any raw mediaId/fileId embedded in legacy Summary/Detail
 		mediaList := append([]domain.SourceMedia(nil), lc.Media...)
 		seenRes := make(map[string]bool, len(mediaList))
@@ -818,54 +837,97 @@ func (s *Scheduler) GetLinkedContextDetail(ctx context.Context, taskID, contextI
 				Kind:        firstNonEmpty(ref.Kind, "image"),
 				RemoteID:    rid,
 				RemoteURL:   fmt.Sprintf("dingtalk-media://%s:%s", idType, rid),
-				RemoteCID:   lc.CID,
-				RemoteMsgID: lc.MsgID,
+				RemoteCID:   effCID,
+				RemoteMsgID: effMsgID,
 			})
+		}
+
+		const maxInspectMedia = 8
+		processCount := len(mediaList)
+		if processCount > maxInspectMedia {
+			processCount = maxInspectMedia
 		}
 
 		mediaDir := ""
 		if s.workspace != nil {
 			mediaDir = s.workspace.SourceMediaDir(taskID)
 		}
-		for i := range mediaList {
-			sm := &mediaList[i]
-			lp := strings.TrimSpace(sm.LocalPath)
-			if lp == "" && strings.TrimSpace(sm.RemoteID) != "" && mediaDir != "" {
-				idType := "mediaId"
-				if strings.Contains(sm.RemoteURL, "fileId:") {
-					idType = "fileId"
+
+		// Download missing media concurrently (up to 3 workers) while preserving order.
+		// Verify existing LocalPath with os.Stat so synced paths from another machine trigger local re-download.
+		type dlSlot struct {
+			errMsg  string
+			mutated bool
+		}
+		slots := make([]dlSlot, processCount)
+		if mediaDir != "" && processCount > 0 {
+			var wg sync.WaitGroup
+			sem := make(chan struct{}, 3)
+			for i := 0; i < processCount; i++ {
+				sm := &mediaList[i]
+				if lp := strings.TrimSpace(sm.LocalPath); lp != "" {
+					if info, sErr := os.Stat(lp); sErr != nil || info.IsDir() || info.Size() == 0 {
+						sm.LocalPath = ""
+					}
 				}
-				dlCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
-				dlPath, dlName, dlSize, dlMime, dErr := sources.DownloadDingTalkMediaResourceWithMsg(
-					dlCtx, cfg, *task, sm.RemoteID, idType, firstNonEmpty(sm.RemoteCID, lc.CID), firstNonEmpty(sm.RemoteMsgID, lc.MsgID), mediaDir,
-				)
-				cancel()
-				if dErr == nil && strings.TrimSpace(dlPath) != "" {
-					sm.LocalPath = dlPath
-					if strings.TrimSpace(dlName) != "" {
-						sm.Name = dlName
-					}
-					if dlSize > 0 {
-						sm.SizeBytes = dlSize
-					}
-					if strings.TrimSpace(dlMime) != "" {
-						sm.MimeType = dlMime
-						if strings.HasPrefix(strings.ToLower(dlMime), "image/") {
-							sm.Kind = "image"
-						}
-					}
-					lp = dlPath
-					changed = true
-				} else if dErr != nil {
-					previews = append(previews, LinkedContextMediaPreview{
-						ID:    sm.ID,
-						Name:  firstNonEmpty(sm.Name, "钉钉附件"),
-						Kind:  firstNonEmpty(sm.Kind, "image"),
-						Error: dErr.Error(),
-					})
+				if strings.TrimSpace(sm.LocalPath) != "" || strings.TrimSpace(sm.RemoteID) == "" {
 					continue
 				}
+				wg.Add(1)
+				sem <- struct{}{}
+				go func(idx int, item *domain.SourceMedia) {
+					defer wg.Done()
+					defer func() { <-sem }()
+					idType := "mediaId"
+					if strings.Contains(item.RemoteURL, "fileId:") {
+						idType = "fileId"
+					}
+					dlCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
+					dlPath, dlName, dlSize, dlMime, dErr := sources.DownloadDingTalkMediaResourceWithMsg(
+						dlCtx, cfg, *task, item.RemoteID, idType, firstNonEmpty(item.RemoteCID, effCID), firstNonEmpty(item.RemoteMsgID, effMsgID), mediaDir,
+					)
+					cancel()
+					if dErr == nil && strings.TrimSpace(dlPath) != "" {
+						item.LocalPath = dlPath
+						if strings.TrimSpace(dlName) != "" {
+							item.Name = dlName
+						}
+						if dlSize > 0 {
+							item.SizeBytes = dlSize
+						}
+						if strings.TrimSpace(dlMime) != "" {
+							item.MimeType = dlMime
+							if strings.HasPrefix(strings.ToLower(dlMime), "image/") {
+								item.Kind = "image"
+							}
+						}
+						slots[idx].mutated = true
+					} else if dErr != nil {
+						slots[idx].errMsg = dErr.Error()
+					}
+				}(i, sm)
 			}
+			wg.Wait()
+		}
+
+		// Encode thumbnails within a safe total payload budget (~1.8MB) so mobile Relay/E2EE frames stay fast & safe.
+		const maxTotalDataURLBytes = 1800 * 1024
+		totalDataURLBytes := 0
+		for i := 0; i < processCount; i++ {
+			sm := mediaList[i]
+			if slots[i].mutated {
+				changed = true
+			}
+			if slots[i].errMsg != "" {
+				previews = append(previews, LinkedContextMediaPreview{
+					ID:    sm.ID,
+					Name:  firstNonEmpty(sm.Name, "钉钉附件"),
+					Kind:  firstNonEmpty(sm.Kind, "image"),
+					Error: slots[i].errMsg,
+				})
+				continue
+			}
+			lp := strings.TrimSpace(sm.LocalPath)
 			prev := LinkedContextMediaPreview{
 				ID:        sm.ID,
 				Name:      firstNonEmpty(sm.Name, "钉钉附件"),
@@ -874,14 +936,33 @@ func (s *Scheduler) GetLinkedContextDetail(ctx context.Context, taskID, contextI
 				LocalPath: lp,
 			}
 			if lp != "" && s.workspace != nil && (prev.Kind == "image" || strings.HasPrefix(strings.ToLower(prev.MimeType), "image/")) {
-				if dataURL, rErr := s.workspace.ReadImageThumbnailFromPath(lp, prev.MimeType, 1200); rErr == nil && dataURL != "" {
-					prev.DataURL = dataURL
+				maxW := 960
+				if totalDataURLBytes > maxTotalDataURLBytes/2 {
+					maxW = 480
+				}
+				if totalDataURLBytes < maxTotalDataURLBytes {
+					if dataURL, rErr := s.workspace.ReadImageThumbnailFromPath(lp, prev.MimeType, maxW); rErr == nil && dataURL != "" {
+						if totalDataURLBytes+len(dataURL) <= maxTotalDataURLBytes || totalDataURLBytes == 0 {
+							prev.DataURL = dataURL
+							totalDataURLBytes += len(dataURL)
+						}
+					} else if rErr != nil {
+						prev.Error = rErr.Error()
+					}
 				}
 			}
 			previews = append(previews, prev)
 		}
 		if len(mediaList) > 0 {
 			lc.Media = mediaList
+		}
+		if effCID != "" && lc.CID == "" {
+			lc.CID = effCID
+			changed = true
+		}
+		if effMsgID != "" && lc.MsgID == "" {
+			lc.MsgID = effMsgID
+			changed = true
 		}
 	} else if lc.Kind == "yunxiao" && s.syncer != nil && sources.IsSourceConfigured(cfg, "yunxiao") {
 		// On-demand hydrate full Yunxiao description + latest comments for inspection
@@ -945,9 +1026,25 @@ func (s *Scheduler) GetLinkedContextDetail(ctx context.Context, taskID, contextI
 		_, _ = s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
 			for i := range cur.LinkedContexts {
 				if cur.LinkedContexts[i].ID == contextID {
+					// Never overwrite a tombstone that the user dismissed/unlinked while media was loading.
+					if cur.LinkedContexts[i].State == "dismissed" {
+						return false, nil
+					}
+					if lc.Title != "" && cur.LinkedContexts[i].Title == "" {
+						cur.LinkedContexts[i].Title = lc.Title
+					}
 					cur.LinkedContexts[i].Summary = lc.Summary
 					cur.LinkedContexts[i].Detail = lc.Detail
 					cur.LinkedContexts[i].Media = lc.Media
+					if lc.ExternalID != "" && cur.LinkedContexts[i].ExternalID == "" {
+						cur.LinkedContexts[i].ExternalID = lc.ExternalID
+					}
+					if lc.CID != "" && cur.LinkedContexts[i].CID == "" {
+						cur.LinkedContexts[i].CID = lc.CID
+					}
+					if lc.MsgID != "" && cur.LinkedContexts[i].MsgID == "" {
+						cur.LinkedContexts[i].MsgID = lc.MsgID
+					}
 					if lc.RemoteStatus != "" {
 						cur.LinkedContexts[i].RemoteStatus = lc.RemoteStatus
 					}
@@ -956,6 +1053,9 @@ func (s *Scheduler) GetLinkedContextDetail(ctx context.Context, taskID, contextI
 					}
 					if lc.CommentCount > cur.LinkedContexts[i].CommentCount {
 						cur.LinkedContexts[i].CommentCount = lc.CommentCount
+					}
+					if cur.LinkedContexts[i].State == "confirmed" && len(lc.Media) > 0 {
+						cur.SourceMedia = sources.MergeSourceMedia(cur.SourceMedia, lc.Media)
 					}
 					return true, nil
 				}

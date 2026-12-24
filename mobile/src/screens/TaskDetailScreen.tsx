@@ -250,6 +250,7 @@ export function TaskDetailScreen({
   const [linkBusyId, setLinkBusyId] = useState('');
   const [lcInspectItem, setLcInspectItem] = useState<LinkedContextItem | null>(null);
   const [lcInspectLoading, setLcInspectLoading] = useState(false);
+  const [lcInspectError, setLcInspectError] = useState('');
   const [lcInspectMedia, setLcInspectMedia] = useState<
     Array<{ id: string; name: string; kind: string; mimeType?: string; localPath?: string; dataUrl?: string; error?: string }>
   >([]);
@@ -278,6 +279,7 @@ export function TaskDetailScreen({
       const seq = ++lcInspectSeqRef.current;
       setLcInspectItem(lc);
       setLcInspectMedia([]);
+      setLcInspectError('');
       if (!online || !onGetLinkedContextDetail) {
         setLcInspectLoading(false);
         return;
@@ -289,7 +291,10 @@ export function TaskDetailScreen({
           if (res?.context) setLcInspectItem(prev => (prev && prev.id === lc.id ? { ...prev, ...res.context } : res.context!));
           setLcInspectMedia(Array.isArray(res?.mediaPreviews) ? res.mediaPreviews : []);
         })
-        .catch(() => {})
+        .catch(err => {
+          if (!mountedRef.current || lcInspectSeqRef.current !== seq) return;
+          setLcInspectError(err instanceof Error ? err.message : String(err || '拉取失败'));
+        })
         .finally(() => {
           if (mountedRef.current && lcInspectSeqRef.current === seq) setLcInspectLoading(false);
         });
@@ -584,6 +589,11 @@ export function TaskDetailScreen({
       setAttrSheetMode(null);
       setSavingAttr(false);
       setDtReplyOpen(false);
+      lcInspectSeqRef.current += 1;
+      setLcInspectItem(null);
+      setLcInspectMedia([]);
+      setLcInspectError('');
+      setLcInspectLoading(false);
       setCommentInput('');
       setCommentSubmitting(false);
       setReplyTarget(null);
@@ -3035,133 +3045,136 @@ export function TaskDetailScreen({
             lcInspectSeqRef.current += 1;
             setLcInspectItem(null);
             setLcInspectMedia([]);
+            setLcInspectError('');
             setLcInspectLoading(false);
           }}
         >
           {lcInspectItem ? (
-            <ScrollView style={{ maxHeight: 460 }} showsVerticalScrollIndicator={false}>
-              <View style={{ gap: 10, paddingBottom: 14 }}>
-                <Text style={{ color: theme.text1, fontSize: 15, fontWeight: '700', lineHeight: 21 }}>
-                  {lcInspectItem.kind === 'yunxiao'
-                    ? `${lcInspectItem.sourceRef ? `${lcInspectItem.sourceRef} ` : ''}${lcInspectItem.title || ''}`
-                    : lcInspectItem.title || lcInspectItem.channel || '钉钉消息'}
-                </Text>
-                <Text style={{ color: theme.text3, fontSize: 12 }}>
-                  {[
-                    lcInspectItem.channel,
-                    lcInspectItem.author,
-                    lcInspectItem.occurredAt,
-                    lcInspectItem.remoteStatus,
-                    lcInspectItem.reason,
-                  ]
-                    .filter(Boolean)
-                    .join(' · ')}
-                </Text>
-                <View
-                  style={{
-                    padding: 10,
-                    borderRadius: RADIUS.md,
-                    backgroundColor: theme.sub,
-                  }}
-                >
-                  <Text selectable style={{ color: theme.text1, fontSize: 13.5, lineHeight: 20 }}>
-                    {cleanLcDisplayText(lcInspectItem.detail || lcInspectItem.summary) || '暂无正文内容'}
+            <View style={{ gap: 10 }}>
+              <ScrollView style={{ maxHeight: 380 }} nestedScrollEnabled showsVerticalScrollIndicator={false}>
+                <View style={{ gap: 10, paddingBottom: 6 }}>
+                  <Text style={{ color: theme.text1, fontSize: 15, fontWeight: '700', lineHeight: 21 }}>
+                    {lcInspectItem.kind === 'yunxiao'
+                      ? `${lcInspectItem.sourceRef ? `${lcInspectItem.sourceRef} ` : ''}${lcInspectItem.title || ''}`
+                      : lcInspectItem.title || lcInspectItem.channel || '钉钉消息'}
                   </Text>
-                </View>
-                {lcInspectLoading ? (
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 6 }}>
-                    <ActivityIndicator size="small" color={theme.accent} />
-                    <Text style={{ color: theme.text3, fontSize: 12 }}>正在拉取图片与完整上下文…</Text>
+                  <Text style={{ color: theme.text3, fontSize: 12 }}>
+                    {[
+                      lcInspectItem.channel,
+                      lcInspectItem.author,
+                      lcInspectItem.occurredAt,
+                      lcInspectItem.remoteStatus,
+                      lcInspectItem.reason,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </Text>
+                  <View
+                    style={{
+                      padding: 10,
+                      borderRadius: RADIUS.md,
+                      backgroundColor: theme.sub,
+                    }}
+                  >
+                    <Text selectable style={{ color: theme.text1, fontSize: 13.5, lineHeight: 20 }}>
+                      {cleanLcDisplayText(lcInspectItem.detail || lcInspectItem.summary) || '暂无正文内容'}
+                    </Text>
                   </View>
-                ) : null}
-                {lcInspectMedia.length > 0 ? (
-                  <View style={{ gap: 8 }}>
-                    {lcInspectMedia.map(m =>
-                      m.dataUrl ? (
-                        <Pressable
-                          key={m.id}
-                          onPress={() => openImagePreview(m.dataUrl!, { title: m.name || '钉钉图片', taskId: task.id })}
-                          style={{
-                            borderRadius: RADIUS.md,
-                            overflow: 'hidden',
-                            borderWidth: 1,
-                            borderColor: theme.border,
-                            backgroundColor: theme.sub,
-                          }}
-                        >
-                          <Image source={{ uri: m.dataUrl }} style={{ width: '100%', height: 200 }} resizeMode="contain" />
-                          <Text style={{ color: theme.text2, fontSize: 11.5, padding: 6 }} numberOfLines={1}>
-                            {m.name || '钉钉图片'} · 点击查看大图
-                          </Text>
-                        </Pressable>
-                      ) : (
-                        <View
-                          key={m.id}
-                          style={{
-                            padding: 8,
-                            borderRadius: RADIUS.sm,
-                            backgroundColor: theme.sub,
-                          }}
-                        >
-                          <Text style={{ color: theme.text2, fontSize: 12 }}>
-                            {m.name || '附件'}
-                            {m.error ? `（加载失败：${m.error}）` : ''}
-                          </Text>
-                        </View>
-                      ),
-                    )}
-                  </View>
-                ) : null}
-                <View style={{ flexDirection: 'row', gap: 8, marginTop: 4 }}>
-                  {lcInspectItem.state === 'suggested' && onResolveLinkedContext ? (
-                    <>
-                      <Pressable
-                        disabled={!online || linkBusyId === lcInspectItem.id}
-                        onPress={async () => {
-                          const id = lcInspectItem.id;
-                          setLcInspectItem(null);
-                          setLinkBusyId(id);
-                          try {
-                            await onResolveLinkedContext(id, 'confirm');
-                          } finally {
-                            setLinkBusyId('');
-                          }
-                        }}
-                        style={{
-                          flex: 1,
-                          paddingVertical: 10,
-                          borderRadius: RADIUS.md,
-                          backgroundColor: theme.accent,
-                          alignItems: 'center',
-                        }}
-                      >
-                        <Text style={{ color: '#fff', fontSize: 13.5, fontWeight: '700' }}>确认关联</Text>
-                      </Pressable>
-                      <Pressable
-                        disabled={!online || linkBusyId === lcInspectItem.id}
-                        onPress={async () => {
-                          const id = lcInspectItem.id;
-                          setLcInspectItem(null);
-                          setLinkBusyId(id);
-                          try {
-                            await onResolveLinkedContext(id, 'dismiss');
-                          } finally {
-                            setLinkBusyId('');
-                          }
-                        }}
-                        style={{
-                          paddingHorizontal: 18,
-                          paddingVertical: 10,
-                          borderRadius: RADIUS.md,
-                          backgroundColor: theme.sub,
-                          alignItems: 'center',
-                        }}
-                      >
-                        <Text style={{ color: theme.text2, fontSize: 13.5, fontWeight: '600' }}>忽略</Text>
-                      </Pressable>
-                    </>
+                  {lcInspectLoading ? (
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 6 }}>
+                      <ActivityIndicator size="small" color={theme.accent} />
+                      <Text style={{ color: theme.text3, fontSize: 12 }}>正在拉取图片与完整上下文…</Text>
+                    </View>
                   ) : null}
-                  {lcInspectItem.state === 'confirmed' && !lcInspectItem.fedToAgentAt && onFeedLinkedContext && !['done', 'cancelled', 'archived'].includes(task.st) ? (
+                  {!online && !lcInspectLoading && lcInspectItem.kind === 'dingtalk' && lcInspectMedia.length === 0 ? (
+                    <Text style={{ color: theme.text3, fontSize: 12 }}>桌面端当前离线，暂无法拉取新图片</Text>
+                  ) : null}
+                  {lcInspectError ? (
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        padding: 8,
+                        borderRadius: RADIUS.sm,
+                        backgroundColor: theme.errSoft || theme.sub,
+                      }}
+                    >
+                      <Text style={{ color: theme.err, fontSize: 12, flex: 1 }}>拉取失败：{lcInspectError}</Text>
+                      <Pressable
+                        onPress={() => openLinkedContextInspect(lcInspectItem)}
+                        style={{ paddingHorizontal: 10, paddingVertical: 4, borderRadius: RADIUS.sm, backgroundColor: theme.sub }}
+                      >
+                        <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>重试</Text>
+                      </Pressable>
+                    </View>
+                  ) : null}
+                  {lcInspectMedia.length > 0 ? (
+                    <View style={{ gap: 8 }}>
+                      {lcInspectMedia.map(m =>
+                        m.dataUrl ? (
+                          <Pressable
+                            key={m.id}
+                            onPress={() => openImagePreview(m.dataUrl!, { title: m.name || '钉钉图片', taskId: task.id })}
+                            style={{
+                              borderRadius: RADIUS.md,
+                              overflow: 'hidden',
+                              borderWidth: 1,
+                              borderColor: theme.border,
+                              backgroundColor: theme.sub,
+                            }}
+                          >
+                            <Image source={{ uri: m.dataUrl }} style={{ width: '100%', height: 196 }} resizeMode="contain" />
+                            <Text style={{ color: theme.text2, fontSize: 11.5, padding: 6 }} numberOfLines={1}>
+                              {m.name || '钉钉图片'} · 点击查看大图
+                            </Text>
+                          </Pressable>
+                        ) : (
+                          <Pressable
+                            key={m.id}
+                            disabled={!m.localPath || Boolean(m.error)}
+                            onPress={() => {
+                              if (m.localPath) {
+                                openFilePreview(m.localPath, { title: m.name || '附件', taskId: task.id, baseDir: taskBaseDir });
+                              }
+                            }}
+                            style={{
+                              padding: 8,
+                              borderRadius: RADIUS.sm,
+                              backgroundColor: theme.sub,
+                            }}
+                          >
+                            <Text style={{ color: m.error ? theme.err : theme.text2, fontSize: 12 }}>
+                              {m.name || '附件'}
+                              {m.error ? `（加载失败：${m.error}）` : m.localPath ? ' · 点击预览' : ''}
+                            </Text>
+                          </Pressable>
+                        ),
+                      )}
+                    </View>
+                  ) : null}
+                </View>
+              </ScrollView>
+
+              {/* Sticky footer actions so confirm/dismiss/feed/unlink are always reachable */}
+              <View style={{ flexDirection: 'row', gap: 8, paddingTop: 6, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.border }}>
+                {/^https?:\/\//i.test(String(lcInspectItem.remoteUrl || '').trim()) ? (
+                  <Pressable
+                    onPress={() => void openSafeExternalUrl(lcInspectItem.remoteUrl)}
+                    style={{
+                      paddingHorizontal: 12,
+                      paddingVertical: 10,
+                      borderRadius: RADIUS.md,
+                      backgroundColor: theme.sub,
+                      alignItems: 'center',
+                    }}
+                  >
+                    <Text style={{ color: theme.text2, fontSize: 13, fontWeight: '600' }}>原单 ↗</Text>
+                  </Pressable>
+                ) : null}
+                {lcInspectItem.state === 'suggested' && onResolveLinkedContext ? (
+                  <>
                     <Pressable
                       disabled={!online || linkBusyId === lcInspectItem.id}
                       onPress={async () => {
@@ -3169,7 +3182,7 @@ export function TaskDetailScreen({
                         setLcInspectItem(null);
                         setLinkBusyId(id);
                         try {
-                          await onFeedLinkedContext(id);
+                          await onResolveLinkedContext(id, 'confirm');
                         } finally {
                           setLinkBusyId('');
                         }
@@ -3180,16 +3193,98 @@ export function TaskDetailScreen({
                         borderRadius: RADIUS.md,
                         backgroundColor: theme.accent,
                         alignItems: 'center',
+                        opacity: !online ? 0.45 : 1,
                       }}
                     >
-                      <Text style={{ color: '#fff', fontSize: 13.5, fontWeight: '700' }}>
-                        {['running', 'needs_me', 'paused', 'review', 'queued'].includes(task.st) ? '发给智能体' : '写入补充说明'}
-                      </Text>
+                      <Text style={{ color: '#fff', fontSize: 13.5, fontWeight: '700' }}>确认关联</Text>
                     </Pressable>
-                  ) : null}
-                </View>
+                    <Pressable
+                      disabled={!online || linkBusyId === lcInspectItem.id}
+                      onPress={async () => {
+                        const id = lcInspectItem.id;
+                        setLcInspectItem(null);
+                        setLinkBusyId(id);
+                        try {
+                          await onResolveLinkedContext(id, 'dismiss');
+                        } finally {
+                          setLinkBusyId('');
+                        }
+                      }}
+                      style={{
+                        paddingHorizontal: 18,
+                        paddingVertical: 10,
+                        borderRadius: RADIUS.md,
+                        backgroundColor: theme.sub,
+                        alignItems: 'center',
+                        opacity: !online ? 0.45 : 1,
+                      }}
+                    >
+                      <Text style={{ color: theme.text2, fontSize: 13.5, fontWeight: '600' }}>忽略</Text>
+                    </Pressable>
+                  </>
+                ) : null}
+                {lcInspectItem.state === 'confirmed' ? (
+                  <>
+                    {lcInspectItem.fedToAgentAt ? (
+                      <View style={{ flex: 1, justifyContent: 'center' }}>
+                        <Text style={{ color: theme.ok, fontSize: 12.5, fontWeight: '600' }}>✓ 已同步给智能体</Text>
+                      </View>
+                    ) : !['done', 'cancelled', 'archived'].includes(task.st) && onFeedLinkedContext ? (
+                      <Pressable
+                        disabled={!online || linkBusyId === lcInspectItem.id}
+                        onPress={async () => {
+                          const id = lcInspectItem.id;
+                          setLcInspectItem(null);
+                          setLinkBusyId(id);
+                          try {
+                            await onFeedLinkedContext(id);
+                          } finally {
+                            setLinkBusyId('');
+                          }
+                        }}
+                        style={{
+                          flex: 1,
+                          paddingVertical: 10,
+                          borderRadius: RADIUS.md,
+                          backgroundColor: theme.accent,
+                          alignItems: 'center',
+                          opacity: !online ? 0.45 : 1,
+                        }}
+                      >
+                        <Text style={{ color: '#fff', fontSize: 13.5, fontWeight: '700' }}>
+                          {['running', 'needs_me', 'paused', 'review', 'queued'].includes(task.st) ? '发给智能体' : '写入补充说明'}
+                        </Text>
+                      </Pressable>
+                    ) : null}
+                    {onResolveLinkedContext ? (
+                      <Pressable
+                        disabled={!online || linkBusyId === lcInspectItem.id}
+                        onPress={async () => {
+                          const id = lcInspectItem.id;
+                          setLcInspectItem(null);
+                          setLinkBusyId(id);
+                          try {
+                            await onResolveLinkedContext(id, 'unlink');
+                          } finally {
+                            setLinkBusyId('');
+                          }
+                        }}
+                        style={{
+                          paddingHorizontal: 14,
+                          paddingVertical: 10,
+                          borderRadius: RADIUS.md,
+                          backgroundColor: theme.sub,
+                          alignItems: 'center',
+                          opacity: !online ? 0.45 : 1,
+                        }}
+                      >
+                        <Text style={{ color: theme.text2, fontSize: 13, fontWeight: '600' }}>取消关联</Text>
+                      </Pressable>
+                    ) : null}
+                  </>
+                ) : null}
               </View>
-            </ScrollView>
+            </View>
           ) : null}
         </BottomSheet>
     </KeyboardAvoidingView>
