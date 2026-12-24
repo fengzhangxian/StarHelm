@@ -1752,7 +1752,8 @@ func (m *Manager) executeReviewWithMode(ctx context.Context, id string, gen uint
 		if doneBatches >= 0 {
 			item.CompletedBatches = doneBatches
 		}
-		item.UpdatedAt = time.Now().UTC()
+		// Keep item.UpdatedAt stable during streaming progress updates so concurrent
+		// code reviews do not constantly jump around in the updated_at-ordered list.
 		m.persistReviewIfActive(workCtx, id, gen, *item)
 	}
 

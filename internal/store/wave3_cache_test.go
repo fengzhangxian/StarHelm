@@ -584,6 +584,40 @@ func TestWave3_MetadataCachesCoherenceAndCloneIsolation(t *testing.T) {
 		t.Fatalf("CountCodeReviewStats stale after delete: total=%d running=%d", total, running)
 	}
 
+	// Deterministic ordering when multiple reviewing items share UpdatedAt and update progress fields in place.
+	sameTime := time.Date(2026, 12, 24, 9, 0, 0, 0, time.UTC)
+	for _, id := range []string{"cr_ord_b", "cr_ord_a"} {
+		if err := st.UpsertCodeReview(ctx, domain.CodeReviewItem{
+			ID: id, RepoID: "repo_ord", RepoName: "Repo Ord", LocalID: id,
+			Title: id, Status: domain.CRStatusReviewing, CreatedAt: sameTime, UpdatedAt: sameTime,
+		}); err != nil {
+			t.Fatalf("UpsertCodeReview %s: %v", id, err)
+		}
+	}
+	// Progress update on cr_ord_b preserving UpdatedAt must not reorder cr_ord_b ahead of cr_ord_a.
+	if err := st.UpsertCodeReview(ctx, domain.CodeReviewItem{
+		ID: "cr_ord_b", RepoID: "repo_ord", RepoName: "Repo Ord", LocalID: "cr_ord_b",
+		Title: "cr_ord_b", Status: domain.CRStatusReviewing, ProgressText: "第 2 批已输出约 1200 字",
+		CreatedAt: sameTime, UpdatedAt: sameTime,
+	}); err != nil {
+		t.Fatalf("UpsertCodeReview progress cr_ord_b: %v", err)
+	}
+	ordCRs, err := st.ListCodeReviews(ctx, 10)
+	if err != nil {
+		t.Fatalf("ListCodeReviews ord: %v", err)
+	}
+	var ordIDs []string
+	for _, c := range ordCRs {
+		if c.RepoID == "repo_ord" {
+			ordIDs = append(ordIDs, c.ID)
+		}
+	}
+	if len(ordIDs) != 2 || ordIDs[0] != "cr_ord_a" || ordIDs[1] != "cr_ord_b" {
+		t.Fatalf("expected stable deterministic order [cr_ord_a cr_ord_b], got %v", ordIDs)
+	}
+	_ = st.DeleteCodeReview(ctx, "cr_ord_a")
+	_ = st.DeleteCodeReview(ctx, "cr_ord_b")
+
 	// 2. Automations cache
 	if err := st.SaveAutomation(ctx, domain.AutomationRule{
 		ID: "auto_1", Name: "Auto 1", Enabled: true,

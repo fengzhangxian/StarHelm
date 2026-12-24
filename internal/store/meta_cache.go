@@ -96,7 +96,7 @@ func (s *Store) loadCodeReviewCache(ctx context.Context) (codeReviewCacheState, 
 	rows, err := s.rdb().QueryContext(ctx, `
 SELECT repo_key, local_id, status, payload_json
 FROM code_review_items
-ORDER BY updated_at DESC`)
+ORDER BY updated_at DESC, id ASC`)
 	if err != nil {
 		return codeReviewCacheState{}, err
 	}
