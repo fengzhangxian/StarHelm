@@ -32418,27 +32418,82 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     });
   }
 
-  function pickNextTaskAfterCompletion(snap, excludedIds) {
+  function pickNextTaskAfterCompletion(snap, excludedIds, leadTask = null) {
     const allTasks = Array.isArray(snap?.tasks) ? snap.tasks : [];
     const skip = excludedIds instanceof Set ? excludedIds : new Set(excludedIds || []);
     const activeSrc = ui.srcFilter && ui.srcFilter !== 'all' && ui.srcFilter !== 'smart' ? ui.srcFilter : '';
-    const pickFrom = list => {
-      const reviews = sortSidebarTasks(list.filter(t => t && t.st === 'review' && !skip.has(t.id) && !isHandedOffTask(t)));
-      if (reviews.length > 0) return reviews[0];
-      const inboxAll = sortSidebarTasks(list.filter(t => t && t.st === 'inbox' && !skip.has(t.id) && !isHandedOffTask(t)));
-      const directInbox = inboxAll.filter(t => getTaskSplitChildCount(t) === 0);
-      if (directInbox.length > 0) return directInbox[0];
-      if (inboxAll.length > 0) return inboxAll[0];
-      return null;
+    const basePool = activeSrc ? allTasks.filter(t => t && t.source === activeSrc) : allTasks;
+
+    const getBucketKey = t => {
+      if (!t) return '';
+      if (t.starred) return 'starred';
+      if (isHandedOffTask(t)) return '';
+      if (isAutomationTask(t)) return 'autoTasks';
+      if (t.st === 'needs_me' || t.st === 'paused' || t.st === 'review') return 'attn';
+      if (t.st === 'inbox') return getTaskSplitChildCount(t) > 0 ? 'splitTrack' : 'inbox';
+      return '';
     };
-    if (activeSrc) {
-      const scoped = allTasks.filter(t => t && t.source === activeSrc);
-      const hit = pickFrom(scoped);
-      if (hit) return hit;
-      // Stay inside the active filter rather than silently jumping to an unrelated source tab
-      return null;
+
+    const getGroupList = (list, gk) => {
+      switch (gk) {
+        case 'starred':
+          return sortSidebarTasks(list.filter(t => t && t.starred && !skip.has(t.id) && t.st !== 'done' && t.st !== 'cancelled' && t.st !== 'archived'));
+        case 'attn':
+          return sortSidebarTasks(list.filter(t => t && !t.starred && !isHandedOffTask(t) && !isAutomationTask(t) && (t.st === 'review' || t.st === 'needs_me' || t.st === 'paused') && !skip.has(t.id)));
+        case 'inbox':
+          return sortSidebarTasks(list.filter(t => t && !t.starred && !isHandedOffTask(t) && !isAutomationTask(t) && t.st === 'inbox' && getTaskSplitChildCount(t) === 0 && !skip.has(t.id)));
+        case 'splitTrack':
+          return sortSidebarTasks(list.filter(t => t && !t.starred && !isHandedOffTask(t) && !isAutomationTask(t) && t.st === 'inbox' && getTaskSplitChildCount(t) > 0 && !skip.has(t.id)));
+        case 'autoTasks':
+          return sortSidebarTasks(list.filter(t => t && !t.starred && !isHandedOffTask(t) && isAutomationTask(t) && (t.st === 'review' || t.st === 'needs_me' || t.st === 'paused') && !skip.has(t.id)));
+        default:
+          return [];
+      }
+    };
+
+    const pickAdjacentFromSameGroup = gk => {
+      const candidates = getGroupList(basePool, gk);
+      if (!candidates.length) return null;
+      if (leadTask?.id && typeof document !== 'undefined') {
+        const grpEl = document.querySelector(`#sbScroll .sb-group[data-sb-group="${CSS.escape(gk)}"]`);
+        if (grpEl) {
+          const rows = [...grpEl.querySelectorAll('.row-item[data-select]')];
+          const curIdx = rows.findIndex(el => el.dataset.select === leadTask.id);
+          if (curIdx !== -1) {
+            const byId = new Map(candidates.map(x => [x.id, x]));
+            for (let i = curIdx + 1; i < rows.length; i++) {
+              const hit = byId.get(rows[i].dataset.select);
+              if (hit) return hit;
+            }
+            for (let i = curIdx - 1; i >= 0; i--) {
+              const hit = byId.get(rows[i].dataset.select);
+              if (hit) return hit;
+            }
+          }
+        }
+      }
+      return candidates[0];
+    };
+
+    const leadGroup = getBucketKey(leadTask);
+    if (leadGroup) {
+      const sameGrpNext = pickAdjacentFromSameGroup(leadGroup);
+      if (sameGrpNext) return sameGrpNext;
     }
-    return pickFrom(allTasks);
+
+    // Fallback across groups ONLY if the target group is currently expanded (never auto-expand a group the user collapsed)
+    const fallbackOrder = [
+      { key: 'attn', open: Boolean(ui.showAttn) },
+      { key: 'inbox', open: Boolean(ui.showInbox) },
+      { key: 'splitTrack', open: Boolean(ui.showSplitTrack) },
+      { key: 'starred', open: Boolean(ui.showStarred) },
+    ];
+    for (const fb of fallbackOrder) {
+      if (fb.key === leadGroup || !fb.open) continue;
+      const list = getGroupList(basePool, fb.key);
+      if (list.length > 0) return list[0];
+    }
+    return null;
   }
 
   let _activeConfettiCleanup = null;
@@ -32734,14 +32789,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const shouldAdvance = !ui.selectedId || completedIds.has(ui.selectedId);
 
     if (isLeanRes) {
-      const nextTask = shouldAdvance ? pickNextTaskAfterCompletion(ui.snap, completedIds) : null;
+      const nextTask = shouldAdvance ? pickNextTaskAfterCompletion(ui.snap, completedIds, leadTask) : null;
       if (shouldAdvance) {
         if (nextTask) {
           ui.selectedId = nextTask.id;
           ui.showHomeSanctuary = false;
-          if (nextTask.starred) { ui.showStarred = true; ui._sbForceCollapsed?.delete('starred'); }
-          else if (nextTask.st === 'review') ui.showAttn = true;
-          else if (nextTask.st === 'inbox') ui.showInbox = true;
         } else {
           ui.selectedId = '';
           ui.showHomeSanctuary = true;
@@ -32757,13 +32809,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
     } else {
       if (shouldAdvance && unwrapped) {
-        const nextTask = pickNextTaskAfterCompletion(unwrapped, completedIds);
+        const nextTask = pickNextTaskAfterCompletion(unwrapped, completedIds, leadTask);
         if (nextTask) {
           ui.selectedId = nextTask.id;
           ui.showHomeSanctuary = false;
-          if (nextTask.starred) { ui.showStarred = true; ui._sbForceCollapsed?.delete('starred'); }
-          else if (nextTask.st === 'review') ui.showAttn = true;
-          else if (nextTask.st === 'inbox') ui.showInbox = true;
         } else {
           ui.selectedId = '';
           ui.showHomeSanctuary = true;
