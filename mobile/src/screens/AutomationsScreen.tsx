@@ -789,6 +789,7 @@ export const AutomationsScreen = React.memo(function AutomationsScreen({
           initialNumToRender={10}
           maxToRenderPerBatch={10}
           windowSize={7}
+          updateCellsBatchingPeriod={40}
           refreshControl={
             <RefreshControl
               refreshing={refreshing}

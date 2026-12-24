@@ -54,6 +54,9 @@ export function OverlayPortalProvider({ children }: { children: React.ReactNode 
     () => ({
       upsert: (key, zIndex, node, onRequestCloseRef) => {
         const prev = entriesRef.current.get(key);
+        if (prev && prev.zIndex === zIndex && prev.node === node && prev.onRequestCloseRef === onRequestCloseRef) {
+          return;
+        }
         const order = prev ? prev.order : ++seqRef.current;
         entriesRef.current.set(key, { key, zIndex, order, node, onRequestCloseRef });
         notify();
@@ -149,7 +152,7 @@ export function OverlayPortal({
       api.remove(key);
     }
     return undefined;
-  });
+  }, [api, key, visible, zIndex, children]);
 
   useLayoutEffect(() => {
     if (!api) return undefined;

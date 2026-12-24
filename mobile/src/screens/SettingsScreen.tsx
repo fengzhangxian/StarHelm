@@ -250,6 +250,7 @@ interface SettingsScreenProps {
   onUnbindHost: (hostId: string) => void;
   onReconnect: () => void;
   onSubpageChange?: (inSubpage: boolean) => void;
+  active?: boolean;
 }
 
 interface SearchableSettingItem {
@@ -559,7 +560,8 @@ function MenuRow({
   );
 }
 
-export function SettingsScreen({
+export const SettingsScreen = React.memo(function SettingsScreen({
+  active = true,
   theme,
   themePref,
   typography,
@@ -1133,7 +1135,9 @@ export function SettingsScreen({
 
   // Sync subpage visibility to root tab dock & smoothly slide in
   useEffect(() => {
-    onSubpageChange?.(activeSubpage !== null);
+    if (active) {
+      onSubpageChange?.(activeSubpage !== null);
+    }
     if (!activeSubpage) return;
     subAnim.setValue(0);
     Animated.timing(subAnim, {
@@ -1142,7 +1146,7 @@ export function SettingsScreen({
       easing: Easing.out(Easing.cubic),
       useNativeDriver: true,
     }).start();
-  }, [activeSubpage, subAnim, onSubpageChange]);
+  }, [active, activeSubpage, subAnim, onSubpageChange]);
 
   useEffect(() => {
     return () => onSubpageChange?.(false);
@@ -1150,13 +1154,13 @@ export function SettingsScreen({
 
   // Android hardware back returns to Settings home first instead of leaving the app
   useEffect(() => {
-    if (!activeSubpage) return undefined;
+    if (!active || !activeSubpage) return undefined;
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
       setActiveSubpage(null);
       return true;
     });
     return () => sub.remove();
-  }, [activeSubpage]);
+  }, [active, activeSubpage]);
 
   const openSubpage = (page: SettingsSubpage) => {
     setActiveSubpage(page);
@@ -2908,7 +2912,7 @@ export function SettingsScreen({
       </ScrollView>
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   root: { flex: 1 },

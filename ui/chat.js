@@ -2802,8 +2802,8 @@
     });
 
     document.addEventListener('keydown', async e => {
-      // Global Ctrl+/ shortcut toggles the Slide-Over AI Chat Drawer from anywhere
-      if ((e.ctrlKey || e.metaKey) && e.key === '/') {
+      // Ctrl+/ (or custom openChat shortcut) is dispatched centrally by ui/app.js when StarHelmCore is active.
+      if (!C()?.matchShortcutEvent && (e.ctrlKey || e.metaKey) && e.key === '/') {
         if (isImeBusy(e) || Boolean(C()?.getTopOpenModal?.())) return;
         e.preventDefault();
         toggleDrawer();

@@ -12102,14 +12102,20 @@
     const core = C();
     const hadRelData = Boolean(S.relData);
     if (!hadRelData) S.relRenderSig = '';
-    if (core?.ui?.activePanel === 'releases' || hadRelData) {
+    if (core?.ui?.activePanel === 'releases') {
+      S.relDirty = false;
       clearTimeout(S.relReloadTimer);
       S.relReloadTimer = setTimeout(() => {
         S.relReloadTimer = 0;
         if (!S.relRefreshingGit) {
           loadReleaseCenter(false);
         }
-      }, core?.ui?.activePanel === 'releases' ? 220 : 450);
+      }, 220);
+    } else if (hadRelData) {
+      // Avoid background listReleaseCenter RPC storms when not on the Releases tab;
+      // refresh immediately when the user switches to Releases.
+      S.relDirty = true;
+      S.relRenderSig = '';
     } else {
       S.relData = null;
       S.relRenderSig = '';
@@ -12752,6 +12758,10 @@
 
   function renderReleaseCenterPanel(stage) {
     if (!stage) return;
+    if (S.relDirty && !S.relRefreshingGit) {
+      S.relDirty = false;
+      void loadReleaseCenter(false);
+    }
     const data = relCurrentData();
     const pendingAll = data.pending || [];
     const releasedAll = data.released || [];

@@ -314,3 +314,97 @@ func TestWave38MobileRPCForeignTaskIDSyncKeyRewrite(t *testing.T) {
 		})
 	}
 }
+
+func TestMobileLeanCodeReviewListProjection(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open store: %v", err)
+	}
+	defer st.Close()
+
+	sampleItem := domain.CodeReviewItem{
+		ID:          "cr-lean-1",
+		RepoName:    "bffoona",
+		LocalID:     "390",
+		Title:       "release(1.4.0)",
+		Description: strings.Repeat("D", 4096),
+		ChangeBrief: strings.Repeat("B", 4096),
+		DiffPreview: strings.Repeat("X", 8192),
+		Summary:     strings.Repeat("摘", 350),
+		Status:      domain.CRStatusAwaitingConfirm,
+		Files: []domain.CodeReviewDiffFileStat{
+			{Path: "src/main.go", Added: 10, DeletedLn: 2},
+		},
+		History: []domain.CodeReviewRoundRecord{
+			{Round: 1, Summary: "round 1", ChangeBrief: "brief 1"},
+		},
+		Findings: []domain.CodeReviewFinding{
+			{
+				ID:         "f1",
+				Severity:   "blocker",
+				FilePath:   "src/main.go",
+				Line:       42,
+				Title:      "空指针风险",
+				Detail:     strings.Repeat("详", 500),
+				Suggestion: "加判空",
+				Included:   true,
+				Published:  false,
+				IsDraft:    false,
+			},
+		},
+	}
+
+	mgr := NewManager(Options{
+		Store: st,
+		RPCFn: func(ctx context.Context, action string, raw json.RawMessage) (any, error) {
+			return map[string]any{
+				"items": []domain.CodeReviewItem{sampleItem},
+				"item":  sampleItem,
+			}, nil
+		},
+	})
+
+	// 1. Without lean flag (legacy mobile clients): full payload preserved.
+	legacyResp := mgr.executeMobileRPC(ctx, "dev-pub", connectproto.MobileRPCRequest{
+		Action:  "mobile.listCodeReviews",
+		Payload: json.RawMessage(`{}`),
+	})
+	if !legacyResp.OK {
+		t.Fatalf("legacy listCodeReviews failed: %s", legacyResp.Error)
+	}
+	legacyMap := legacyResp.Data.(map[string]any)
+	legacyItems := legacyMap["items"].([]domain.CodeReviewItem)
+	if len(legacyItems) != 1 || len(legacyItems[0].Files) != 1 || legacyItems[0].ChangeBrief == "" {
+		t.Fatalf("expected legacy response to preserve full fields, got %#v", legacyItems)
+	}
+
+	// 2. With lean=true: bulky fields stripped from items while single item stays intact.
+	leanResp := mgr.executeMobileRPC(ctx, "dev-pub", connectproto.MobileRPCRequest{
+		Action:  "mobile.listCodeReviews",
+		Payload: json.RawMessage(`{"lean":true}`),
+	})
+	if !leanResp.OK {
+		t.Fatalf("lean listCodeReviews failed: %s", leanResp.Error)
+	}
+	leanMap := leanResp.Data.(map[string]any)
+	leanItems := leanMap["items"].([]domain.CodeReviewItem)
+	if len(leanItems) != 1 {
+		t.Fatalf("expected 1 lean item, got %d", len(leanItems))
+	}
+	got := leanItems[0]
+	if got.DiffPreview != "" || got.Description != "" || got.ChangeBrief != "" || len(got.Files) != 0 || len(got.History) != 0 {
+		t.Fatalf("expected bulky fields stripped, got files=%d history=%d desc=%d brief=%d diff=%d",
+			len(got.Files), len(got.History), len(got.Description), len(got.ChangeBrief), len(got.DiffPreview))
+	}
+	if len([]rune(got.Summary)) > 282 {
+		t.Fatalf("expected summary truncated, got %d runes", len([]rune(got.Summary)))
+	}
+	if len(got.Findings) != 1 || got.Findings[0].Severity != "blocker" || !got.Findings[0].Included || got.Findings[0].Detail != "" {
+		t.Fatalf("expected slim finding preserving count/severity/flags without detail, got %#v", got.Findings)
+	}
+	singleItem := leanMap["item"].(domain.CodeReviewItem)
+	if len(singleItem.Files) != 1 || singleItem.ChangeBrief == "" {
+		t.Fatalf("expected single item detail preserved untouched")
+	}
+}

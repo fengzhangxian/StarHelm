@@ -27,6 +27,7 @@ import type {
 type SplitTab = 'queue' | 'unsplit' | 'done';
 
 interface SplitWorkbenchScreenProps {
+  active?: boolean;
   theme: ThemePalette;
   tasks: MobileTaskSummary[];
   splitJobs: SplitJobSummary[];
@@ -70,6 +71,7 @@ function renderSplitStatusPill(
   theme: ThemePalette,
   job?: SplitJobSummary,
   task?: MobileTaskSummary,
+  active = true,
 ) {
   if (job) {
     if (job.status === 'queued') {
@@ -83,6 +85,7 @@ function renderSplitStatusPill(
       return (
         <View style={[styles.badge, { backgroundColor: theme.accentSoft }]}>
           <ElapsedText
+            active={active}
             startedAt={job.startedAt || job.createdAt}
             prefix={`${job.stage || '拆解中'} · `}
             style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }}
@@ -164,6 +167,7 @@ function renderSplitStatusPill(
 }
 
 interface SplitWorkbenchRowItemProps {
+  active?: boolean;
   item: SplitRowEntry;
   tab: SplitTab;
   theme: ThemePalette;
@@ -184,6 +188,7 @@ interface SplitWorkbenchRowItemProps {
 }
 
 const SplitWorkbenchRowItem = React.memo(function SplitWorkbenchRowItem({
+  active = true,
   item,
   tab,
   theme,
@@ -273,7 +278,7 @@ const SplitWorkbenchRowItem = React.memo(function SplitWorkbenchRowItem({
 
             <View style={styles.cardFoot}>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5, flexWrap: 'wrap', flex: 1 }}>
-                {renderSplitStatusPill(theme, job, task)}
+                {renderSplitStatusPill(theme, job, task, active)}
                 {peerHostLabel ? (
                   <View
                     style={[
@@ -377,6 +382,7 @@ const SplitWorkbenchRowItem = React.memo(function SplitWorkbenchRowItem({
 });
 
 export const SplitWorkbenchScreen = React.memo(function SplitWorkbenchScreen({
+  active = true,
   theme,
   tasks,
   splitJobs,
@@ -688,6 +694,7 @@ export const SplitWorkbenchScreen = React.memo(function SplitWorkbenchScreen({
   const renderSplitRow = useCallback(
     ({ item }: { item: SplitRowEntry }) => (
       <SplitWorkbenchRowItem
+        active={active}
         item={item}
         tab={tab}
         theme={theme}
@@ -708,6 +715,7 @@ export const SplitWorkbenchScreen = React.memo(function SplitWorkbenchScreen({
       />
     ),
     [
+      active,
       tab,
       theme,
       selectedSet,
@@ -928,6 +936,7 @@ export const SplitWorkbenchScreen = React.memo(function SplitWorkbenchScreen({
         windowSize={7}
         maxToRenderPerBatch={10}
         initialNumToRender={10}
+        updateCellsBatchingPeriod={40}
         refreshControl={
           <RefreshControl
             refreshing={refreshing}

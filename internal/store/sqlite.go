@@ -4017,15 +4017,17 @@ LIMIT ?
 		}
 	}
 
-	// 2. Bounded LIKE fallback for 1-2 rune terms (and any FTS5 syntax-error fallback terms)
+	// 2. Bounded LIKE fallback for 1-2 rune terms (and any FTS5 syntax-error fallback terms).
+	// Bound to recent steps (title-only for short terms) and top-30 recent screens to prevent
+	// full-table scans across 50k+ steps / 135+ multi-MB screens on 2-character Chinese queries.
 	escaper := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 	if len(stepLikeTerms) > 0 {
 		stepConds := make([]string, 0, len(stepLikeTerms))
-		stepArgs := make([]any, 0, len(stepLikeTerms)*3+1)
+		stepArgs := make([]any, 0, len(stepLikeTerms)*2+1)
 		for _, t := range stepLikeTerms {
 			pat := "%" + escaper.Replace(strings.ToLower(t)) + "%"
-			stepConds = append(stepConds, `(LOWER(title) LIKE ? ESCAPE '\' OR LOWER(raw) LIKE ? ESCAPE '\' OR LOWER(diff) LIKE ? ESCAPE '\')`)
-			stepArgs = append(stepArgs, pat, pat, pat)
+			stepConds = append(stepConds, `(LOWER(title) LIKE ? ESCAPE '\' OR LOWER(raw) LIKE ? ESCAPE '\')`)
+			stepArgs = append(stepArgs, pat, pat)
 		}
 		stepArgs = append(stepArgs, limit)
 
@@ -4033,7 +4035,12 @@ LIMIT ?
 SELECT task_id, title, raw, diff FROM (
 	SELECT task_id, title, raw, diff, id,
 	       ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY id DESC) AS rn
-	FROM task_steps
+	FROM (
+		SELECT task_id, title, raw, diff, id
+		FROM task_steps
+		ORDER BY id DESC
+		LIMIT 8000
+	)
 	WHERE ` + strings.Join(stepConds, " OR ") + `
 ) WHERE rn <= 4
 ORDER BY id DESC LIMIT ?`
@@ -4066,7 +4073,13 @@ ORDER BY id DESC LIMIT ?`
 		}
 		scrArgs = append(scrArgs, limit)
 
-		scrSQL := `SELECT task_id, screen FROM task_screens WHERE ` + strings.Join(scrConds, " OR ") + ` LIMIT ?`
+		scrSQL := `
+SELECT task_id, screen FROM (
+	SELECT task_id, screen, updated_at
+	FROM task_screens
+	ORDER BY updated_at DESC
+	LIMIT 30
+) WHERE ` + strings.Join(scrConds, " OR ") + ` LIMIT ?`
 		sRows, err := s.rdb().QueryContext(ctx, scrSQL, scrArgs...)
 		if err != nil {
 			return nil, fmt.Errorf("store: search task_screens like: %w", err)

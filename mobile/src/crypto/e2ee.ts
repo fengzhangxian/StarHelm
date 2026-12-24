@@ -108,47 +108,61 @@ const B64_DECODE_TABLE = (() => {
   const table = new Int16Array(128).fill(-1);
   const std = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
   for (let i = 0; i < std.length; i++) table[std.charCodeAt(i)] = i;
+  // Support URL-safe alphabet directly to avoid 3 full-string regex copies per decode
+  table[45] = 62; // '-'
+  table[95] = 63; // '_'
   return table;
 })();
 
 export function encodeB64Url(bytes: Uint8Array): string {
-  const chunks: string[] = [];
+  const len = bytes.length;
+  if (len === 0) return '';
+  const BLOCK = 16383; // multiple of 3 (5461 triplets -> ~21.8KB chunk)
+  const parts: string[] = [];
   let i = 0;
-  for (; i + 2 < bytes.length; i += 3) {
-    const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
-    chunks.push(
-      B64_CHARS[(n >>> 18) & 63] +
+  while (i < len) {
+    const end = Math.min(len, i + BLOCK);
+    let chunk = '';
+    for (; i + 2 < end; i += 3) {
+      const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+      chunk +=
+        B64_CHARS[(n >>> 18) & 63] +
         B64_CHARS[(n >>> 12) & 63] +
         B64_CHARS[(n >>> 6) & 63] +
-        B64_CHARS[n & 63],
-    );
+        B64_CHARS[n & 63];
+    }
+    if (chunk) parts.push(chunk);
+    if (end === len) break;
   }
-  const rem = bytes.length - i;
+  const rem = len - i;
   if (rem === 1) {
     const n = bytes[i] << 16;
-    chunks.push(B64_CHARS[(n >>> 18) & 63] + B64_CHARS[(n >>> 12) & 63]);
+    parts.push(B64_CHARS[(n >>> 18) & 63] + B64_CHARS[(n >>> 12) & 63]);
   } else if (rem === 2) {
     const n = (bytes[i] << 16) | (bytes[i + 1] << 8);
-    chunks.push(
+    parts.push(
       B64_CHARS[(n >>> 18) & 63] +
         B64_CHARS[(n >>> 12) & 63] +
         B64_CHARS[(n >>> 6) & 63],
     );
   }
-  return chunks.join('');
+  return parts.length === 1 ? parts[0] : parts.join('');
 }
 
 export function decodeB64Url(str: string): Uint8Array {
-  const clean = str.trim().replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, '');
   const table = B64_DECODE_TABLE;
+  let start = 0;
+  let end = str.length;
+  while (start < end && str.charCodeAt(start) <= 32) start++;
+  while (end > start && (str.charCodeAt(end - 1) <= 32 || str.charCodeAt(end - 1) === 61)) end--;
 
-  const outLen = Math.floor((clean.length * 3) / 4);
+  const outLen = Math.floor(((end - start) * 3) / 4);
   const out = new Uint8Array(outLen);
   let p = 0;
   let buf = 0;
   let bits = 0;
-  for (let i = 0; i < clean.length; i++) {
-    const code = clean.charCodeAt(i);
+  for (let i = start; i < end; i++) {
+    const code = str.charCodeAt(i);
     if (code >= 128 || table[code] < 0) throw new Error('Invalid base64 character');
     buf = (buf << 6) | table[code];
     bits += 6;
@@ -157,7 +171,7 @@ export function decodeB64Url(str: string): Uint8Array {
       out[p++] = (buf >>> bits) & 0xff;
     }
   }
-  return out.subarray(0, p);
+  return p === outLen ? out : out.subarray(0, p);
 }
 
 export function bytesToHex(bytes: Uint8Array): string {

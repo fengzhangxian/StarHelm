@@ -758,6 +758,7 @@ type AppSettings struct {
 	MCPServers             []MCPServerConfig             `json:"mcpServers,omitempty"`
 	AutoCrossReviewDefault bool                          `json:"autoCrossReviewDefault"`
 	QuickCaptureHotkey     string                        `json:"quickCaptureHotkey,omitempty"` // default "Alt+Shift+N"
+	Shortcuts              map[string]string             `json:"shortcuts,omitempty"`          // customizable in-app keyboard shortcuts
 
 	// Role Profile, Capability Flags, Onboarding & Zero-Dependency Cloud AI Assistant
 	RoleProfile         RoleProfile          `json:"roleProfile,omitempty"` // dev | qa | pm | ops | custom

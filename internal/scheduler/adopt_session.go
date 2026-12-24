@@ -639,6 +639,8 @@ func (s *Scheduler) startAdoptedTranscriptWatcher(taskID, runID string, stationI
 			lastMod = fi.ModTime()
 		}
 		lastGitRefresh := time.Now()
+		lastTaskTouch := time.Time{}
+		lastSavedSummary := ""
 		idleDoneTicks := 0
 
 		ticker := time.NewTicker(1200 * time.Millisecond)
@@ -694,23 +696,33 @@ func (s *Scheduler) startAdoptedTranscriptWatcher(taskID, runID string, stationI
 						})
 					}
 					needStateEmit := false
-					_, _ = s.store.UpdateTask(context.Background(), taskID, func(cur *domain.Task) (bool, error) {
-						if cur.ActiveRunID != "" && cur.ActiveRunID != runID {
-							return false, nil
+					latestSummary := strings.TrimSpace(info.LatestMessage)
+					shouldPersistMeta := meta.Status == domain.StatusReview ||
+						time.Since(lastTaskTouch) >= 10*time.Second ||
+						(latestSummary != "" && latestSummary != lastSavedSummary && time.Since(lastTaskTouch) >= 4*time.Second)
+					if shouldPersistMeta {
+						lastTaskTouch = time.Now()
+						if latestSummary != "" {
+							lastSavedSummary = latestSummary
 						}
-						cur.LastOutputAt = &nowTick
-						if strings.TrimSpace(info.LatestMessage) != "" {
-							cur.Summary = strings.TrimSpace(info.LatestMessage)
-						}
-						if cur.Status == domain.StatusReview {
-							// External session resumed a new turn -> transition back to Running automatically!
-							cur.Status = domain.StatusRunning
-							cur.Phase = "外部会话同步中"
-							needStateEmit = true
-						}
-						cur.UpdatedAt = nowTick
-						return true, nil
-					})
+						_, _ = s.store.UpdateTask(context.Background(), taskID, func(cur *domain.Task) (bool, error) {
+							if cur.ActiveRunID != "" && cur.ActiveRunID != runID {
+								return false, nil
+							}
+							cur.LastOutputAt = &nowTick
+							if latestSummary != "" {
+								cur.Summary = latestSummary
+							}
+							if cur.Status == domain.StatusReview {
+								// External session resumed a new turn -> transition back to Running automatically!
+								cur.Status = domain.StatusRunning
+								cur.Phase = "外部会话同步中"
+								needStateEmit = true
+							}
+							cur.UpdatedAt = nowTick
+							return true, nil
+						})
+					}
 					if time.Since(lastGitRefresh) >= 6*time.Second && strings.TrimSpace(meta.WorkspacePath) != "" {
 						lastGitRefresh = time.Now()
 						gCtx, gCancel := context.WithTimeout(context.Background(), 6*time.Second)

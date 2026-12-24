@@ -172,3 +172,69 @@ func TestMatchYunxiaoToActiveTasksAndUpsertDismissGuard(t *testing.T) {
 		t.Fatalf("expected manual confirm to restore dismissed context")
 	}
 }
+
+func TestCorrelatorSuppressesAutomationRawURLAndGenericWorkspaceNoise(t *testing.T) {
+	now := time.Now().UTC()
+	tasks := []domain.Task{
+		{
+			ID:          "auto_tsk_weekly_1",
+			Source:      domain.SourceLocal,
+			SourceLabel: "自动化",
+			Title:       "[自动] OONA 云侧周报自动填写",
+			Description: "汇总 OONA 社区、后台、云侧数据并生成周报",
+			Status:      domain.StatusReview,
+			UpdatedAt:   now,
+		},
+		{
+			ID:          "dt_proj_1",
+			Source:      domain.SourceDingTalkDida,
+			Title:       "OONA 后台社区数据报表排查",
+			Description: "排查 OONA 正式环境后台数据异常",
+			Status:      domain.StatusRunning,
+			UpdatedAt:   now,
+		},
+		{
+			ID:          "dt_proj_2",
+			Source:      domain.SourceDingTalkDida,
+			Title:       "OONA 社区推荐接口优化",
+			Description: "优化 OONA 服务端社区接口响应速度",
+			Status:      domain.StatusReview,
+			UpdatedAt:   now,
+		},
+		{
+			ID:          "dt_proj_3",
+			Source:      domain.SourceDingTalkDida,
+			Title:       "OONA 后台权限配置调整",
+			Description: "调整 OONA 正式环境后台权限配置",
+			Status:      domain.StatusInbox,
+			UpdatedAt:   now,
+		},
+	}
+
+	// 1. Bare Codeup MR URL in DingTalk must NOT trigger semantic suggestions on any task.
+	mURL := MatchDingTalkToActiveTasks(tasks, DingTalkEventMeta{
+		CID:      "cid_dev",
+		ConvName: "研发群",
+		MsgID:    "msg_url_1",
+		Sender:   "郭奕晗",
+		Text:     "https://codeup.aliyun.com/6290409a11fc0f0c9e2a191d/app/community/change/190 https://codeup.aliyun.com/6290409a11fc0f0c9e2a191d/app/bffoona/change/390",
+	})
+	if len(mURL) != 0 {
+		t.Fatalf("expected 0 matches for raw Codeup URLs, got %+v", mURL)
+	}
+
+	// 2. Yunxiao work item sharing only generic OONA/后台/社区/数据 words must NOT match the automation weekly-report task or unrelated OONA tasks.
+	inc := domain.Task{
+		ID:          "yx_2141",
+		ExternalID:  "ext_2141",
+		Source:      domain.SourceYunxiao,
+		SourceLabel: "WTFP-2141",
+		Title:       "oona-正式环境 后台-社区看板 社区运营指标数据 加载超时",
+		Description: "正式环境社区看板页面指标数据加载超时",
+		Status:      domain.StatusInbox,
+	}
+	mYx := MatchYunxiaoToActiveTasks(tasks, inc)
+	if len(mYx) != 0 {
+		t.Fatalf("expected 0 matches for generic OONA/后台/社区/数据 overlap, got %+v", mYx)
+	}
+}

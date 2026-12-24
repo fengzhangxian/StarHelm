@@ -409,7 +409,7 @@ export function buildTaskMetaIndex(tasks: MobileTaskSummary[], now = new Date())
   return { now, todayYmd, tomYmd, weekEndYmd, byId };
 }
 
-function matchesTimeScopeWithMeta(
+export function matchesTimeScopeWithMeta(
   meta: TaskComputedMeta,
   scope: TimeScope,
   todayYmd: string,
@@ -437,7 +437,7 @@ function matchesTimeScopeWithMeta(
   return true;
 }
 
-function matchesSourceLower(sourceLower: string, source: SourceFilter): boolean {
+export function matchesSourceLower(sourceLower: string, source: SourceFilter): boolean {
   if (source === 'all') return true;
   if (source === 'local') return sourceLower === 'local' || sourceLower === '';
   if (source === 'yunxiao') return sourceLower === 'yunxiao';
@@ -446,7 +446,7 @@ function matchesSourceLower(sourceLower: string, source: SourceFilter): boolean 
   return sourceLower === source;
 }
 
-function matchesAdvancedFiltersWithMeta(
+export function matchesAdvancedFiltersWithMeta(
   task: MobileTaskSummary,
   meta: TaskComputedMeta,
   filters: TaskFilterState,

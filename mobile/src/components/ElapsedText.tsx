@@ -16,20 +16,22 @@ export function ElapsedText({
   prefix = '',
   style,
   numberOfLines,
+  active = true,
 }: {
   startedAt?: string;
   prefix?: string;
   style?: StyleProp<TextStyle>;
   numberOfLines?: number;
+  active?: boolean;
 }) {
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
-    if (!startedAt) return;
+    if (!startedAt || !active) return;
     setNowMs(Date.now());
     const t = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(t);
-  }, [startedAt]);
+  }, [startedAt, active]);
 
   return (
     <Text style={style} numberOfLines={numberOfLines}>

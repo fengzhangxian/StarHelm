@@ -2271,6 +2271,13 @@
     }).length;
     const concInnerHtml = `${(runCnt > 0 || remoteRunCnt > 0) ? '<span class="cr-spin-dot"></span>' : ''}${runCnt}/${maxConc}${qCnt > 0 ? ` · 排队 ${qCnt}` : ''}${remoteRunCnt > 0 ? ` · 远端 ${remoteRunCnt}` : ''}`;
 
+    // Skip redundant full DOM rebuilds triggered by unrelated background task `state:changed` events.
+    const panelSig = `${S.itemsVersion}|${S.loaded ? 1 : 0}|${S.loading ? 1 : 0}|${S.syncing ? 1 : 0}|${S.selectedId}|${S.filter}|${S.repoFilter}|${S.search}|${S.hideClosed ? 1 : 0}|${S.activeTab}|${S.triggerOpen ? 1 : 0}|${S.rerunOpen ? 1 : 0}|${S.editingFindingId}|${S.addingFinding ? 1 : 0}|${runCnt}|${qCnt}|${remoteRunCnt}|${maxConc}`;
+    if (!forceFull && stage.querySelector('.cr-shell') && S.lastPanelSig === panelSig) {
+      ensureElapsedTimer();
+      return;
+    }
+
     // Protect active typing / Chinese IME composition / open editors from background snapshot re-renders!
     if (!forceFull && stage.querySelector('.cr-shell') && isEditingInsidePanel(stage)) {
       S.pendingRefresh = true;
@@ -2283,6 +2290,7 @@
       return;
     }
     S.pendingRefresh = false;
+    S.lastPanelSig = panelSig;
 
     const prevFocusedCardId = (document.activeElement?.classList?.contains('cr-card') && stage.contains(document.activeElement))
       ? (document.activeElement.dataset.crSelect || '')
@@ -3879,7 +3887,9 @@
       return loadReviews(false);
     },
     onActivate() {
-      if (!S.loaded || Date.now() - (S.lastLoadedAt || 0) > 2500) {
+      const wasDirty = Boolean(S.dirty);
+      S.dirty = false;
+      if (!S.loaded || wasDirty || Date.now() - (S.lastLoadedAt || 0) > 2500) {
         loadReviews(!S.loaded);
       }
       const lastPollMs = S.stats?.lastPollAt ? Date.parse(S.stats.lastPollAt) : 0;
@@ -3910,15 +3920,20 @@
       if (payload && typeof payload === 'object' && payload.stats) {
         applyStats(payload.stats);
       }
-      const core = C();
-      if (!isPanelActive() && !S.loaded && core?.canFeature && !core.canFeature('codeReview')) return;
+      // When Code Review panel is NOT open, avoid background 200-item listCodeReviews storms;
+      // mark dirty so onActivate() fetches fresh items on demand.
+      if (!isPanelActive()) {
+        S.dirty = true;
+        return;
+      }
       // Avoid tearing down the panel DOM right after a local mutation RPC that already applied fresh items.
       if (S.lastMutationAt && Date.now() - S.lastMutationAt < 800) return;
       clearTimeout(S.eventDebounceTimer);
       S.eventDebounceTimer = setTimeout(() => {
         S.eventDebounceTimer = null;
-        loadReviews(false);
-      }, 150);
+        if (isPanelActive()) loadReviews(false);
+        else S.dirty = true;
+      }, 220);
     },
     renderPanel(stage, snap) {
       renderPanel(stage, snap, false);

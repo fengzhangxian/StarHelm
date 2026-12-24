@@ -952,8 +952,6 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
   display: flex; flex-direction: column; gap: 14px;
   overflow-anchor: none;
   scrollbar-gutter: stable;
-  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 22px), transparent 100%);
-  mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 22px), transparent 100%);
 }
 .sb-scroll > :first-child { margin-top: 8px; }
 .sb-scroll::-webkit-scrollbar, .stream-scroll::-webkit-scrollbar, .inspector::-webkit-scrollbar, .matrix-wrap::-webkit-scrollbar, .settings-pane::-webkit-scrollbar, .settings-nav::-webkit-scrollbar, .ord-list::-webkit-scrollbar, .modal-body::-webkit-scrollbar, .mention-list::-webkit-scrollbar, .cmt-edit-ta::-webkit-scrollbar, .comment-composer textarea::-webkit-scrollbar, .md-wysiwyg::-webkit-scrollbar, .cmd-list::-webkit-scrollbar, .native-ta::-webkit-scrollbar { width: 5px; height: 5px; }
@@ -1097,6 +1095,8 @@ body.is-resizing-auto, body.is-resizing-auto * { cursor: col-resize !important; 
   background: var(--row-bg); border: none;
   scroll-margin-top: 40px;
   contain: layout style;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 68px;
   transition: background 0.12s ease;
 }
 .row-item:hover { background: var(--row-bg-hover); }
@@ -11585,6 +11585,8 @@ body.is-cr-resizing, body.is-cr-resizing * {
   border-radius: 9px;
   background: var(--row-bg); cursor: pointer; display: flex; flex-direction: column; gap: 6px;
   contain: layout style;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 76px;
   transition: background .12s ease;
 }
 .cr-card:hover { background: var(--row-bg-hover); }
@@ -14099,6 +14101,74 @@ body.is-cr-resizing, body.is-cr-resizing * {
 .insp-handoff-btn:hover {
   background: color-mix(in srgb, var(--accent) 22%, transparent);
   border-color: var(--accent);
+}
+
+/* Custom Keyboard Shortcut Recorder (Settings -> 快捷键) */
+.kbd-rec-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.kbd-recorder-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 112px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--line-hi, var(--line));
+  background: var(--surf-2, var(--row-bg));
+  color: var(--text-1);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, box-shadow 0.14s ease;
+}
+.kbd-recorder-btn:hover {
+  border-color: var(--accent-border, var(--accent));
+  background: var(--row-bg-hover);
+}
+.kbd-recorder-btn.is-recording {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-text, var(--accent));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.kbd-recorder-btn.is-empty {
+  color: var(--text-3);
+  font-weight: 500;
+}
+.kbd-recorder-btn kbd {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--line-hi, var(--line));
+  background: var(--surf-elev-solid, var(--surf-1));
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--text-1);
+}
+.kbd-reset-btn {
+  height: 26px;
+  padding: 0 8px;
+  font-size: 11px;
+  color: var(--text-3);
+}
+.sb-more-item {
+  justify-content: space-between;
+  gap: 12px;
+}
+.sb-more-kbd {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-3);
+  opacity: 0.85;
+  flex-shrink: 0;
 }
 
 /* Compact-height viewport overrides (placed last to win CSS cascade cleanly) */

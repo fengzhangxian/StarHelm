@@ -25,6 +25,60 @@ func clipLinkedSnippet(s string, maxRunes int) string {
 	return string(r[:maxRunes]) + "…"
 }
 
+// pruneNoisySuggestedLinkedContexts cleans up legacy low-precision semantic suggestions
+// (e.g. automation tasks, raw-URL messages, or <0.60 confidence) once on startup while
+// preserving every confirmed, manual, or user-dismissed linked context.
+func (s *Scheduler) pruneNoisySuggestedLinkedContexts(ctx context.Context) {
+	if s == nil || s.store == nil {
+		return
+	}
+	tasks, err := s.store.ListTasksLight(ctx)
+	if err != nil || len(tasks) == 0 {
+		return
+	}
+	prunedAny := false
+	for _, t := range tasks {
+		if len(t.LinkedContexts) == 0 {
+			continue
+		}
+		hasNoise := false
+		for _, lc := range t.LinkedContexts {
+			if sources.IsNoisySuggestedContext(t, lc) {
+				hasNoise = true
+				break
+			}
+		}
+		if !hasNoise {
+			continue
+		}
+		_, uErr := s.store.UpdateTask(ctx, t.ID, func(cur *domain.Task) (bool, error) {
+			if len(cur.LinkedContexts) == 0 {
+				return false, nil
+			}
+			kept := make([]domain.LinkedContext, 0, len(cur.LinkedContexts))
+			changed := false
+			for _, lc := range cur.LinkedContexts {
+				if sources.IsNoisySuggestedContext(*cur, lc) {
+					changed = true
+					continue
+				}
+				kept = append(kept, lc)
+			}
+			if !changed {
+				return false, nil
+			}
+			cur.LinkedContexts = kept
+			return true, nil
+		})
+		if uErr == nil {
+			prunedAny = true
+		}
+	}
+	if prunedAny {
+		s.emit("state:changed", nil)
+	}
+}
+
 // correlateDingTalkEventToOtherTasks matches an inbound DingTalk message against active Yunxiao,
 // local, and cross-conversation DingTalk tasks.
 // Returns true when the message explicitly targeted an active non-same-CID task via issue key

@@ -23,13 +23,17 @@ const LOGO_ASSET = require('../../assets/splash-icon.png');
  * Clean, Desktop-grade ambient canvas: crisp base gradient + a single restrained top-left
  * atmospheric whisper (zero stacked multi-orb smog so dark & light cards stay razor-sharp).
  */
-export function LiquidBackdrop({
+export const LiquidBackdrop = React.memo(function LiquidBackdrop({
   theme,
   children,
 }: {
   theme: ThemePalette;
   children: React.ReactNode;
 }) {
+  const orbColors = React.useMemo(
+    () => [theme.orb1, 'transparent'] as [string, string],
+    [theme.orb1],
+  );
   return (
     <View style={[styles.backdropRoot, { backgroundColor: theme.bg }]}>
       <LinearGradient
@@ -40,7 +44,7 @@ export function LiquidBackdrop({
       />
       {/* Single restrained top-left ambient tint matching Desktop StarHelm's ~8–10% glow */}
       <LinearGradient
-        colors={[theme.orb1, 'transparent']}
+        colors={orbColors}
         start={{ x: 0.06, y: 0 }}
         end={{ x: 0.70, y: 0.38 }}
         style={[StyleSheet.absoluteFill, { opacity: theme.mode === 'dark' ? 0.36 : 0.42 }]}
@@ -49,7 +53,7 @@ export function LiquidBackdrop({
       {children}
     </View>
   );
-}
+});
 
 /**
  * Calibrates frosted surface opacity for crisp, Desktop-grade legibility on Android
@@ -235,8 +239,21 @@ export function GlassSurface({
         style,
       ]}
     >
-      {blur && <GlassBlurLayer theme={theme} strong={strong} />}
-      {bordered && <GlassTopSheen theme={theme} />}
+      {blur && !(opaque && Platform.OS === 'android') && (
+        <GlassBlurLayer theme={theme} strong={strong} />
+      )}
+      {bordered &&
+        (blur ? (
+          <GlassTopSheen theme={theme} />
+        ) : (
+          <View
+            pointerEvents="none"
+            style={[
+              styles.sheen,
+              { left: 14, right: 14, backgroundColor: theme.glassHighlight, opacity: 0.42 },
+            ]}
+          />
+        ))}
       <View style={contentStyle}>{children}</View>
     </View>
   );

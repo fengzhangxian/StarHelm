@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -63,6 +63,7 @@ interface CodeReviewDetailScreenProps {
   diffText: string | null;
   diffError?: string;
   loadingDiff: boolean;
+  loadingDetail?: boolean;
   submitting: boolean;
   generatingBrief?: boolean;
   linkSaving?: boolean;
@@ -612,6 +613,7 @@ export function CodeReviewDetailScreen({
   diffText,
   diffError = '',
   loadingDiff,
+  loadingDetail = false,
   submitting,
   generatingBrief = false,
   linkSaving = false,
@@ -782,6 +784,13 @@ export function CodeReviewDetailScreen({
       setFindings(item.findings || []);
     }
   }, [item.id, item.updatedAt, item.status, item.summary, item.findings]);
+
+  // Auto-select the first changed file once full item details finish hydrating in the background.
+  useEffect(() => {
+    if (!selectedFile && item.files && item.files.length > 0 && item.files[0]?.path) {
+      setSelectedFile(item.files[0].path);
+    }
+  }, [selectedFile, item.files]);
 
   useEffect(() => {
     setLinkSheetOpen(false);
@@ -1096,32 +1105,43 @@ export function CodeReviewDetailScreen({
     };
   }, [resolveChangedFileRef, preparedChangeBrief.extractedPathMap]);
 
-  const handleMarkdownFilePress = (fileRef: string): boolean => {
-    const matched = resolveChangedFileRef(fileRef);
-    if (!matched) return false;
-    const targetLine = extractLineNumberFromRef(fileRef);
-    Haptics.selectionAsync().catch(() => {});
-    setCompactHeroExpanded(false);
-    setDiffFileFilter('all');
-    setDiffFileSearch('');
-    setTab('diff');
-    setHighlightDiffLine(targetLine > 0 ? { file: matched, line: targetLine } : null);
-    void loadSingleFile(matched);
-    return true;
-  };
+  const loadSingleFileRef = useRef<(path: string) => Promise<void>>(async () => {});
+  loadSingleFileRef.current = loadSingleFile;
+  const findingsRef = useRef(findings);
+  findingsRef.current = findings;
 
-  const handleBriefFilePress = (fileRef: string): boolean => {
-    const cleanRef = String(fileRef || '').replace(/[\u200B\u2060]/g, '').trim();
-    if (!cleanRef) return false;
-    if (handleMarkdownFilePress(cleanRef)) return true;
-    Haptics.selectionAsync().catch(() => {});
-    const ref = parseLocalFileRef(cleanRef);
-    openFilePreview(ref.filePart || cleanRef, {
-      baseDir: matchedRepoPath,
-      title: ref.baseName || cleanRef.split(/[\\/]/).pop() || cleanRef,
-    });
-    return true;
-  };
+  const handleMarkdownFilePress = useCallback(
+    (fileRef: string): boolean => {
+      const matched = resolveChangedFileRef(fileRef);
+      if (!matched) return false;
+      const targetLine = extractLineNumberFromRef(fileRef);
+      Haptics.selectionAsync().catch(() => {});
+      setCompactHeroExpanded(false);
+      setDiffFileFilter('all');
+      setDiffFileSearch('');
+      setTab('diff');
+      setHighlightDiffLine(targetLine > 0 ? { file: matched, line: targetLine } : null);
+      void loadSingleFileRef.current(matched);
+      return true;
+    },
+    [resolveChangedFileRef],
+  );
+
+  const handleBriefFilePress = useCallback(
+    (fileRef: string): boolean => {
+      const cleanRef = String(fileRef || '').replace(/[\u200B\u2060]/g, '').trim();
+      if (!cleanRef) return false;
+      if (handleMarkdownFilePress(cleanRef)) return true;
+      Haptics.selectionAsync().catch(() => {});
+      const ref = parseLocalFileRef(cleanRef);
+      openFilePreview(ref.filePart || cleanRef, {
+        baseDir: matchedRepoPath,
+        title: ref.baseName || cleanRef.split(/[\\/]/).pop() || cleanRef,
+      });
+      return true;
+    },
+    [handleMarkdownFilePress, openFilePreview, matchedRepoPath],
+  );
 
   const handleLinkedRequirementPress = async () => {
     Haptics.selectionAsync().catch(() => {});
@@ -1195,8 +1215,8 @@ export function CodeReviewDetailScreen({
     openFilePreview(filePath, { baseDir: matchedRepoPath, title: fileName });
   };
 
-  const openFindingEditor = (idx: number) => {
-    const f = findings[idx];
+  const openFindingEditor = useCallback((idx: number) => {
+    const f = findingsRef.current[idx];
     if (!f) return;
     Haptics.selectionAsync().catch(() => {});
     setFindingEditor({
@@ -1208,9 +1228,9 @@ export function CodeReviewDetailScreen({
       detail: f.detail || '',
       suggestion: f.suggestion || '',
     });
-  };
+  }, []);
 
-  const openNewFindingAtLine = (filePath: string, lineNo: number) => {
+  const openNewFindingAtLine = useCallback((filePath: string, lineNo: number) => {
     Haptics.selectionAsync().catch(() => {});
     setFindingEditor({
       index: -1,
@@ -1221,7 +1241,7 @@ export function CodeReviewDetailScreen({
       detail: '',
       suggestion: '',
     });
-  };
+  }, []);
 
   const buildSubmitFindings = (): CodeReviewFinding[] =>
     findings.map((f, idx) => {
@@ -2205,11 +2225,13 @@ export function CodeReviewDetailScreen({
                   )}
                 </View>
 
-                {(isWorking || generatingBrief) && !(item.changeBrief || '').trim() ? (
+                {(isWorking || generatingBrief || loadingDetail) && !(item.changeBrief || '').trim() ? (
                   <View style={[styles.stateCard, { paddingVertical: 18 }]}>
                     <ActivityIndicator size="small" color={theme.accent} />
                     <Text style={{ color: theme.text3, fontSize: 12.5 }}>
-                      正在结合改动代码与关联需求生成改动解读…
+                      {loadingDetail && !isWorking && !generatingBrief
+                        ? '正在加载改动解读与明细…'
+                        : '正在结合改动代码与关联需求生成改动解读…'}
                     </Text>
                   </View>
                 ) : (item.changeBrief || '').trim() ? (

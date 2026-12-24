@@ -66,7 +66,9 @@
     lastMatrixSig: '',
     matrixMaxTaskId: '',
     matrixDensity: (() => { try { return localStorage.getItem('starhelm_matrix_density') === 'compact' ? 'compact' : 'comfortable'; } catch (_) { return 'comfortable'; } })(),
+    taskSidebarCollapsed: (() => { try { return localStorage.getItem('starhelm_sb_collapsed') === '1'; } catch (_) { return false; } })(),
     inspectorCollapsed: (() => { try { return localStorage.getItem('starhelm_insp_collapsed') === '1'; } catch (_) { return false; } })(),
+    recordingShortcutId: '',
     reviewDrawerPref: {}, // taskId -> true (forced open) | false (forced collapsed)
     extrasOpenByTask: {}, // taskId -> true (bottom requirement/media/comments drawer expanded)
     sourceNoticeHistOpenByTask: {}, // taskId -> true (collapsible source-notice history drawer expanded)
@@ -973,6 +975,221 @@
     document.addEventListener('mouseup', op.onUp, true);
     window.addEventListener('blur', op.onBlur);
   }, true);
+  const SHORTCUT_DEFS = [
+    { id: 'toggleLeftSidebar', group: '侧边栏与布局', label: '开关左侧任务列表栏', defaultKey: 'Ctrl+B', allowInInput: true },
+    { id: 'toggleRightInspector', group: '侧边栏与布局', label: '开关右侧属性侧边栏', defaultKey: 'Ctrl+L', allowInInput: true },
+    { id: 'commandPalette', group: '搜索与命令', label: '打开全局命令面板', defaultKey: 'Ctrl+K', allowInInput: true },
+    { id: 'searchTasks', group: '搜索与命令', label: '聚焦任务搜索框', defaultKey: 'Ctrl+F', allowInInput: true },
+    { id: 'openChat', group: '搜索与命令', label: '打开 / 关闭星舵助手', defaultKey: 'Ctrl+/', allowInInput: true },
+    { id: 'openSettings', group: '搜索与命令', label: '打开系统设置', defaultKey: 'Ctrl+,', allowInInput: true },
+    { id: 'newLocalTask', group: '任务与视图', label: '新建本地待办', defaultKey: 'Ctrl+N', allowInInput: false },
+    { id: 'quickCapture', group: '任务与视图', label: '极速捕获待办', defaultKey: 'Ctrl+Shift+N', allowInInput: true },
+    { id: 'syncSources', group: '任务与视图', label: '立即同步外部来源', defaultKey: 'Ctrl+Shift+R', allowInInput: true },
+    { id: 'toggleThemeMode', group: '任务与视图', label: '切换深色 / 浅色模式', defaultKey: 'Ctrl+Shift+D', allowInInput: true },
+  ];
+  const SHORTCUT_DEF_MAP = Object.fromEntries(SHORTCUT_DEFS.map(d => [d.id, d]));
+
+  function normalizeShortcutKeyToken(rawKey) {
+    const k = String(rawKey || '').trim();
+    if (!k) return '';
+    const low = k.toLowerCase();
+    if (low === 'control' || low === 'ctrl' || low === 'meta' || low === 'cmd' || low === 'command' || low === 'shift' || low === 'alt' || low === 'option') return '';
+    if (low === ' ' || low === 'spacebar' || low === 'space') return 'Space';
+    if (low === 'escape' || low === 'esc') return 'Escape';
+    if (low === 'enter' || low === 'return') return 'Enter';
+    if (low === 'tab') return 'Tab';
+    if (low === 'backspace') return 'Backspace';
+    if (low === 'delete' || low === 'del') return 'Delete';
+    if (/^f([1-9]|1[0-2])$/i.test(k)) return k.toUpperCase();
+    if (k.length === 1) return k.toUpperCase();
+    return k;
+  }
+
+  function normalizeShortcutCombo(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return '';
+    if (s.toLowerCase() === 'off' || s.toLowerCase() === 'none') return 'off';
+    const parts = s.split('+').map(p => p.trim()).filter(Boolean);
+    let ctrl = false, alt = false, shift = false, main = '';
+    for (const p of parts) {
+      const low = p.toLowerCase();
+      if (low === 'ctrl' || low === 'control' || low === 'cmd' || low === 'command' || low === 'meta' || low === 'mod') ctrl = true;
+      else if (low === 'alt' || low === 'option' || low === 'opt') alt = true;
+      else if (low === 'shift') shift = true;
+      else main = normalizeShortcutKeyToken(p);
+    }
+    if (!main) return '';
+    const out = [];
+    if (ctrl) out.push('Ctrl');
+    if (alt) out.push('Alt');
+    if (shift) out.push('Shift');
+    out.push(main);
+    return out.join('+');
+  }
+
+  function eventToShortcutCombo(e) {
+    if (!e) return '';
+    let key = normalizeShortcutKeyToken(e.key);
+    if (!key && e.code) {
+      if (/^Key([A-Z])$/.test(e.code)) key = e.code.slice(3);
+      else if (/^Digit([0-9])$/.test(e.code)) key = e.code.slice(5);
+      else if (e.code === 'Slash') key = '/';
+      else if (e.code === 'Comma') key = ',';
+      else if (e.code === 'Period') key = '.';
+      else if (e.code === 'Backslash') key = '\\';
+      else if (e.code === 'BracketLeft') key = '[';
+      else if (e.code === 'BracketRight') key = ']';
+      else if (e.code === 'Minus') key = '-';
+      else if (e.code === 'Equal') key = '=';
+    }
+    if (!key) return '';
+    const out = [];
+    if (e.ctrlKey || e.metaKey) out.push('Ctrl');
+    if (e.altKey) out.push('Alt');
+    if (e.shiftKey && !(key.length === 1 && !/^[A-Z0-9]$/.test(key))) out.push('Shift');
+    else if (e.shiftKey && (e.ctrlKey || e.metaKey || e.altKey)) out.push('Shift');
+    out.push(key);
+    return normalizeShortcutCombo(out.join('+'));
+  }
+
+  function loadStoredShortcutsMap() {
+    const cfgMap = ui.snap?.settings?.shortcuts;
+    if (cfgMap && typeof cfgMap === 'object' && Object.keys(cfgMap).length > 0) return cfgMap;
+    try {
+      const raw = localStorage.getItem('starhelm_shortcuts_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') return parsed;
+      }
+    } catch (_) {}
+    return {};
+  }
+
+  function getShortcutCombo(id, cfgOverride) {
+    const def = SHORTCUT_DEF_MAP[id];
+    if (!def) return '';
+    const map = cfgOverride ? (cfgOverride.shortcuts || {}) : loadStoredShortcutsMap();
+    if (Object.prototype.hasOwnProperty.call(map, id)) {
+      const norm = normalizeShortcutCombo(map[id]);
+      return norm === 'off' ? '' : (norm || def.defaultKey);
+    }
+    return def.defaultKey;
+  }
+
+  function matchShortcutEvent(e, id) {
+    const combo = getShortcutCombo(id);
+    if (!combo) return false;
+    const evCombo = eventToShortcutCombo(e);
+    return Boolean(evCombo && evCombo === combo);
+  }
+
+  function formatShortcutLabel(combo) {
+    const norm = normalizeShortcutCombo(combo);
+    if (!norm || norm === 'off') return '未设置';
+    if (isMacOS()) {
+      return norm.replace(/\bCtrl\b/g, '⌘').replace(/\bAlt\b/g, '⌥').replace(/\bShift\b/g, '⇧');
+    }
+    return norm;
+  }
+
+  function formatShortcutKbdHTML(combo) {
+    const norm = normalizeShortcutCombo(combo);
+    if (!norm || norm === 'off') return '未设置';
+    const parts = norm.split('+').map(p => {
+      if (isMacOS()) {
+        if (p === 'Ctrl') return '⌘';
+        if (p === 'Alt') return '⌥';
+        if (p === 'Shift') return '⇧';
+      }
+      return p;
+    });
+    return parts.map(p => `<kbd>${esc(p)}</kbd>`).join('');
+  }
+
+  function syncShortcutHints() {
+    try {
+      const cfgMap = ui.snap?.settings?.shortcuts;
+      if (cfgMap && typeof cfgMap === 'object') {
+        localStorage.setItem('starhelm_shortcuts_v1', JSON.stringify(cfgMap));
+      }
+    } catch (_) {}
+    const cmdKbd = document.querySelector('#openCmd .kbd');
+    if (cmdKbd) cmdKbd.textContent = formatShortcutLabel(getShortcutCombo('commandPalette')).replace(/\+/g, ' ');
+    const chatBtn = $('#btnChatDrawer');
+    if (chatBtn) {
+      const ck = formatShortcutLabel(getShortcutCombo('openChat'));
+      chatBtn.title = ck !== '未设置' ? `星舵助手 · 随手聊 (${ck})` : '星舵助手 · 随手聊';
+    }
+    const setBtn = $('#btnSettings');
+    if (setBtn) {
+      const sk = formatShortcutLabel(getShortcutCombo('openSettings'));
+      setBtn.title = sk !== '未设置' ? `接入识别、外观与系统设置 (${sk})` : '接入识别、外观与系统设置';
+    }
+    const modalMap = {
+      scCmdPalette: 'commandPalette',
+      scLeftSidebar: 'toggleLeftSidebar',
+      scRightInspector: 'toggleRightInspector',
+      scSearchTasks: 'searchTasks',
+      scOpenChat: 'openChat',
+      scOpenSettings: 'openSettings',
+      scNewLocal: 'newLocalTask',
+      scQuickCapture: 'quickCapture',
+      scSyncSources: 'syncSources',
+      scToggleTheme: 'toggleThemeMode',
+    };
+    for (const [elId, scId] of Object.entries(modalMap)) {
+      const el = document.getElementById(elId);
+      if (el) el.innerHTML = formatShortcutKbdHTML(getShortcutCombo(scId));
+    }
+  }
+
+  function toggleTaskSidebar(forceCollapsed) {
+    const curPanel = getActivePanel();
+    if (!curPanel.hasTaskSidebar) return false;
+    ui.taskSidebarCollapsed = typeof forceCollapsed === 'boolean' ? forceCollapsed : !ui.taskSidebarCollapsed;
+    try { localStorage.setItem('starhelm_sb_collapsed', ui.taskSidebarCollapsed ? '1' : '0'); } catch (_) {}
+    const wsEl = $('#workspace');
+    if (wsEl) wsEl.classList.toggle('no-task-sidebar', Boolean(ui.taskSidebarCollapsed));
+    if (!ui.taskSidebarCollapsed) {
+      renderSidebar();
+    }
+    document.querySelectorAll('[data-toggle-left-sidebar]').forEach(btn => {
+      const sp = btn.querySelector('span');
+      const lbl = ui.taskSidebarCollapsed ? '显示左侧任务栏' : '收起左侧任务栏';
+      if (sp) sp.textContent = lbl; else btn.textContent = lbl;
+    });
+    return true;
+  }
+
+  function toggleRightInspector(forceCollapsed) {
+    ui.inspectorCollapsed = typeof forceCollapsed === 'boolean' ? forceCollapsed : !ui.inspectorCollapsed;
+    try { localStorage.setItem('starhelm_insp_collapsed', ui.inspectorCollapsed ? '1' : '0'); } catch (_) {}
+    const fg = $('#focusGrid');
+    fg?.classList.toggle('is-insp-hidden', ui.inspectorCollapsed);
+    if (!ui.inspectorCollapsed) {
+      const aside = fg?.querySelector('aside.inspector[data-lazy-inspector]');
+      if (aside) {
+        const tid = aside.dataset.lazyInspector;
+        const tk = (ui.snap?.tasks || []).find(x => x.id === tid);
+        if (tk) {
+          aside.innerHTML = renderFocusInspectorBodyHTML(tk);
+          delete aside.dataset.lazyInspector;
+          hydrateInlineImages(aside);
+        }
+      }
+    }
+    document.querySelectorAll('[data-toggle-inspector]').forEach(btn => {
+      if (btn.classList.contains('term-btn')) btn.textContent = ui.inspectorCollapsed ? '显示属性栏' : '宽屏终端';
+      else if (btn.classList.contains('sb-more-item')) {
+        const sp = btn.querySelector('span');
+        const lbl = ui.inspectorCollapsed ? '显示右侧属性栏' : '收起属性栏（宽屏）';
+        if (sp) sp.textContent = lbl; else btn.textContent = lbl;
+      }
+      else btn.textContent = ui.inspectorCollapsed ? '显示属性' : '宽屏';
+    });
+    return true;
+  }
+
   // Capture on window so Escape during active drag/resize ALWAYS fires before any document-level modal Esc handler
   window.addEventListener('keydown', ke => {
     if (ke.key === 'Escape' && activeModalOp) {
@@ -4183,6 +4400,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           syncFocusTerminalInPlace(merged, false);
           syncFocusInspectorFilesInPlace(merged);
         }
+        syncFocusLinkedContextsInPlace(merged);
         window.StarHelmSmart?.patchReleasePipelineTaskBarInPlace?.(merged);
         const view = getTaskStreamView(merged);
         ui.lastFocusSig = `${ui.canvasMode}|${ui.rawView}|${view}|${computeSelectedTaskSig(merged)}`;
@@ -5537,7 +5755,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     window.StarHelmSmart?.updateActivityBellBadge?.();
 
     const wsEl = $('#workspace');
-    if (wsEl) wsEl.classList.toggle('no-task-sidebar', !curPanel.hasTaskSidebar);
+    if (wsEl) wsEl.classList.toggle('no-task-sidebar', !curPanel.hasTaskSidebar || Boolean(ui.taskSidebarCollapsed));
+    syncShortcutHints();
 
     const readyCnt = (stations || []).filter(s => s.ready).length;
     const dockReadyHtml = `<i class="s-dot ${readyCnt ? 'ok' : 'warn'}" style="margin-right:6px"></i>${readyCnt}/${(stations||[]).length} 工位在线`;
@@ -15685,7 +15904,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return `<button type="button" class="btn notice-hist-btn${isOpen ? ' is-open' : ''}${hasActive ? ' has-active' : ''}" data-toggle-notice-hist="${esc(t.id)}" title="${esc(tip)}">${hasActive ? '<i class="s-dot warn"></i>' : ''}${esc(lbl)}</button>`;
   }
 
-  function renderLinkedSuggestBanner(t) {
+  function renderLinkedSuggestBannerInner(t) {
     const suggested = (t?.linkedContexts || []).filter(lc => lc && lc.state === 'suggested');
     if (!suggested.length) return '';
     return suggested.slice(0, 2).map(lc => {
@@ -15709,7 +15928,35 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }).join('');
   }
 
+  function renderLinkedSuggestBanner(t) {
+    if (!t?.id) return '';
+    return `<div id="lcSuggestHost" data-task-id="${esc(t.id)}" style="display:contents">${renderLinkedSuggestBannerInner(t)}</div>`;
+  }
+
+  function syncFocusLinkedContextsInPlace(t) {
+    if (!t?.id) return false;
+    let patched = false;
+    const suggHost = document.getElementById('lcSuggestHost');
+    if (suggHost && suggHost.dataset.taskId === t.id) {
+      suggHost.innerHTML = renderLinkedSuggestBannerInner(t);
+      patched = true;
+    }
+    const secHost = document.getElementById('lcSectionHost');
+    if (secHost && secHost.dataset.taskId === t.id) {
+      const compact = secHost.dataset.compact === '1';
+      secHost.innerHTML = renderLinkedContextsSectionInner(t, { compact });
+      patched = true;
+    }
+    return patched;
+  }
+
   function renderLinkedContextsSection(t, opts = {}) {
+    if (!t) return '';
+    const compact = Boolean(opts.compact);
+    return `<div id="lcSectionHost" data-task-id="${esc(t.id)}" data-compact="${compact ? '1' : '0'}" style="display:contents">${renderLinkedContextsSectionInner(t, opts)}</div>`;
+  }
+
+  function renderLinkedContextsSectionInner(t, opts = {}) {
     if (!t) return '';
     const compact = Boolean(opts.compact);
     const items = (t.linkedContexts || []).filter(lc => lc && (lc.state === 'confirmed' || lc.state === 'suggested'));
@@ -15908,15 +16155,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       btn.textContent = '关联中…';
       try {
         const res = await callBackend('linkContextToTask', { taskId, context: ctxPayload, lean: true });
-        const sv = Number(res?.stateVersion || 0);
-        if (sv > (ui.appliedStateVersion || 0)) ui.appliedStateVersion = sv;
         if (res?.task) {
-          const idx = (ui.snap?.tasks || []).findIndex(x => x.id === taskId);
-          if (idx >= 0) ui.snap.tasks[idx] = res.task;
-          ui.snapSeq++;
-          ui.lastFocusSig = '';
-          renderSidebar();
-          if (ui.canvasMode === 'focus' && ui.selectedId === taskId) renderFocus();
+          applyTaskDelta(res.task, res?.stateVersion, { preserveHydrated: true });
         }
         toast('已关联到当前任务');
         close();
@@ -16264,7 +16504,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               <button class="btn" type="button" data-toggle-sb-more="1" title="更多操作" aria-label="更多操作">${ICONS.more}</button>
               <div class="sb-more-menu" id="sbMoreMenu">
                 <button class="sb-more-item" type="button" data-star-task="${esc(t.id)}"><span>${t.starred ? '取消收藏' : '收藏任务'}</span></button>
-                <button class="sb-more-item" type="button" data-toggle-inspector="1"><span>${ui.inspectorCollapsed ? '显示右侧属性栏' : '收起属性栏（宽屏）'}</span></button>
+                <button class="sb-more-item" type="button" data-toggle-left-sidebar="1"><span>${ui.taskSidebarCollapsed ? '显示左侧任务栏' : '收起左侧任务栏'}</span><span class="sb-more-kbd">${esc(formatShortcutLabel(getShortcutCombo('toggleLeftSidebar')))}</span></button>
+              <button class="sb-more-item" type="button" data-toggle-inspector="1"><span>${ui.inspectorCollapsed ? '显示右侧属性栏' : '收起属性栏（宽屏）'}</span><span class="sb-more-kbd">${esc(formatShortcutLabel(getShortcutCombo('toggleRightInspector')))}</span></button>
                 <button class="sb-more-item" type="button" data-open-close-task="${esc(t.id)}"><span>${t.source === 'yunxiao' ? '流转 / 完结' : '直接完成 / 关闭'}</span></button>
                 ${(t.sourceEvents || []).length ? `<button class="sb-more-item" type="button" data-toggle-notice-hist="${esc(t.id)}"><span>来源变更历史 (${(t.sourceEvents || []).length})</span></button>` : ''}
                 ${isSampleTask(t) ? `<div class="sb-more-sep"></div><button class="sb-more-item is-danger" type="button" data-remove-sample="${esc(t.id)}"><span>移除此示例任务</span></button>` : ''}
@@ -16703,7 +16944,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               <button class="sb-more-item" type="button" data-star-task="${esc(t.id)}"><span>${t.starred ? '取消收藏' : '收藏任务'}</span></button>
               <button class="sb-more-item" type="button" data-open-req="${esc(t.id)}"><span>查看完整需求内容</span></button>
               <button class="sb-more-item" type="button" data-rv="${curStreamView === 'raw' ? '0' : '1'}"><span>${curStreamView === 'raw' ? '切回对话流视图' : '查看原文日志'}</span></button>
-              <button class="sb-more-item" type="button" data-toggle-inspector="1"><span>${ui.inspectorCollapsed ? '显示右侧属性栏' : '收起属性栏（宽屏）'}</span></button>
+              <button class="sb-more-item" type="button" data-toggle-left-sidebar="1"><span>${ui.taskSidebarCollapsed ? '显示左侧任务栏' : '收起左侧任务栏'}</span><span class="sb-more-kbd">${esc(formatShortcutLabel(getShortcutCombo('toggleLeftSidebar')))}</span></button>
+              <button class="sb-more-item" type="button" data-toggle-inspector="1"><span>${ui.inspectorCollapsed ? '显示右侧属性栏' : '收起属性栏（宽屏）'}</span><span class="sb-more-kbd">${esc(formatShortcutLabel(getShortcutCombo('toggleRightInspector')))}</span></button>
               ${noticeHistCount > 0 ? `<button class="sb-more-item" type="button" data-toggle-notice-hist="${esc(t.id)}"><span>来源变更历史 (${noticeHistCount})</span></button>` : ''}
               ${focusReopenInfo ? `<div class="sb-more-sep"></div>${focusReopenInfo.target !== 'review' ? `<button class="sb-more-item" type="button" data-reopen-task="${esc(t.id)}" data-reopen-target="review"><span>恢复到${esc(tLbl('review'))}继续处理</span></button>` : ''}${focusReopenInfo.target !== 'inbox' ? `<button class="sb-more-item" type="button" data-reopen-task="${esc(t.id)}" data-reopen-target="inbox"><span>恢复到待派发（保留记录）</span></button>` : ''}` : ''}
               ${canClose && t.st !== 'review' ? `<div class="sb-more-sep"></div><button class="sb-more-item" type="button" data-open-close-task="${esc(t.id)}"><span>${t.source === 'yunxiao' ? '流转 / 完结' : '完成 / 关闭'}</span></button>` : ''}
@@ -19425,7 +19667,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     } else if (!ui.settingsTab || ui.settingsTab === 'about') {
       ui.settingsTab = 'profile';
     }
-    if (!['profile', 'dida', 'yunxiao', 'dingtalk', 'stations', 'mcp_server', 'projects', 'templates', 'appearance', 'system', 'about', 'codereview', 'connect', 'sync'].includes(ui.settingsTab)) {
+    if (!['profile', 'dida', 'yunxiao', 'dingtalk', 'stations', 'mcp_server', 'projects', 'templates', 'appearance', 'shortcuts', 'system', 'about', 'codereview', 'connect', 'sync'].includes(ui.settingsTab)) {
       ui.settingsTab = 'profile';
     }
     const bar = $('#settingsUnsavedBar');
@@ -19607,6 +19849,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     const rawDsv = String(d.defaultStreamView || 'auto').trim().toLowerCase();
     d.defaultStreamView = (rawDsv === 'term' || rawDsv === 'steps' || rawDsv === 'raw') ? rawDsv : 'auto';
+    if (d.shortcuts && typeof d.shortcuts === 'object') {
+      const cleanSc = {};
+      for (const def of SHORTCUT_DEFS) {
+        if (!Object.prototype.hasOwnProperty.call(d.shortcuts, def.id)) continue;
+        const norm = normalizeShortcutCombo(d.shortcuts[def.id]);
+        if (norm && norm !== def.defaultKey) cleanSc[def.id] = norm;
+      }
+      d.shortcuts = Object.keys(cleanSc).length ? cleanSc : undefined;
+    }
     return JSON.stringify(stripZeroValues(d) || {});
   }
 
@@ -19968,6 +20219,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       projects: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>',
       templates: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m14.2 8.5-4.4 7"/></svg>',
       appearance: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 3a4.5 4.5 0 0 0 0 9 2.5 2.5 0 0 1 0 5"/><circle cx="8.5" cy="9.5" r="1" fill="currentColor" stroke="none"/><circle cx="15.5" cy="9.5" r="1" fill="currentColor" stroke="none"/></svg>',
+      shortcuts: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="3"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M18 13h.01M9 13h6M8 16h8"/></svg>',
       system: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/><circle cx="9" cy="7" r="2" fill="var(--surf-elev-solid)"/><circle cx="15" cy="12" r="2" fill="var(--surf-elev-solid)"/><circle cx="10" cy="17" r="2" fill="var(--surf-elev-solid)"/></svg>',
       codereview: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" y1="9" x2="6" y2="21"/></svg>',
       connect: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="2" width="10" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>',
@@ -20022,6 +20274,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ${draftFeats.codeWorkspace ? navItem('projects', '项目', repoCnt ? `<span class="s-nav-badge is-mono">${repoCnt}</span>` : '') : ''}
       ${navItem('templates', '指令模板', tplCntNav ? `<span class="s-nav-badge is-mono">${tplCntNav}</span>` : '')}
       ${navItem('appearance', '外观与主题', '')}
+      ${navItem('shortcuts', '快捷键', '')}
       ${navItem('connect', '移动连接', ui.snap.connectStatus?.enabled ? `<span class="s-nav-badge is-ok"><i class="s-dot ok"></i>${ui.snap.connectStatus.onlineDevices > 0 ? ui.snap.connectStatus.onlineDevices + ' 在线' : '已开启'}</span>` : '')}
       ${navItem('sync', '多端同步', (() => {
         if (window.StarHelmSync?.renderNavBadge) return window.StarHelmSync.renderNavBadge(ui.snap.syncStatus);
@@ -21349,6 +21602,60 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         <div class="tpl-empty" id="setTplEmpty" style="${visibleCount === 0 && !ui.tplAdding ? '' : 'display:none'}">
           <span>没有匹配的指令模板</span>
           <button type="button" class="btn" id="btnClearTplFilter">显示全部</button>
+        </div>`;
+    } else if (ui.settingsTab === 'shortcuts') {
+      const groups = [];
+      const groupMap = new Map();
+      for (const def of SHORTCUT_DEFS) {
+        if (!groupMap.has(def.group)) {
+          const arr = [];
+          groupMap.set(def.group, arr);
+          groups.push([def.group, arr]);
+        }
+        groupMap.get(def.group).push(def);
+      }
+      const hasCustom = SHORTCUT_DEFS.some(def => {
+        const cur = Object.prototype.hasOwnProperty.call(cfg.shortcuts || {}, def.id)
+          ? normalizeShortcutCombo(cfg.shortcuts[def.id])
+          : def.defaultKey;
+        return cur !== def.defaultKey;
+      });
+      pane = `
+        <div class="s-pane-hd">
+          <div>
+            <h4>快捷键</h4>
+          </div>
+          <button class="btn" id="btnResetAllShortcuts" type="button"${hasCustom ? '' : ' disabled style="opacity:.45"'}>恢复全部默认</button>
+        </div>
+        ${groups.map(([gName, defs]) => `
+          <div class="s-sec">
+            <h4>${esc(gName)}</h4>
+            ${defs.map(def => {
+              const rawVal = Object.prototype.hasOwnProperty.call(cfg.shortcuts || {}, def.id)
+                ? normalizeShortcutCombo(cfg.shortcuts[def.id])
+                : def.defaultKey;
+              const isRecording = ui.recordingShortcutId === def.id;
+              const isOff = rawVal === 'off' || !rawVal;
+              const isModified = rawVal !== def.defaultKey;
+              return `
+                <div class="s-row">
+                  <span>${esc(def.label)}</span>
+                  <div class="kbd-rec-wrap">
+                    <button type="button" class="kbd-recorder-btn${isRecording ? ' is-recording' : ''}${(!isRecording && isOff) ? ' is-empty' : ''}" data-record-shortcut="${esc(def.id)}" title="${isRecording ? '按下组合键，Esc 取消，Backspace 禁用' : '点击后按下新组合键自定义'}">
+                      ${isRecording ? '按下组合键…' : (isOff ? '已禁用' : formatShortcutKbdHTML(rawVal))}
+                    </button>
+                    ${isModified ? `<button type="button" class="btn kbd-reset-btn" data-reset-shortcut="${esc(def.id)}" title="恢复默认 (${esc(formatShortcutLabel(def.defaultKey))})">重置</button>` : ''}
+                  </div>
+                </div>`;
+            }).join('')}
+          </div>
+        `).join('')}
+        <div class="s-sec">
+          <h4>系统级全局热键</h4>
+          <div class="s-row">
+            <span>全局极速捕获（跨窗口唤起）</span>
+            <input type="text" id="setQuickCaptureHotkey" value="${esc(cfg.quickCaptureHotkey || 'Alt+Shift+N')}" placeholder="${isMacOS() ? '如 Option+Shift+N（填 off 关闭）' : '如 Alt+Shift+N（填 off 关闭）'}" class="native-input" style="width:196px;height:28px;font-family:var(--font-mono);font-size:12px" />
+          </div>
         </div>`;
     } else if (ui.settingsTab === 'system') {
       pane = `
@@ -26743,34 +27050,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
       return;
     }
+    const toggleLeftSbBtn = e.target.closest('[data-toggle-left-sidebar]');
+    if (toggleLeftSbBtn) {
+      e.stopPropagation();
+      toggleTaskSidebar();
+      document.querySelectorAll('.sb-more-menu.open').forEach(m => m.classList.remove('open'));
+      return;
+    }
     const toggleInspBtn = e.target.closest('[data-toggle-inspector]');
     if (toggleInspBtn) {
       e.stopPropagation();
-      ui.inspectorCollapsed = !ui.inspectorCollapsed;
-      try { localStorage.setItem('starhelm_insp_collapsed', ui.inspectorCollapsed ? '1' : '0'); } catch (_) {}
-      const fg = $('#focusGrid');
-      fg?.classList.toggle('is-insp-hidden', ui.inspectorCollapsed);
-      if (!ui.inspectorCollapsed) {
-        const aside = fg?.querySelector('aside.inspector[data-lazy-inspector]');
-        if (aside) {
-          const tid = aside.dataset.lazyInspector;
-          const tk = (ui.snap?.tasks || []).find(x => x.id === tid);
-          if (tk) {
-            aside.innerHTML = renderFocusInspectorBodyHTML(tk);
-            delete aside.dataset.lazyInspector;
-            hydrateInlineImages(aside);
-          }
-        }
-      }
-      document.querySelectorAll('[data-toggle-inspector]').forEach(btn => {
-        if (btn.classList.contains('term-btn')) btn.textContent = ui.inspectorCollapsed ? '显示属性栏' : '宽屏终端';
-        else if (btn.classList.contains('sb-more-item')) {
-          const sp = btn.querySelector('span');
-          const lbl = ui.inspectorCollapsed ? '显示右侧属性栏' : '收起属性栏（宽屏）';
-          if (sp) sp.textContent = lbl; else btn.textContent = lbl;
-        }
-        else btn.textContent = ui.inspectorCollapsed ? '显示属性' : '宽屏';
-      });
+      toggleRightInspector();
+      document.querySelectorAll('.sb-more-menu.open').forEach(m => m.classList.remove('open'));
       return;
     }
     const positionReviewDockMenu = (menuEl, anchorEl) => {
@@ -27189,15 +27480,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       await runGuardedAction('feedLC:' + tid + ':' + lcId, btn, async () => {
         try {
           const res = await callBackend('feedLinkedContextToAgent', { taskId: tid, contextId: lcId, lean: true });
-          const sv = Number(res?.stateVersion || 0);
-          if (sv > (ui.appliedStateVersion || 0)) ui.appliedStateVersion = sv;
           if (res?.task) {
-            const idx = (ui.snap?.tasks || []).findIndex(x => x.id === tid);
-            if (idx >= 0) ui.snap.tasks[idx] = res.task;
-            ui.snapSeq++;
-            ui.lastFocusSig = '';
-            renderSidebar();
-            if (ui.canvasMode === 'focus' && ui.selectedId === tid) renderFocus();
+            applyTaskDelta(res.task, res?.stateVersion, { preserveHydrated: true });
           }
           const m = res?.mode;
           toast(m === 'queued' ? '已排队，本轮结束后自动发给智能体' : m === 'sent' ? '已发送给智能体继续处理' : '已写入任务补充说明');
@@ -27213,20 +27497,42 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const tid = resolveLcBtn.dataset.taskId;
       const lcId = resolveLcBtn.dataset.lcId;
       await runGuardedAction('resolveLC:' + tid + ':' + lcId + ':' + act, resolveLcBtn, async () => {
+        const prevTask = getTaskById(tid);
+        const prevIdx = prevTask ? (ui.snap?.tasks || []).indexOf(prevTask) : -1;
+        // 0ms optimistic UI update (keeps ui.taskByIdMap in sync & avoids tearing down live terminal)
+        if (prevTask && prevIdx >= 0 && Array.isArray(prevTask.linkedContexts)) {
+          const nextState = act === 'confirm' ? 'confirmed' : 'dismissed';
+          const nextLinked = act === 'unlink'
+            ? prevTask.linkedContexts.filter(x => x && x.id !== lcId)
+            : prevTask.linkedContexts.map(x => (x && x.id === lcId ? { ...x, state: nextState } : x));
+          const optimistic = { ...prevTask, linkedContexts: nextLinked };
+          setTaskAt(prevIdx, optimistic);
+          if (ui.canvasMode === 'focus' && ui.selectedId === tid) {
+            if (!syncFocusLinkedContextsInPlace(optimistic)) {
+              ui.lastFocusSig = '';
+              renderFocus();
+            } else {
+              ui.lastFocusSig = `${ui.canvasMode}|${ui.rawView}|${getTaskStreamView(optimistic)}|${computeSelectedTaskSig(optimistic)}`;
+            }
+          }
+        }
         try {
           const res = await callBackend('resolveLinkedContext', { taskId: tid, contextId: lcId, action: act, lean: true });
-          const sv = Number(res?.stateVersion || 0);
-          if (sv > (ui.appliedStateVersion || 0)) ui.appliedStateVersion = sv;
           if (res?.task) {
-            const idx = (ui.snap?.tasks || []).findIndex(x => x.id === tid);
-            if (idx >= 0) ui.snap.tasks[idx] = res.task;
-            ui.snapSeq++;
-            ui.lastFocusSig = '';
-            renderSidebar();
-            if (ui.canvasMode === 'focus' && ui.selectedId === tid) renderFocus();
+            applyTaskDelta(res.task, res?.stateVersion, { preserveHydrated: true });
           }
           toast(act === 'confirm' ? '已确认关联到当前任务' : act === 'unlink' ? '已取消关联' : '已忽略该推荐');
         } catch (err) {
+          // Roll back optimistic mutation on failure
+          if (prevTask && prevIdx >= 0) {
+            setTaskAt(prevIdx, prevTask);
+            if (ui.canvasMode === 'focus' && ui.selectedId === tid) {
+              if (!syncFocusLinkedContextsInPlace(prevTask)) {
+                ui.lastFocusSig = '';
+                renderFocus();
+              }
+            }
+          }
           toast('操作失败：' + (err?.message || err));
         }
       });
@@ -28456,6 +28762,35 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (id === 'btnResetAccent') {
       closeAccentPicker();
       await saveCurrentSettings(c => { c.customAccent = ''; });
+      return;
+    }
+    const recScBtn = e.target.closest('[data-record-shortcut]');
+    if (recScBtn) {
+      e.stopPropagation();
+      const scId = recScBtn.dataset.recordShortcut;
+      ui.recordingShortcutId = (ui.recordingShortcutId === scId) ? '' : scId;
+      renderSettingsModal();
+      return;
+    }
+    const resetScBtn = e.target.closest('[data-reset-shortcut]');
+    if (resetScBtn) {
+      e.stopPropagation();
+      const scId = resetScBtn.dataset.resetShortcut;
+      ui.recordingShortcutId = '';
+      await saveCurrentSettings(c => {
+        if (c.shortcuts && typeof c.shortcuts === 'object') {
+          delete c.shortcuts[scId];
+          if (!Object.keys(c.shortcuts).length) delete c.shortcuts;
+        }
+      });
+      syncShortcutHints();
+      return;
+    }
+    if (id === 'btnResetAllShortcuts') {
+      ui.recordingShortcutId = '';
+      await saveCurrentSettings(c => { delete c.shortcuts; });
+      syncShortcutHints();
+      toast('已恢复全部默认快捷键');
       return;
     }
     if (id === 'btnSaveSettings') { await handleSaveSettingsClick(false); return; }
@@ -33124,6 +33459,53 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     if (isImeGuardBlocked(e)) return;
+    // Live shortcut recorder inside Settings -> 快捷键
+    if (ui.recordingShortcutId) {
+      const settingsOpen = $('#settingsModal')?.classList.contains('open') && ui.settingsTab === 'shortcuts';
+      if (!settingsOpen) {
+        ui.recordingShortcutId = '';
+      } else {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        const scId = ui.recordingShortcutId;
+        if (e.key === 'Escape') {
+          ui.recordingShortcutId = '';
+          renderSettingsModal();
+          return;
+        }
+        if (e.key === 'Backspace' || e.key === 'Delete') {
+          ui.recordingShortcutId = '';
+          void saveCurrentSettings(c => {
+            c.shortcuts = { ...(c.shortcuts || {}), [scId]: 'off' };
+          }).then(() => syncShortcutHints());
+          toast('已禁用该快捷键');
+          return;
+        }
+        const combo = eventToShortcutCombo(e);
+        if (!combo) return; // Ignore lone modifier press (Ctrl/Shift/Alt)
+        const hasMod = /^(Ctrl|Alt)\+/.test(combo) || /^F([1-9]|1[0-2])$/.test(combo);
+        if (!hasMod) {
+          toast('请使用包含 Ctrl / Alt 的组合键或 F1~F12');
+          return;
+        }
+        const conflict = SHORTCUT_DEFS.find(d => d.id !== scId && getShortcutCombo(d.id, ui.settingsDraft) === combo);
+        if (conflict) {
+          toast(`与「${conflict.label}」(${formatShortcutLabel(combo)}) 冲突，请换一个组合键`);
+          return;
+        }
+        const def = SHORTCUT_DEF_MAP[scId];
+        ui.recordingShortcutId = '';
+        void saveCurrentSettings(c => {
+          const nextMap = { ...(c.shortcuts || {}) };
+          if (def && combo === def.defaultKey) delete nextMap[scId];
+          else nextMap[scId] = combo;
+          if (Object.keys(nextMap).length) c.shortcuts = nextMap;
+          else delete c.shortcuts;
+        }).then(() => syncShortcutHints());
+        toast(`已设置「${def?.label || scId}」为 ${formatShortcutLabel(combo)}`);
+        return;
+      }
+    }
     // Command Palette ArrowUp/ArrowDown/Enter keyboard navigation
     if (topModal?.id === 'cmdModal') {
       const acts = $('#cmdList')?._acts || [];
@@ -33462,7 +33844,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (fn) { e.preventDefault(); fn(); return; }
       }
     }
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+    if (matchShortcutEvent(e, 'commandPalette')) {
       if (topModal && topModal.id !== 'cmdModal') return;
       e.preventDefault();
       const cmdEl = $('#cmdModal');
@@ -33470,15 +33852,35 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       else $('#openCmd')?.click();
       return;
     }
-    if ((e.ctrlKey || e.metaKey) && e.key === ',') {
+    if (matchShortcutEvent(e, 'openSettings')) {
       if (topModal) return;
       e.preventDefault();
       openSettingsModal();
       return;
     }
+    if (matchShortcutEvent(e, 'openChat')) {
+      if (topModal) return;
+      e.preventDefault();
+      window.StarHelmChat?.toggleDrawer?.();
+      return;
+    }
     const inField = e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT' || e.target.isContentEditable);
     const anyModal = document.querySelector('.modal-layer.open') || ui.dockPreviewOpen || $('#dockOverlay')?.classList.contains('open');
-    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f' && !anyModal) {
+    if (matchShortcutEvent(e, 'toggleLeftSidebar') && !anyModal) {
+      if (getActivePanel().hasTaskSidebar) {
+        e.preventDefault();
+        toggleTaskSidebar();
+        return;
+      }
+    }
+    if (matchShortcutEvent(e, 'toggleRightInspector') && !anyModal) {
+      if (ui.activePanel === 'tasks' && ui.canvasMode === 'focus' && $('#focusGrid')) {
+        e.preventDefault();
+        toggleRightInspector();
+        return;
+      }
+    }
+    if (matchShortcutEvent(e, 'searchTasks') && !anyModal) {
       e.preventDefault();
       if (ui.activePanel === 'codereview') {
         const crInp = $('#crDiffFileSearch') || $('#crSearchInput');
@@ -33486,21 +33888,32 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         return;
       }
       if (!getActivePanel().hasTaskSidebar) activatePanel('tasks');
+      if (ui.taskSidebarCollapsed) toggleTaskSidebar(false);
       const sInp = $('#sbSearch');
       if (sInp) { sInp.focus(); sInp.select(); }
       return;
     }
-    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'n' && !inField && !anyModal) {
+    if (matchShortcutEvent(e, 'newLocalTask') && !inField && !anyModal) {
       e.preventDefault();
       $('#btnNewLocal')?.click();
       return;
     }
-    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.shiftKey && e.key.toLowerCase() === 'n') {
+    if (matchShortcutEvent(e, 'quickCapture')) {
       if (!topModal) {
         e.preventDefault();
         window.StarHelmSmart?.openQuickCapture?.();
         return;
       }
+    }
+    if (matchShortcutEvent(e, 'syncSources') && !anyModal) {
+      e.preventDefault();
+      $('#btnSyncNow')?.click();
+      return;
+    }
+    if (matchShortcutEvent(e, 'toggleThemeMode') && !anyModal) {
+      e.preventDefault();
+      $('#btnToggleMode')?.click();
+      return;
     }
     if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && !inField && !anyModal) {
       if (e.key === '1') { e.preventDefault(); activatePanel('tasks'); return; }
@@ -33640,6 +34053,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     // Keyboard triage (↑/↓ switch sidebar task, Enter dispatches, Shift+Enter quick-runs, ? opens shortcuts)
     if (!inField && !anyModal && e.target?.id !== 'termScreenBody' && e.key === '?' && !e.ctrlKey && !e.metaKey && !e.altKey) {
       e.preventDefault();
+      syncShortcutHints();
       openModalLayer($('#shortcutsModal'));
       return;
     }
@@ -43352,6 +43766,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     activatePanel, jumpToTask, renderAll, renderFocus, renderSidebar, renderDashboard, renderAutomationsPanel, renderDispatchModal, refreshTaskReqModal, openAutomationAIWithPrompt, resetAutoAIState,
     openModalLayer, closeModalLayer, openConfirmDialog, getTopOpenModal, bindSafeBackdropDismiss, syncModalGeometry, resetModalGeometry,
     openCheckpointModal, openDispatchModal, openDingTalkReplyModal, openCloseTaskModal, openSettingsModal,
+    matchShortcutEvent, getShortcutCombo, toggleTaskSidebar, toggleRightInspector, syncShortcutHints,
     savePendingFleetUpdate, clearPendingFleetUpdate,
     ensureTaskDetailHydrated, taskNeedsLazyDetail,
     saveDrafts, beginButtonLoading, runGuardedAction, claimFileDropOnce, loadAutomationsData, loadLocalSkills, getPromptTemplates, humanizeErrorText, getTaskSplitOrigin, isOwnTaskSplitChild, getTaskSplitChildCount, getTaskSplitProgress, getInferredSplitChildren,

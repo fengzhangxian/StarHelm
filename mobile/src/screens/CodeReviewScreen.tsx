@@ -360,6 +360,7 @@ export const CodeReviewScreen = React.memo(function CodeReviewScreen({
   const [mrInput, setMrInput] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [search, setSearch] = useState('');
+  const deferredSearch = React.useDeferredValue(search);
   const [filter, setFilter] = useState<CRFilterKey>('all');
   const [selectedRepo, setSelectedRepo] = useState('');
   const [repoSheetOpen, setRepoSheetOpen] = useState(false);
@@ -409,7 +410,7 @@ export const CodeReviewScreen = React.memo(function CodeReviewScreen({
   );
 
   const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     return repoScopedItems.filter(it => {
       if (filter === 'pending' && !['awaiting_confirm', 'draft_saved', 'failed'].includes(it.status)) return false;
       if (filter === 'active' && !['queued', 'reviewing'].includes(it.status)) return false;
@@ -421,7 +422,7 @@ export const CodeReviewScreen = React.memo(function CodeReviewScreen({
       }
       return true;
     });
-  }, [repoScopedItems, filter, search]);
+  }, [repoScopedItems, filter, deferredSearch]);
 
   const selectRepoFilter = useCallback((repoName: string) => {
     Haptics.selectionAsync().catch(() => {});
@@ -616,6 +617,7 @@ export const CodeReviewScreen = React.memo(function CodeReviewScreen({
         windowSize={7}
         maxToRenderPerBatch={10}
         initialNumToRender={10}
+        updateCellsBatchingPeriod={40}
         refreshControl={
           <RefreshControl
             refreshing={refreshing}

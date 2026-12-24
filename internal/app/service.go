@@ -736,6 +736,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				if _, ok := rawKeys["dingTalkVoiceLearnIntervalHours"]; !ok {
 					next.DingTalkVoiceLearnIntervalHours = cur.DingTalkVoiceLearnIntervalHours
 				}
+				if _, ok := rawKeys["shortcuts"]; !ok {
+					next.Shortcuts = cur.Shortcuts
+				}
 			}
 			// Keep existing secrets when UI sends masked blank value while Has* remained true (§4.9)
 			if strings.TrimSpace(next.DidaToken) == "" && next.HasDidaToken {

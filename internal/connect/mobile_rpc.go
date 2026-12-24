@@ -501,7 +501,11 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 		"mobile.submitCodeReview", "mobile.dismissCodeReview", "mobile.deleteCodeReview",
 		"mobile.addCodeReviewRule", "mobile.listCodeupRepos":
 		desktopAct := strings.TrimPrefix(action, "mobile.")
-		return m.forwardDesktopRPC(ctx, desktopAct, raw, false)
+		resp := m.forwardDesktopRPC(ctx, desktopAct, raw, false)
+		if resp.OK && desktopAct != "getCodeReview" && desktopAct != "getCodeReviewFileDiff" && isMobileLeanListRequest(raw) {
+			resp.Data = projectLeanCodeReviewListResult(resp.Data)
+		}
+		return resp
 	case "mobile.prepareTaskSplit", "mobile.splitTaskProposal", "mobile.adviseCheckpoint",
 		"mobile.listSplitJobs", "mobile.getSplitJob", "mobile.startSplitJob", "mobile.batchStartSplitJobs",
 		"mobile.cancelSplitJob", "mobile.retrySplitJob", "mobile.dismissSplitJob",
@@ -1055,6 +1059,68 @@ func stripDesktopSnapshotFromResult(data any) any {
 	return map[string]any{"ok": true}
 }
 
+// isMobileLeanListRequest checks whether the mobile client explicitly opted into
+// lean list projection (e.g. `{"lean": true}`), keeping older mobile clients 100% compatible.
+func isMobileLeanListRequest(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var p struct {
+		Lean bool `json:"lean"`
+	}
+	return json.Unmarshal(raw, &p) == nil && p.Lean
+}
+
+// projectLeanCodeReviewListResult strips heavy detail-only fields (Files, History, Description,
+// ChangeBrief, DiffPreview, and verbose finding bodies) from the `items` slice in list responses,
+// shrinking ~2MB payloads to ~80KB for fast pure-JS mobile E2EE decryption while leaving any
+// single `item` detail object untouched.
+func projectLeanCodeReviewListResult(data any) any {
+	mp, ok := data.(map[string]any)
+	if !ok || mp == nil {
+		return data
+	}
+	rawItems, hasItems := mp["items"]
+	if !hasItems || rawItems == nil {
+		return data
+	}
+	items, ok := rawItems.([]domain.CodeReviewItem)
+	if !ok || len(items) == 0 {
+		return data
+	}
+	lean := make([]domain.CodeReviewItem, len(items))
+	for i, it := range items {
+		it.DiffPreview = ""
+		it.Files = nil
+		it.History = nil
+		it.Description = ""
+		it.ChangeBrief = ""
+		if len([]rune(it.Summary)) > 280 {
+			it.Summary = string([]rune(it.Summary)[:280]) + "…"
+		}
+		if len(it.Findings) > 0 {
+			slimFindings := make([]domain.CodeReviewFinding, len(it.Findings))
+			for j, f := range it.Findings {
+				slimFindings[j] = domain.CodeReviewFinding{
+					ID:        f.ID,
+					Severity:  f.Severity,
+					Included:  f.Included,
+					Published: f.Published,
+					IsDraft:   f.IsDraft,
+				}
+			}
+			it.Findings = slimFindings
+		}
+		lean[i] = it
+	}
+	out := make(map[string]any, len(mp))
+	for k, v := range mp {
+		out[k] = v
+	}
+	out["items"] = lean
+	return out
+}
+
 func isAuthGatedPreviewURL(raw string) bool {
 	low := strings.ToLower(strings.TrimSpace(raw))
 	if low == "" {
@@ -1090,73 +1156,83 @@ func projectMobileTaskSummary(t domain.Task) MobileTaskSummary {
 	if len([]rune(latest)) > 240 {
 		latest = string([]rune(latest)[:240]) + "…"
 	}
-	desc := strings.TrimSpace(t.Description)
-	if len([]rune(desc)) > 1500 {
-		desc = string([]rune(desc)[:1500]) + "…"
-	}
+	// Terminal history tasks (done/cancelled/failed/archived) never display description or
+	// attachments in mobile list or home widgets; mobile opens full details via getTaskDetail.
+	// Skipping them shrinks ~500-task list payloads by ~65-75% for fast pure-JS E2EE decrypt.
+	isTerminal := t.Status == domain.StatusDone ||
+		t.Status == domain.StatusCancelled ||
+		t.Status == domain.StatusFailed ||
+		t.Status == domain.StatusArchived
+	var desc string
 	var widgetAtts []MobileWidgetAttachment
-	for _, a := range t.Attachments {
-		if len(widgetAtts) >= 10 {
-			break
+	if !isTerminal {
+		desc = strings.TrimSpace(t.Description)
+		if len([]rune(desc)) > 1500 {
+			desc = string([]rune(desc)[:1500]) + "…"
 		}
-		target := strings.TrimSpace(a.StoredPath)
-		kind := "file"
-		lowerName := strings.ToLower(a.Name + " " + target)
-		if strings.HasPrefix(strings.ToLower(a.MimeType), "image/") ||
-			strings.HasSuffix(lowerName, ".png") || strings.HasSuffix(lowerName, ".jpg") ||
-			strings.HasSuffix(lowerName, ".jpeg") || strings.HasSuffix(lowerName, ".webp") ||
-			strings.HasSuffix(lowerName, ".gif") {
-			kind = "image"
-		}
-		widgetAtts = append(widgetAtts, MobileWidgetAttachment{
-			ID:        a.ID,
-			Name:      a.Name,
-			Kind:      kind,
-			MimeType:  a.MimeType,
-			Target:    target,
-			SizeBytes: a.SizeBytes,
-		})
-	}
-	for _, sm := range t.SourceMedia {
-		if len(widgetAtts) >= 10 {
-			break
-		}
-		kind := strings.TrimSpace(sm.Kind)
-		if kind == "" {
-			if strings.HasPrefix(strings.ToLower(sm.MimeType), "image/") {
+		for _, a := range t.Attachments {
+			if len(widgetAtts) >= 10 {
+				break
+			}
+			target := strings.TrimSpace(a.StoredPath)
+			kind := "file"
+			lowerName := strings.ToLower(a.Name + " " + target)
+			if strings.HasPrefix(strings.ToLower(a.MimeType), "image/") ||
+				strings.HasSuffix(lowerName, ".png") || strings.HasSuffix(lowerName, ".jpg") ||
+				strings.HasSuffix(lowerName, ".jpeg") || strings.HasSuffix(lowerName, ".webp") ||
+				strings.HasSuffix(lowerName, ".gif") {
 				kind = "image"
-			} else {
-				kind = "file"
 			}
+			widgetAtts = append(widgetAtts, MobileWidgetAttachment{
+				ID:        a.ID,
+				Name:      a.Name,
+				Kind:      kind,
+				MimeType:  a.MimeType,
+				Target:    target,
+				SizeBytes: a.SizeBytes,
+			})
 		}
-		target := strings.TrimSpace(sm.LocalPath)
-		if target == "" {
-			if strings.TrimSpace(sm.RemoteURL) != "" {
-				target = strings.TrimSpace(sm.RemoteURL)
-			} else if strings.TrimSpace(sm.ID) != "" {
-				target = "source-media:" + strings.TrimSpace(sm.ID)
+		for _, sm := range t.SourceMedia {
+			if len(widgetAtts) >= 10 {
+				break
 			}
+			kind := strings.TrimSpace(sm.Kind)
+			if kind == "" {
+				if strings.HasPrefix(strings.ToLower(sm.MimeType), "image/") {
+					kind = "image"
+				} else {
+					kind = "file"
+				}
+			}
+			target := strings.TrimSpace(sm.LocalPath)
+			if target == "" {
+				if strings.TrimSpace(sm.RemoteURL) != "" {
+					target = strings.TrimSpace(sm.RemoteURL)
+				} else if strings.TrimSpace(sm.ID) != "" {
+					target = "source-media:" + strings.TrimSpace(sm.ID)
+				}
+			}
+			previewURL := strings.TrimSpace(sm.PreviewURL)
+			if previewURL == "" && strings.HasPrefix(strings.ToLower(sm.RemoteURL), "http") && kind == "image" && !isAuthGatedPreviewURL(sm.RemoteURL) {
+				previewURL = strings.TrimSpace(sm.RemoteURL)
+			}
+			// Keep list summary payload lean: omit large inline data: base64 previews (>16KB);
+			// mobile fetches full media on demand via mobile.previewSourceMedia.
+			if strings.HasPrefix(strings.ToLower(previewURL), "data:") && len(previewURL) > 16*1024 {
+				previewURL = ""
+			} else if len(previewURL) > 180000 {
+				previewURL = ""
+			}
+			widgetAtts = append(widgetAtts, MobileWidgetAttachment{
+				ID:         sm.ID,
+				Name:       sm.Name,
+				Kind:       kind,
+				MimeType:   sm.MimeType,
+				Target:     target,
+				PreviewURL: previewURL,
+				SizeBytes:  sm.SizeBytes,
+			})
 		}
-		previewURL := strings.TrimSpace(sm.PreviewURL)
-		if previewURL == "" && strings.HasPrefix(strings.ToLower(sm.RemoteURL), "http") && kind == "image" && !isAuthGatedPreviewURL(sm.RemoteURL) {
-			previewURL = strings.TrimSpace(sm.RemoteURL)
-		}
-		// Keep list summary payload lean: omit large inline data: base64 previews (>16KB);
-		// mobile fetches full media on demand via mobile.previewSourceMedia.
-		if strings.HasPrefix(strings.ToLower(previewURL), "data:") && len(previewURL) > 16*1024 {
-			previewURL = ""
-		} else if len(previewURL) > 180000 {
-			previewURL = ""
-		}
-		widgetAtts = append(widgetAtts, MobileWidgetAttachment{
-			ID:         sm.ID,
-			Name:       sm.Name,
-			Kind:       kind,
-			MimeType:   sm.MimeType,
-			Target:     target,
-			PreviewURL: previewURL,
-			SizeBytes:  sm.SizeBytes,
-		})
 	}
 	handedOffTo := strings.TrimSpace(t.HandedOffTo)
 	if handedOffTo == "" && strings.Contains(t.SourceUpdateMsg, "已转派给「") {

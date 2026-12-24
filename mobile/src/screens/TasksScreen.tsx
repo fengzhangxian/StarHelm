@@ -36,9 +36,9 @@ import {
   formatYmdLocal,
   isAutomationTask,
   isHandedOffTask,
-  matchesAdvancedFilters,
-  matchesSourceFilter,
-  matchesTimeScope,
+  matchesAdvancedFiltersWithMeta,
+  matchesSourceLower,
+  matchesTimeScopeWithMeta,
   TIME_SCOPE_OPTIONS,
   type SortOrder,
   type SourceFilter,
@@ -128,6 +128,7 @@ function resolvePriorityPalette(
 }
 
 interface TasksScreenProps {
+  active?: boolean;
   theme: ThemePalette;
   host: PairedHostRecord | null;
   spaceHosts?: PairedHostRecord[];
@@ -1081,6 +1082,7 @@ const TaskListRowItem = React.memo(function TaskListRowItem({
 });
 
 export const TasksScreen = React.memo(function TasksScreen({
+  active = true,
   theme,
   host,
   spaceHosts,
@@ -1123,6 +1125,7 @@ export const TasksScreen = React.memo(function TasksScreen({
   const [doneExpanded, setDoneExpanded] = useState(false);
   const [swipedTaskId, setSwipedTaskId] = useState('');
   const [query, setQuery] = useState('');
+  const deferredQuery = React.useDeferredValue(query);
   const [searchOpen, setSearchOpen] = useState(false);
   const searchInputRef = useRef<TextInput | null>(null);
   const listRef = useRef<FlatList<TaskListRow> | null>(null);
@@ -1188,7 +1191,7 @@ export const TasksScreen = React.memo(function TasksScreen({
   const dotPulse = useRef(new Animated.Value(1)).current;
 
   useEffect(() => {
-    if (conn.state !== 'connecting') {
+    if (!active || conn.state !== 'connecting') {
       dotPulse.setValue(1);
       return undefined;
     }
@@ -1200,17 +1203,18 @@ export const TasksScreen = React.memo(function TasksScreen({
     );
     loop.start();
     return () => loop.stop();
-  }, [conn.state, dotPulse]);
+  }, [active, conn.state, dotPulse]);
 
   const taskMeta = useMemo(() => buildTaskMetaIndex(tasks), [tasks]);
 
   const timeCounts = useMemo(
-    () => computeTimeScopeCounts(tasks, filter, filterState, query, taskMeta.now, taskMeta),
-    [tasks, filter, filterState, query, taskMeta],
+    () => computeTimeScopeCounts(tasks, filter, filterState, deferredQuery, taskMeta.now, taskMeta),
+    [tasks, filter, filterState, deferredQuery, taskMeta],
   );
 
   const visibleSourcePills = useMemo(() => {
     const baseFilter: TaskFilterState = { ...filterState, source: 'all' };
+    const qLower = deferredQuery.trim().toLowerCase();
     const countMap: Record<SourceFilter, number> = {
       all: 0,
       dingtalk: 0,
@@ -1225,13 +1229,15 @@ export const TasksScreen = React.memo(function TasksScreen({
         if (isHandedOffTask(t) || isAutomationTask(t)) continue;
         if (t.status === 'archived' || t.status === 'done' || t.status === 'failed' || t.status === 'cancelled') continue;
       }
-      if (!matchesTimeScope(t, timeScope, taskMeta.now)) continue;
-      if (!matchesAdvancedFilters(t, baseFilter, query, taskMeta.now)) continue;
+      const meta = taskMeta.byId.get(t.id);
+      if (!meta) continue;
+      if (!matchesTimeScopeWithMeta(meta, timeScope, taskMeta.todayYmd, taskMeta.tomYmd, taskMeta.weekEndYmd)) continue;
+      if (!matchesAdvancedFiltersWithMeta(t, meta, baseFilter, qLower)) continue;
       countMap.all += 1;
-      const src = String(t.source || '').toLowerCase();
-      if (matchesSourceFilter(t, 'dingtalk') || src.startsWith('dingtalk_')) countMap.dingtalk += 1;
-      if (matchesSourceFilter(t, 'yunxiao')) countMap.yunxiao += 1;
-      if (matchesSourceFilter(t, 'local')) countMap.local += 1;
+      const src = meta.sourceLower;
+      if (matchesSourceLower(src, 'dingtalk') || src.startsWith('dingtalk_')) countMap.dingtalk += 1;
+      if (matchesSourceLower(src, 'yunxiao')) countMap.yunxiao += 1;
+      if (matchesSourceLower(src, 'local')) countMap.local += 1;
       if (src === 'dida365') {
         countMap.dida365 += 1;
         pureDidaCount += 1;
@@ -1244,7 +1250,7 @@ export const TasksScreen = React.memo(function TasksScreen({
       label: opt.label,
       count: countMap[opt.id],
     }));
-  }, [tasks, timeScope, filterState, query, taskMeta]);
+  }, [tasks, timeScope, filterState, deferredQuery, taskMeta]);
 
   const activeFilterCount = useMemo(() => countActiveFilters(filterState), [filterState]);
   const filterSheetBadgeCount = activeFilterCount - (filterState.source !== 'all' ? 1 : 0);
@@ -1261,13 +1267,13 @@ export const TasksScreen = React.memo(function TasksScreen({
         timeScope,
         statusFilter: filter,
         filters: filterState,
-        query,
+        query: deferredQuery,
         collapsedSections,
         doneExpanded,
         now: taskMeta.now,
         metaIndex: taskMeta,
       }),
-    [tasks, timeScope, filter, filterState, query, collapsedSections, doneExpanded, taskMeta],
+    [tasks, timeScope, filter, filterState, deferredQuery, collapsedSections, doneExpanded, taskMeta],
   );
 
   const filtered = bucketed.visibleTasks;
@@ -1458,6 +1464,13 @@ export const TasksScreen = React.memo(function TasksScreen({
       cancelDrag();
     }
   }, [online, dragTasks, cancelDrag]);
+
+  // Clean up transient drag/swipe state whenever the Tasks tab is hidden
+  useEffect(() => {
+    if (active) return;
+    if (dragTasks) cancelDrag();
+    if (swipedTaskId) setSwipedTaskId('');
+  }, [active, dragTasks, swipedTaskId, cancelDrag]);
 
   const endDrag = useCallback(
     (pageX: number, pageY: number, payloadTasks: MobileTaskSummary[]) => {
@@ -2376,9 +2389,10 @@ export const TasksScreen = React.memo(function TasksScreen({
           keyExtractor={taskRowKeyExtractor}
           scrollEnabled={!dragTasks}
           onScrollBeginDrag={handleScrollBeginDrag}
-          initialNumToRender={14}
-          maxToRenderPerBatch={12}
-          windowSize={7}
+          initialNumToRender={8}
+          maxToRenderPerBatch={6}
+          windowSize={5}
+          updateCellsBatchingPeriod={40}
           keyboardShouldPersistTaps="handled"
           contentContainerStyle={listContentContainerStyle}
           showsVerticalScrollIndicator={false}

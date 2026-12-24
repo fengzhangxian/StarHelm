@@ -4,6 +4,7 @@ import {
   Animated,
   AppState,
   Easing,
+  InteractionManager,
   Keyboard,
   Linking,
   Platform,
@@ -281,7 +282,7 @@ function hexToRgba(hex: string, alpha: number): string {
   return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
-function FloatingTabDock({
+const FloatingTabDock = React.memo(function FloatingTabDock({
   theme,
   tab,
   showSplitTab,
@@ -340,6 +341,7 @@ function FloatingTabDock({
           theme={theme}
           strong
           opaque
+          blur={false}
           radius={RADIUS.xl}
           style={styles.tabDock}
         >
@@ -433,6 +435,86 @@ function FloatingTabDock({
       </View>
     </>
   );
+});
+
+/**
+ * Keeps visited root tabs mounted with `display: 'none'` while freezing React re-renders
+ * for inactive tabs so background WS/snapshot updates cost 0 work on hidden screens and
+ * returning to any visited tab (or exiting a detail screen) takes a single frame.
+ */
+const TabKeepAliveSlot = React.memo(
+  function TabKeepAliveSlot({
+    active,
+    children,
+  }: {
+    active: boolean;
+    children: React.ReactNode;
+  }) {
+    return (
+      <View
+        style={active ? styles.tabSlotActive : styles.tabSlotHidden}
+        pointerEvents={active ? 'auto' : 'none'}
+        collapsable={false}
+        importantForAccessibility={active ? 'auto' : 'no-hide-descendants'}
+        accessibilityElementsHidden={!active}
+      >
+        {children}
+      </View>
+    );
+  },
+  (prev, next) => !prev.active && !next.active,
+);
+
+function mergeLeanCodeReviewIntoDetail(
+  prev: CodeReviewItem,
+  incoming: CodeReviewItem,
+): CodeReviewItem {
+  const incomingFindings = incoming.findings;
+  const isSlimFindings =
+    Array.isArray(incomingFindings) &&
+    incomingFindings.length > 0 &&
+    incomingFindings.every(f => !f.title && !f.detail);
+
+  let mergedFindings = incomingFindings;
+  if (isSlimFindings && Array.isArray(prev.findings) && prev.findings.length > 0) {
+    const incomingById = new Map(incomingFindings.map(f => [f.id, f]));
+    if (prev.findings.length === incomingFindings.length) {
+      mergedFindings = prev.findings.map((pf, idx) => {
+        const hit = (pf.id ? incomingById.get(pf.id) : undefined) || incomingFindings[idx];
+        if (!hit) return pf;
+        return {
+          ...pf,
+          severity: hit.severity || pf.severity,
+          included: hit.included,
+          published: hit.published,
+          isDraft: hit.isDraft,
+        };
+      });
+    } else {
+      mergedFindings = prev.findings;
+    }
+  } else if (!incomingFindings?.length && prev.findings?.length && incoming.status === prev.status) {
+    mergedFindings = prev.findings;
+  }
+
+  const preserveTruncatedSummary =
+    Boolean(prev.summary) &&
+    Boolean(incoming.summary) &&
+    incoming.summary!.endsWith('…') &&
+    prev.summary!.length > incoming.summary!.length;
+
+  return {
+    ...prev,
+    ...incoming,
+    files: incoming.files?.length ? incoming.files : prev.files,
+    history: incoming.history?.length ? incoming.history : prev.history,
+    description: incoming.description || prev.description,
+    changeBrief: incoming.changeBrief || prev.changeBrief,
+    diffPreview: incoming.diffPreview || prev.diffPreview,
+    repoPath: incoming.repoPath || prev.repoPath,
+    summary: preserveTruncatedSummary ? prev.summary : incoming.summary,
+    findings: mergedFindings,
+  };
 }
 
 function safeDecodeURIComponent(raw: string): string {
@@ -637,7 +719,37 @@ export default function App() {
   featurePrefsRef.current = featurePrefs;
 
   const [tab, setTab] = useState<RootTab>('tasks');
+  const [dockTab, setDockTab] = useState<RootTab>('tasks');
+  const [mountedTabs, setMountedTabs] = useState<Partial<Record<RootTab, boolean>>>({ tasks: true });
+  const tabRef = useRef<RootTab>('tasks');
+  tabRef.current = tab;
+  const mountedTabsRef = useRef(mountedTabs);
+  mountedTabsRef.current = mountedTabs;
   const [settingsInSubpage, setSettingsInSubpage] = useState(false);
+
+  useEffect(() => {
+    setDockTab(tab);
+    setMountedTabs(prev => (prev[tab] ? prev : { ...prev, [tab]: true }));
+  }, [tab]);
+
+  const handleSelectRootTab = useCallback((next: RootTab) => {
+    if (next !== 'settings') setSettingsInSubpage(false);
+    if (next === tabRef.current) {
+      setDockTab(next);
+      return;
+    }
+    setDockTab(next);
+    if (mountedTabsRef.current[next]) {
+      setTab(next);
+    } else {
+      React.startTransition(() => {
+        setMountedTabs(prev => (prev[next] ? prev : { ...prev, [next]: true }));
+        setTab(next);
+      });
+    }
+  }, []);
+
+  const handleOpenChat = useCallback(() => setChatOpen(true), []);
   const [pairOpen, setPairOpen] = useState(false);
   const [pairMode, setPairMode] = useState<'scan' | 'paste'>('scan');
   const [hostSheetOpen, setHostSheetOpen] = useState(false);
@@ -736,7 +848,11 @@ export default function App() {
   const tasksRefreshInFlightRef = useRef<Promise<void> | null>(null);
   const tasksRefreshPendingRef = useRef(false);
   const tasksRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const crRefreshInFlightRef = useRef<Promise<void> | null>(null);
+  const crRefreshPendingRef = useRef(false);
   const crRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autoRefreshInFlightRef = useRef<Promise<void> | null>(null);
+  const autoRefreshPendingRef = useRef(false);
   const autoRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cacheSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cacheSavePendingMapRef = useRef<Map<string, Parameters<typeof saveHostCache>[1]>>(new Map());
@@ -755,7 +871,12 @@ export default function App() {
   );
 
   const [selectedCR, setSelectedCR] = useState<CodeReviewItem | null>(null);
+  const selectedCRRef = useRef<CodeReviewItem | null>(null);
+  selectedCRRef.current = selectedCR;
+  const [loadingCRDetail, setLoadingCRDetail] = useState(false);
   const selectedCRIdRef = useRef<string | null>(null);
+  const crDetailCacheRef = useRef<Map<string, CodeReviewItem>>(new Map());
+  const crDetailReqSeqRef = useRef(0);
   const crDiffReqIdRef = useRef(0);
   const crActionInFlightRef = useRef(false);
   const [crDiffText, setCrDiffText] = useState<string | null>(null);
@@ -764,19 +885,79 @@ export default function App() {
   const [crBriefGeneratingIds, setCrBriefGeneratingIds] = useState<Record<string, boolean>>({});
   const [crLinkSavingIds, setCrLinkSavingIds] = useState<Record<string, boolean>>({});
 
+  const rememberCRDetail = useCallback((det: CodeReviewItem | null | undefined) => {
+    if (!det?.id) return;
+    const cache = crDetailCacheRef.current;
+    if (cache.has(det.id)) cache.delete(det.id);
+    cache.set(det.id, det);
+    while (cache.size > 16) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+  }, []);
+
+  const hydrateSelectedCRDetail = useCallback(
+    async (reviewId: string, opts?: { showLoading?: boolean }) => {
+      const cli = clientRef.current;
+      if (!cli || !reviewId) return;
+      const seq = ++crDetailReqSeqRef.current;
+      if (opts?.showLoading) setLoadingCRDetail(true);
+      try {
+        const res = await cli.call<{ item?: CodeReviewItem; repoPath?: string }>(
+          'mobile.getCodeReview',
+          { id: reviewId },
+        );
+        if (crDetailReqSeqRef.current !== seq || selectedCRIdRef.current !== reviewId) return;
+        if (res?.item?.id) {
+          const fullItem =
+            res.repoPath && !res.item.repoPath ? { ...res.item, repoPath: res.repoPath } : res.item;
+          rememberCRDetail(fullItem);
+          setSelectedCR(prev => (prev && prev.id === reviewId ? { ...prev, ...fullItem } : fullItem));
+          if (fullItem.diffPreview) {
+            setCrDiffText(prev => (prev === null ? fullItem.diffPreview || '' : prev));
+          }
+        }
+      } catch {
+        // Keep lean preview visible when offline or transient RPC error
+      } finally {
+        if (crDetailReqSeqRef.current === seq) setLoadingCRDetail(false);
+      }
+    },
+    [rememberCRDetail],
+  );
+
   useEffect(() => {
     selectedCRIdRef.current = selectedCR?.id || null;
   }, [selectedCR?.id]);
 
-  // Keep selectedCR live-synced whenever host pushes fresh code review updates
+  // Keep selectedCR live-synced whenever host pushes fresh lean code review list updates
+  // without clobbering hydrated detail fields (files/history/description/changeBrief/findings).
   useEffect(() => {
     const cid = selectedCRIdRef.current;
-    if (!cid) return;
+    const prev = selectedCRRef.current;
+    if (!cid || !prev || prev.id !== cid) return;
     const hit = codeReviews.find(x => x.id === cid);
-    if (hit) {
-      setSelectedCR(prev => (prev && prev.id === cid ? { ...prev, ...hit } : prev));
+    if (!hit) return;
+    const prevFindingsLen = Array.isArray(prev.findings) ? prev.findings.length : 0;
+    const hitFindingsLen = Array.isArray(hit.findings) ? hit.findings.length : 0;
+    const changed =
+      hit.updatedAt !== prev.updatedAt ||
+      hit.status !== prev.status ||
+      hit.lastReviewedAt !== prev.lastReviewedAt ||
+      hit.stage !== prev.stage ||
+      hit.progressText !== prev.progressText ||
+      hitFindingsLen !== prevFindingsLen;
+    if (!changed) return;
+    const shouldHydrateFull =
+      hit.updatedAt !== prev.updatedAt ||
+      hit.status !== prev.status ||
+      hit.lastReviewedAt !== prev.lastReviewedAt;
+    setSelectedCR(cur => (cur && cur.id === cid ? mergeLeanCodeReviewIntoDetail(cur, hit) : cur));
+    if (shouldHydrateFull && connStateRef.current === 'connected') {
+      void hydrateSelectedCRDetail(cid);
     }
-  }, [codeReviews]);
+  }, [codeReviews, hydrateSelectedCRDetail]);
 
   // Astrolabe Cold-Start Boot Splash state: stays up until local hydration + initial host sync finish
   const [bootVisible, setBootVisible] = useState(true);
@@ -790,27 +971,32 @@ export default function App() {
     setBootReady(true);
   }, []);
 
-  // Subtle screen transition animation for tab switches & detail navigation
+  // Subtle slide-in transition for detail views only (root tab switches are instant 1-frame flips)
   const screenFade = useRef(new Animated.Value(1)).current;
   const screenShift = useRef(new Animated.Value(0)).current;
   useEffect(() => {
-    screenFade.setValue(0.86);
-    screenShift.setValue(selectedTask || selectedCR ? 14 : 6);
+    if (!selectedTask && !selectedCR) {
+      screenFade.setValue(1);
+      screenShift.setValue(0);
+      return;
+    }
+    screenFade.setValue(0.9);
+    screenShift.setValue(12);
     Animated.parallel([
       Animated.timing(screenFade, {
         toValue: 1,
-        duration: 180,
+        duration: 165,
         easing: Easing.out(Easing.cubic),
         useNativeDriver: true,
       }),
       Animated.spring(screenShift, {
         toValue: 0,
         useNativeDriver: true,
-        speed: 36,
-        bounciness: 3,
+        speed: 38,
+        bounciness: 2,
       }),
     ]).start();
-  }, [tab, selectedTask?.id, selectedCR?.id]);
+  }, [selectedTask?.id, selectedCR?.id]);
 
   const clientRef = useRef<ConnectClient | null>(null);
   const alertDedupRef = useRef(createAlertDeduplicator());
@@ -832,6 +1018,32 @@ export default function App() {
           j.status === 'ready',
       ),
     [splitJobs],
+  );
+  const codeReviewBadgeActive = useMemo(
+    () =>
+      codeReviews.some(
+        x =>
+          x.status === 'awaiting_confirm' ||
+          x.status === 'draft_saved' ||
+          x.status === 'failed',
+      ),
+    [codeReviews],
+  );
+  const automationDingTalkSuggestions = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          [
+            ...(bootstrap?.dingTalkWatchGroups || []),
+            ...automations.flatMap(r =>
+              (r.callbacks || [])
+                .filter(c => c.kind === 'dingtalk' && c.dingTalkTarget)
+                .map(c => c.dingTalkTarget!.trim()),
+            ),
+          ].filter(Boolean),
+        ),
+      ),
+    [bootstrap?.dingTalkWatchGroups, automations],
   );
 
   useEffect(() => {
@@ -1211,7 +1423,10 @@ export default function App() {
       cacheSavePendingMapRef.current.set(hostId, prevPatch ? { ...prevPatch, ...data } : { ...data });
       if (cacheSaveTimerRef.current) clearTimeout(cacheSaveTimerRef.current);
       cacheSaveTimerRef.current = setTimeout(() => {
-        flushPendingHostCaches();
+        cacheSaveTimerRef.current = null;
+        InteractionManager.runAfterInteractions(() => {
+          flushPendingHostCaches();
+        });
       }, 1500);
     },
     [flushPendingHostCaches],
@@ -1341,7 +1556,7 @@ export default function App() {
           setTasks(taskRes.tasks || []);
           let crList: CodeReviewItem[] = [];
           if (bs.codeReviewEnabled) {
-            const crRes = await client.call<{ items: CodeReviewItem[] }>('mobile.listCodeReviews', {});
+            const crRes = await client.call<{ items: CodeReviewItem[] }>('mobile.listCodeReviews', { lean: true });
             crList = crRes.items || [];
             setCodeReviews(crList);
           }
@@ -1465,58 +1680,123 @@ export default function App() {
     [refreshTasksFromHost],
   );
 
+  const refreshCodeReviewsFromHost = useCallback(
+    async (client: ConnectClient, hostId: string) => {
+      if (crRefreshInFlightRef.current) {
+        crRefreshPendingRef.current = true;
+        return crRefreshInFlightRef.current;
+      }
+      if (bootstrapRef.current?.codeReviewEnabled === false) return;
+      const run = (async () => {
+        try {
+          const crRes = await client.call<{ items: CodeReviewItem[] }>('mobile.listCodeReviews', { lean: true });
+          if (clientRef.current !== client) return;
+          const crList = crRes.items || [];
+          setCodeReviews(crList);
+          scheduleSaveHostCache(hostId, { codeReviews: crList });
+        } catch {
+          // Keep current list intact on transient error
+        } finally {
+          crRefreshInFlightRef.current = null;
+          if (crRefreshPendingRef.current) {
+            crRefreshPendingRef.current = false;
+            if (clientRef.current === client) {
+              if (crRefreshTimerRef.current) clearTimeout(crRefreshTimerRef.current);
+              crRefreshTimerRef.current = setTimeout(() => {
+                crRefreshTimerRef.current = null;
+                if (clientRef.current === client) {
+                  void refreshCodeReviewsFromHost(client, hostId);
+                }
+              }, 700);
+            }
+          }
+        }
+      })();
+      crRefreshInFlightRef.current = run;
+      return run;
+    },
+    [scheduleSaveHostCache],
+  );
+
   const scheduleRefreshCodeReviewsFromHost = useCallback(
-    (client: ConnectClient, hostId: string, delayMs = 450) => {
+    (client: ConnectClient, hostId: string, delayMs = 900) => {
+      if (crRefreshInFlightRef.current) {
+        crRefreshPendingRef.current = true;
+        return;
+      }
       if (crRefreshTimerRef.current) clearTimeout(crRefreshTimerRef.current);
       crRefreshTimerRef.current = setTimeout(() => {
         crRefreshTimerRef.current = null;
         if (clientRef.current !== client) return;
-        if (bootstrapRef.current?.codeReviewEnabled === false) return;
-        void client
-          .call<{ items: CodeReviewItem[] }>('mobile.listCodeReviews', {})
-          .then(crRes => {
-            if (clientRef.current !== client) return;
-            const crList = crRes.items || [];
-            setCodeReviews(crList);
-            scheduleSaveHostCache(hostId, { codeReviews: crList });
-          })
-          .catch(() => {});
+        void refreshCodeReviewsFromHost(client, hostId);
       }, delayMs);
+    },
+    [refreshCodeReviewsFromHost],
+  );
+
+  const refreshAutomationsListFromHost = useCallback(
+    async (client: ConnectClient, hostId: string) => {
+      if (autoRefreshInFlightRef.current) {
+        autoRefreshPendingRef.current = true;
+        return autoRefreshInFlightRef.current;
+      }
+      const run = (async () => {
+        try {
+          const [rulesRes, runsRes] = await Promise.all([
+            client.call<AutomationRule[]>('mobile.listAutomations', {}),
+            client.call<AutomationRun[]>(
+              'mobile.listAutomationRuns',
+              buildAutomationRpcPayload('mobile.listAutomationRuns', { limit: 80 }),
+            ),
+          ]);
+          if (clientRef.current !== client) return;
+          const nextRules = Array.isArray(rulesRes) ? rulesRes : [];
+          const nextRuns = Array.isArray(runsRes) ? runsRes : [];
+          setAutomations(nextRules);
+          setAutomationRuns(nextRuns);
+          setAutomationsUnsupported(false);
+          scheduleSaveHostCache(hostId, { automations: nextRules, automationRuns: nextRuns });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (/forbidden_rpc|未向移动端开放|未授权/i.test(msg)) {
+            setAutomationsUnsupported(true);
+          }
+        } finally {
+          autoRefreshInFlightRef.current = null;
+          if (autoRefreshPendingRef.current) {
+            autoRefreshPendingRef.current = false;
+            if (clientRef.current === client) {
+              if (autoRefreshTimerRef.current) clearTimeout(autoRefreshTimerRef.current);
+              autoRefreshTimerRef.current = setTimeout(() => {
+                autoRefreshTimerRef.current = null;
+                if (clientRef.current === client) {
+                  void refreshAutomationsListFromHost(client, hostId);
+                }
+              }, 600);
+            }
+          }
+        }
+      })();
+      autoRefreshInFlightRef.current = run;
+      return run;
     },
     [scheduleSaveHostCache],
   );
 
   const scheduleRefreshAutomationsFromHost = useCallback(
-    (client: ConnectClient, hostId: string, delayMs = 450) => {
+    (client: ConnectClient, hostId: string, delayMs = 650) => {
+      if (autoRefreshInFlightRef.current) {
+        autoRefreshPendingRef.current = true;
+        return;
+      }
       if (autoRefreshTimerRef.current) clearTimeout(autoRefreshTimerRef.current);
       autoRefreshTimerRef.current = setTimeout(() => {
         autoRefreshTimerRef.current = null;
         if (clientRef.current !== client) return;
-        void Promise.all([
-          client.call<AutomationRule[]>('mobile.listAutomations', {}),
-          client.call<AutomationRun[]>(
-            'mobile.listAutomationRuns',
-            buildAutomationRpcPayload('mobile.listAutomationRuns', { limit: 80 }),
-          ),
-        ])
-          .then(([rulesRes, runsRes]) => {
-            if (clientRef.current !== client) return;
-            const nextRules = Array.isArray(rulesRes) ? rulesRes : [];
-            const nextRuns = Array.isArray(runsRes) ? runsRes : [];
-            setAutomations(nextRules);
-            setAutomationRuns(nextRuns);
-            setAutomationsUnsupported(false);
-            scheduleSaveHostCache(hostId, { automations: nextRules, automationRuns: nextRuns });
-          })
-          .catch(err => {
-            const msg = err instanceof Error ? err.message : String(err);
-            if (/forbidden_rpc|未向移动端开放|未授权/i.test(msg)) {
-              setAutomationsUnsupported(true);
-            }
-          });
+        void refreshAutomationsListFromHost(client, hostId);
       }, delayMs);
     },
-    [scheduleSaveHostCache],
+    [refreshAutomationsListFromHost],
   );
 
   // Connect / reconnect when activeHost or identity changes
@@ -1529,6 +1809,7 @@ export default function App() {
 
     let cancelled = false;
     setAutomationsUnsupported(false);
+    crDetailCacheRef.current.clear();
     if (coldStartHydratedHostRef.current === activeHost.hostId) {
       coldStartHydratedHostRef.current = '';
     } else {
@@ -1675,9 +1956,13 @@ export default function App() {
               scheduleDetailRefresh(selectedTaskIdRef.current);
             }
           } else if (ev.event === 'codereview:changed') {
-            scheduleRefreshCodeReviewsFromHost(client, activeHost.hostId, 450);
+            scheduleRefreshCodeReviewsFromHost(
+              client,
+              activeHost.hostId,
+              selectedCRIdRef.current || tabRef.current === 'codereview' ? 500 : 1200,
+            );
           } else if (ev.event === 'automation:changed') {
-            scheduleRefreshAutomationsFromHost(client, activeHost.hostId, 450);
+            scheduleRefreshAutomationsFromHost(client, activeHost.hostId, 650);
           } else {
             scheduleRefreshTasksFromHost(client, activeHost.hostId, 450);
             if (selectedTaskIdRef.current) {
@@ -1987,6 +2272,9 @@ export default function App() {
       .connect()
       .then(async () => {
         if (cancelled) return;
+        // Mark this host/space connected-drain key before draining so the `[conn.state]` effect
+        // does not trigger a duplicate back-to-back drain + 7-RPC full refresh storm on cold start.
+        lastConnectedDrainKeyRef.current = `${activeHost.hostId}|${activeHost.spaceId || ''}`;
         setOfflineMailboxMode(false);
         if (!bootDoneRef.current) setBootStatus('正在同步工位与最新任务…');
         // Drain any offline widget completions / quick-adds & pendingOutbox BEFORE fetching fresh tasks so state never reverts.
@@ -2220,19 +2508,28 @@ export default function App() {
     [callSpaceRouted, resolveTaskById],
   );
 
-  // Keep Android home screen widget synchronized (debounced 250ms to coalesce rapid mutations)
+  // Keep Android home screen widget synchronized (debounced & deferred after UI interactions)
   useEffect(() => {
     if (!tasksHydratedRef.current && tasks.length === 0) return;
+    let cancelled = false;
+    let interactionHandle: ReturnType<typeof InteractionManager.runAfterInteractions> | null = null;
     const t = setTimeout(() => {
-      void syncTasksToHomeWidget(tasks, bootstrap?.stations, {
-        online: conn.state === 'connected',
-        callPreviewRpc,
-        holidays: bootstrap?.calendarHolidays || getDynamicStatutoryDays(),
-        peers: bootstrap?.syncSpace?.peers,
-        memberAliases: bootstrap?.syncSpace?.memberAliases || bootstrap?.memberAliases,
+      interactionHandle = InteractionManager.runAfterInteractions(() => {
+        if (cancelled) return;
+        void syncTasksToHomeWidget(tasks, bootstrap?.stations, {
+          online: conn.state === 'connected',
+          callPreviewRpc,
+          holidays: bootstrap?.calendarHolidays || getDynamicStatutoryDays(),
+          peers: bootstrap?.syncSpace?.peers,
+          memberAliases: bootstrap?.syncSpace?.memberAliases || bootstrap?.memberAliases,
+        });
       });
-    }, 250);
-    return () => clearTimeout(t);
+    }, 650);
+    return () => {
+      cancelled = true;
+      clearTimeout(t);
+      interactionHandle?.cancel?.();
+    };
   }, [
     tasks,
     bootstrap?.stations,
@@ -4341,11 +4638,15 @@ export default function App() {
           findings,
           commentFormat: opts?.commentFormat || 'inline_and_summary',
           asDraft: Boolean(opts?.asDraft),
+          lean: true,
         },
         { idempotent: true },
       );
       if (res?.items) setCodeReviews(res.items);
-      if (res?.item) setSelectedCR(res.item);
+      if (res?.item) {
+        rememberCRDetail(res.item);
+        setSelectedCR(res.item);
+      }
       return true;
     } catch (e) {
       Alert.alert('提交评审失败', e instanceof Error ? e.message : String(e));
@@ -4890,13 +5191,44 @@ export default function App() {
   ]);
 
   const handleCloseCRDetail = useCallback(() => {
+    crDetailReqSeqRef.current += 1;
     crDiffReqIdRef.current += 1;
     selectedCRIdRef.current = null;
     setSelectedCR(null);
+    setLoadingCRDetail(false);
     setCrDiffText(null);
     setCrDiffError('');
     setLoadingCRDiff(false);
   }, []);
+
+  const handleSelectCR = useCallback(
+    (it: CodeReviewItem) => {
+      crDiffReqIdRef.current += 1;
+      selectedCRIdRef.current = it.id;
+      const cached = crDetailCacheRef.current.get(it.id);
+      const initial = cached ? mergeLeanCodeReviewIntoDetail(cached, it) : it;
+      const needsHydrate = Boolean(
+        connStateRef.current === 'connected' &&
+          (!cached ||
+            cached.updatedAt !== it.updatedAt ||
+            cached.status !== it.status ||
+            (!initial.files?.length && (initial.changedFiles || 0) > 0) ||
+            !initial.changeBrief),
+      );
+      setCrDiffText(initial.diffPreview || null);
+      setCrDiffError('');
+      setLoadingCRDiff(false);
+      setSelectedCR(initial);
+      if (needsHydrate) {
+        void hydrateSelectedCRDetail(it.id, { showLoading: !cached });
+      } else {
+        setLoadingCRDetail(false);
+      }
+    },
+    [hydrateSelectedCRDetail],
+  );
+
+  const hasDetailOverlay = Boolean(selectedTask || selectedCR);
 
   return (
     <SafeAreaProvider>
@@ -4931,15 +5263,17 @@ export default function App() {
                 setPairOpen(true);
               }}
             />
-          ) : selectedTask ? (
-          <Animated.View
-            style={[
-              styles.content,
-              { opacity: screenFade, transform: [{ translateX: screenShift }] },
-            ]}
-          >
-          <DetailErrorBoundary resetKey={`task:${selectedTask.id}`} theme={theme} onBack={handleCloseTaskDetail}>
-          <TaskDetailScreen
+          ) : (
+            <>
+              {selectedTask && (
+                <Animated.View
+                  style={[
+                    styles.content,
+                    { opacity: screenFade, transform: [{ translateX: screenShift }] },
+                  ]}
+                >
+                <DetailErrorBoundary resetKey={`task:${selectedTask.id}`} theme={theme} onBack={handleCloseTaskDetail}>
+                <TaskDetailScreen
             key={selectedTask.id}
             theme={theme}
             task={selectedTask}
@@ -5215,7 +5549,9 @@ export default function App() {
           />
           </DetailErrorBoundary>
           </Animated.View>
-        ) : selectedCR ? (
+              )}
+
+              {!selectedTask && selectedCR && (
           <Animated.View
             style={[
               styles.content,
@@ -5235,6 +5571,7 @@ export default function App() {
             diffText={crDiffText}
             diffError={crDiffError}
             loadingDiff={loadingCRDiff}
+            loadingDetail={loadingCRDetail}
             submitting={busy}
             generatingBrief={Boolean(crBriefGeneratingIds[selectedCR.id])}
             linkSaving={Boolean(crLinkSavingIds[selectedCR.id])}
@@ -5254,13 +5591,20 @@ export default function App() {
               try {
                 const res = await clientRef.current.call<{ item?: CodeReviewItem; items?: CodeReviewItem[] }>(
                   'mobile.linkCodeReviewTask',
-                  { id: reviewId, taskId, workitemSerial },
+                  { id: reviewId, taskId, workitemSerial, lean: true },
                   { timeoutMs: 25_000 },
                 );
                 if (Array.isArray(res?.items)) setCodeReviews(res.items);
                 const next = res?.item || res?.items?.find(x => x.id === reviewId) || null;
+                if (res?.item) rememberCRDetail(res.item);
                 if (next && selectedCRIdRef.current === reviewId) {
-                  setSelectedCR(prev => (prev && prev.id === reviewId ? { ...prev, ...next } : prev));
+                  setSelectedCR(prev =>
+                    prev && prev.id === reviewId
+                      ? res?.item
+                        ? { ...prev, ...res.item }
+                        : mergeLeanCodeReviewIntoDetail(prev, next)
+                      : prev,
+                  );
                 }
                 return next;
               } catch (e) {
@@ -5281,13 +5625,20 @@ export default function App() {
               try {
                 const res = await clientRef.current.call<{ item?: CodeReviewItem; items?: CodeReviewItem[] }>(
                   'mobile.generateCodeReviewBrief',
-                  { id: reviewId },
+                  { id: reviewId, lean: true },
                   { timeoutMs: 135_000 },
                 );
                 if (Array.isArray(res?.items)) setCodeReviews(res.items);
                 const next = res?.item || res?.items?.find(x => x.id === reviewId);
+                if (res?.item) rememberCRDetail(res.item);
                 if (next && selectedCRIdRef.current === reviewId) {
-                  setSelectedCR(prev => (prev && prev.id === reviewId ? { ...prev, ...next } : prev));
+                  setSelectedCR(prev =>
+                    prev && prev.id === reviewId
+                      ? res?.item
+                        ? { ...prev, ...res.item }
+                        : mergeLeanCodeReviewIntoDetail(prev, next)
+                      : prev,
+                  );
                 }
               } catch (e) {
                 Alert.alert('生成改动解读失败', e instanceof Error ? e.message : String(e));
@@ -5317,6 +5668,7 @@ export default function App() {
                 if (res?.item) {
                   const nextItem =
                     res.repoPath && !res.item.repoPath ? { ...res.item, repoPath: res.repoPath } : res.item;
+                  rememberCRDetail(nextItem);
                   setSelectedCR(prev => (prev && prev.id === targetId ? { ...prev, ...nextItem } : prev));
                 }
                 setCrDiffText(res?.item?.diffPreview || '');
@@ -5351,7 +5703,7 @@ export default function App() {
               try {
                 const res = await clientRef.current.call<{ items?: CodeReviewItem[]; item?: CodeReviewItem }>(
                   'mobile.rerunCodeReview',
-                  { id: targetId, extraInstruction: (extraInstruction || '').trim() },
+                  { id: targetId, extraInstruction: (extraInstruction || '').trim(), lean: true },
                   { idempotent: true },
                 );
                 if (res?.items) setCodeReviews(res.items);
@@ -5372,7 +5724,7 @@ export default function App() {
               try {
                 const res = await clientRef.current.call<{ items?: CodeReviewItem[]; item?: CodeReviewItem }>(
                   'mobile.stopCodeReview',
-                  { id: targetId },
+                  { id: targetId, lean: true },
                   { idempotent: true },
                 );
                 if (res?.items) setCodeReviews(res.items);
@@ -5393,7 +5745,7 @@ export default function App() {
               try {
                 const res = await clientRef.current.call<{ items?: CodeReviewItem[] }>(
                   'mobile.dismissCodeReview',
-                  { id: targetId },
+                  { id: targetId, lean: true },
                   { idempotent: true },
                 );
                 if (res?.items) setCodeReviews(res.items);
@@ -5413,7 +5765,7 @@ export default function App() {
               try {
                 const res = await clientRef.current.call<{ items?: CodeReviewItem[] }>(
                   'mobile.deleteCodeReview',
-                  { id: targetId },
+                  { id: targetId, lean: true },
                   { idempotent: true },
                 );
                 if (res?.items) setCodeReviews(res.items);
@@ -5429,17 +5781,15 @@ export default function App() {
           />
           </DetailErrorBoundary>
           </Animated.View>
-        ) : (
-          <>
-            <Animated.View
-              style={[
-                styles.content,
-                { opacity: screenFade, transform: [{ translateY: screenShift }] },
-              ]}
-            >
-              {tab === 'tasks' && (
-                <TasksScreen
-                  theme={theme}
+              )}
+
+              <TabKeepAliveSlot active={!hasDetailOverlay}>
+                <View style={styles.content}>
+                  {(mountedTabs.tasks || tab === 'tasks') && (
+                    <TabKeepAliveSlot active={!hasDetailOverlay && tab === 'tasks'}>
+                      <TasksScreen
+                        active={!hasDetailOverlay && tab === 'tasks'}
+                        theme={theme}
                   host={activeHost}
                   spaceHosts={hosts}
                   syncSpace={bootstrap?.syncSpace || null}
@@ -5468,11 +5818,14 @@ export default function App() {
                   onQuickToggleStar={handleQuickToggleStar}
                   onQuickReopenTask={handleQuickReopenTask}
                   onReconnect={handleManualReconnect}
-                />
-              )}
+                      />
+                    </TabKeepAliveSlot>
+                  )}
 
-              {tab === 'split' && showSplitTab && (
-                <SplitWorkbenchScreen
+                  {showSplitTab && (mountedTabs.split || tab === 'split') && (
+                    <TabKeepAliveSlot active={!hasDetailOverlay && tab === 'split'}>
+                      <SplitWorkbenchScreen
+                        active={!hasDetailOverlay && tab === 'split'}
                   theme={theme}
                   tasks={tasks}
                   splitJobs={splitJobs}
@@ -5582,29 +5935,22 @@ export default function App() {
                     );
                     if (res && 'jobs' in res) applySplitJobs(Array.isArray(res.jobs) ? res.jobs : []);
                   }}
-                />
-              )}
-
-              {tab === 'automations' && (
-                <AutomationsScreen
-                  theme={theme}
-                  rules={automations}
-                  runs={automationRuns}
-                  templates={automationTemplates}
-                  stations={bootstrap?.stations || EMPTY_STATIONS}
-                  repos={bootstrap?.repos || EMPTY_REPOS}
-                  spacePeers={bootstrap?.syncSpace?.peers || EMPTY_PEERS}
-                  memberAliases={bootstrap?.syncSpace?.memberAliases || bootstrap?.memberAliases || null}
-                  dingTalkSuggestions={Array.from(
-                    new Set([
-                      ...(bootstrap?.dingTalkWatchGroups || []),
-                      ...automations.flatMap(r =>
-                        (r.callbacks || [])
-                          .filter(c => c.kind === 'dingtalk' && c.dingTalkTarget)
-                          .map(c => c.dingTalkTarget!.trim()),
-                      ),
-                    ].filter(Boolean)),
+                      />
+                    </TabKeepAliveSlot>
                   )}
+
+                  {(mountedTabs.automations || tab === 'automations') && (
+                    <TabKeepAliveSlot active={!hasDetailOverlay && tab === 'automations'}>
+                      <AutomationsScreen
+                        theme={theme}
+                        rules={automations}
+                        runs={automationRuns}
+                        templates={automationTemplates}
+                        stations={bootstrap?.stations || EMPTY_STATIONS}
+                        repos={bootstrap?.repos || EMPTY_REPOS}
+                        spacePeers={bootstrap?.syncSpace?.peers || EMPTY_PEERS}
+                        memberAliases={bootstrap?.syncSpace?.memberAliases || bootstrap?.memberAliases || null}
+                        dingTalkSuggestions={automationDingTalkSuggestions}
                   online={conn.state === 'connected'}
                   refreshing={refreshing}
                   unsupportedByHost={automationsUnsupported}
@@ -5710,60 +6056,63 @@ export default function App() {
                   onJumpToTask={targetTaskId => {
                     void openTaskById(targetTaskId);
                   }}
-                />
-              )}
+                      />
+                    </TabKeepAliveSlot>
+                  )}
 
-              {tab === 'codereview' && showCodeReviewTab && (
-                <CodeReviewScreen
-                  theme={theme}
-                  items={codeReviews}
-                  repos={bootstrap?.repos || EMPTY_REPOS}
-                  activeHostId={activeHost?.hostId || ''}
-                  syncSpace={bootstrap?.syncSpace || null}
-                  memberAliases={bootstrap?.syncSpace?.memberAliases || bootstrap?.memberAliases || null}
-                  online={conn.state === 'connected'}
-                  refreshing={refreshing}
-                  onSync={async () => {
-                    if (!clientRef.current || connStateRef.current !== 'connected') return;
-                    setRefreshing(true);
-                    try {
-                      const res = await clientRef.current.call<{ items?: CodeReviewItem[] }>('mobile.syncCodeReviews', {});
-                      if (res?.items) setCodeReviews(res.items);
-                    } catch (e) {
-                      Alert.alert('同步 MR 失败', e instanceof Error ? e.message : String(e));
-                    } finally {
-                      setRefreshing(false);
-                    }
-                  }}
-                  onTriggerManual={async input => {
-                    if (!clientRef.current) throw new Error('未连接到桌面端');
-                    const res = await clientRef.current.call<{ items?: CodeReviewItem[]; item?: CodeReviewItem }>(
-                      'mobile.triggerCodeReview',
-                      { input },
-                      { idempotent: true },
-                    );
-                    if (res?.items) setCodeReviews(res.items);
-                    if (res?.item) {
-                      selectedCRIdRef.current = res.item.id;
-                      setCrDiffText(null);
-                      setCrDiffError('');
-                      setSelectedCR(res.item);
-                    }
-                  }}
-                  onSelect={it => {
-                    crDiffReqIdRef.current += 1;
-                    selectedCRIdRef.current = it.id;
-                    setCrDiffText(null);
-                    setCrDiffError('');
-                    setLoadingCRDiff(false);
-                    setSelectedCR(it);
-                  }}
-                />
-              )}
+                  {showCodeReviewTab && (mountedTabs.codereview || tab === 'codereview') && (
+                    <TabKeepAliveSlot active={!hasDetailOverlay && tab === 'codereview'}>
+                      <CodeReviewScreen
+                        theme={theme}
+                        items={codeReviews}
+                        repos={bootstrap?.repos || EMPTY_REPOS}
+                        activeHostId={activeHost?.hostId || ''}
+                        syncSpace={bootstrap?.syncSpace || null}
+                        memberAliases={bootstrap?.syncSpace?.memberAliases || bootstrap?.memberAliases || null}
+                        online={conn.state === 'connected'}
+                        refreshing={refreshing}
+                        onSync={async () => {
+                          if (!clientRef.current || connStateRef.current !== 'connected') return;
+                          setRefreshing(true);
+                          try {
+                            const res = await clientRef.current.call<{ items?: CodeReviewItem[] }>(
+                              'mobile.syncCodeReviews',
+                              { lean: true },
+                            );
+                            if (res?.items) setCodeReviews(res.items);
+                          } catch (e) {
+                            Alert.alert('同步 MR 失败', e instanceof Error ? e.message : String(e));
+                          } finally {
+                            setRefreshing(false);
+                          }
+                        }}
+                        onTriggerManual={async input => {
+                          if (!clientRef.current) throw new Error('未连接到桌面端');
+                          const res = await clientRef.current.call<{ items?: CodeReviewItem[]; item?: CodeReviewItem }>(
+                            'mobile.triggerCodeReview',
+                            { input, lean: true },
+                            { idempotent: true },
+                          );
+                          if (res?.items) setCodeReviews(res.items);
+                          if (res?.item) {
+                            rememberCRDetail(res.item);
+                            selectedCRIdRef.current = res.item.id;
+                            setCrDiffText(res.item.diffPreview || null);
+                            setCrDiffError('');
+                            setLoadingCRDetail(false);
+                            setSelectedCR(res.item);
+                          }
+                        }}
+                        onSelect={handleSelectCR}
+                      />
+                    </TabKeepAliveSlot>
+                  )}
 
-              {tab === 'settings' && (
-                <SettingsScreen
-                  theme={theme}
+                  {(mountedTabs.settings || tab === 'settings') && (
+                    <TabKeepAliveSlot active={!hasDetailOverlay && tab === 'settings'}>
+                      <SettingsScreen
+                        active={!hasDetailOverlay && tab === 'settings'}
+                        theme={theme}
                   themePref={themePref}
                   typography={typography}
                   featurePrefs={featurePrefs}
@@ -5946,29 +6295,28 @@ export default function App() {
                   }}
                   onReconnect={handleManualReconnect}
                   onSubpageChange={setSettingsInSubpage}
-                />
-              )}
-            </Animated.View>
+                      />
+                    </TabKeepAliveSlot>
+                  )}
+                </View>
 
-            {/* Safe-area-aware bottom fade scrim & floating Liquid Glass tab capsule + inline AI Chat button */}
-            {!(tab === 'settings' && settingsInSubpage) && (
-              <FloatingTabDock
-                theme={theme}
-                tab={tab}
-                showSplitTab={showSplitTab}
-                splitBadgeActive={splitBadgeActive}
-                showCodeReviewTab={showCodeReviewTab}
-                codeReviewBadgeActive={codeReviews.some(x => x.status === 'awaiting_confirm' || x.status === 'draft_saved' || x.status === 'failed')}
-                hasUpdate={Boolean(updateInfo?.hasUpdate)}
-                onSelectTab={next => {
-                  if (next !== 'settings') setSettingsInSubpage(false);
-                  setTab(next);
-                }}
-                onOpenChat={() => setChatOpen(true)}
-              />
-            )}
-          </>
-        )}
+                {/* Safe-area-aware bottom fade scrim & floating Liquid Glass tab capsule + inline AI Chat button */}
+                {!(dockTab === 'settings' && settingsInSubpage) && (
+                  <FloatingTabDock
+                    theme={theme}
+                    tab={dockTab}
+                    showSplitTab={showSplitTab}
+                    splitBadgeActive={splitBadgeActive}
+                    showCodeReviewTab={showCodeReviewTab}
+                    codeReviewBadgeActive={codeReviewBadgeActive}
+                    hasUpdate={Boolean(updateInfo?.hasUpdate)}
+                    onSelectTab={handleSelectRootTab}
+                    onOpenChat={handleOpenChat}
+                  />
+                )}
+              </TabKeepAliveSlot>
+            </>
+          )}
 
         {hostSheetOpen && (
         <HostSwitcherSheet
@@ -6347,6 +6695,8 @@ export default function App() {
 const styles = StyleSheet.create({
   safe: { flex: 1 },
   content: { flex: 1 },
+  tabSlotActive: { flex: 1 },
+  tabSlotHidden: { flex: 1, display: 'none' },
   tabDockFade: {
     position: 'absolute',
     left: 0,

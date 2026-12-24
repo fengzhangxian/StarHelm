@@ -470,6 +470,7 @@ func (s *Scheduler) Bootstrap(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	go s.pruneNoisySuggestedLinkedContexts(context.Background())
 	if len(cfg.Repos) == 0 {
 		var discovered []domain.RepoEntry
 		if home, hErr := os.UserHomeDir(); hErr == nil && home != "" {
