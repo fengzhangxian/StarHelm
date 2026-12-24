@@ -1271,6 +1271,142 @@ func IsSelfReviewCue(raw string) bool {
 	return false
 }
 
+var (
+	dtSelfTakeoverQuestionRe  = regexp.MustCompile(`(?:\?|？|吗$|是不是|要不要|需要我|用不用我)`)
+	dtSelfTakeoverNegOrDoneRe = regexp.MustCompile(`(?:我不|不用我|别让我|不是我|没法|改不了|修不了|处理不了|弄不了|开不了|加不了|做不了|搞不了|没时间|没空|先不|暂不|不改了|不处理|先忙|别的|另一个|其他事|其他问题|改好了|改完了|修好了|修完了|处理好了|处理完了|弄好了|弄完了|开好了|开完了|加好了|加上了|配好了|发好了|发完了|部署好了|重启好了|调好了|搞定了|解决了|已经改|已经修|已经处理|已经开|已经加|已经配|已经发|已经弄|刚改|刚修|刚处理|刚开|刚加|刚弄|已改|已修|已处理|已开|已加|已配|已部署|已重启|已解决|(?:改|修|修复|处理|弄|搞|开|开通|加|添加|配|配置|调|调整|部署|发版|发布|重启|查|排查|解决|跟进|做|补|删|清理|同步)了)`)
+	dtSelfTakeoverCommitRe    = regexp.MustCompile(`(?:我(?:来|给你|帮你|替你|马上|立刻|现在|一会|一会儿|等下|等会|稍后|晚点|回头|先|这就)?(?:去|再|先)?(?:改|修|修复|处理|弄|搞|开|开通|加|添加|配|配置|调|调整|部署|发版|发布|重启|查|排查|解决|跟进|做|补|删|清理|同步|接手|接过来|安排|提单|建单|执行)|交给我|我接了|我来接|我负责|我来负责|我来盯|我来搞定|我搞定)`)
+)
+
+// IsSelfActionTakeoverCue reports whether a self-authored message explicitly commits to taking over
+// and executing an action (e.g. "我给你改吧", "我来处理", "我帮你开一下", "交给我", "我来查下"),
+// while strictly excluding bare acknowledgements, Strategy A passive review cues ("我看下"),
+// questions ("我给你改吗？"), negations ("我改不了/我不改"), and past-tense completions ("我改好了/我改了个字段").
+func IsSelfActionTakeoverCue(raw string) bool {
+	s := strings.TrimSpace(stripAtMentionsSafe(stripMediaTokensForTitle(raw)))
+	if s == "" {
+		return false
+	}
+	if len([]rune(s)) > 48 {
+		return false
+	}
+	trimmed := strings.TrimRight(s, " ~～!！.。,，、哈呀啊哦吧啦嘛咯呢")
+	trimmed = strings.TrimSpace(trimmed)
+	if trimmed == "" {
+		return false
+	}
+	if dtSelfTakeoverQuestionRe.MatchString(s) || dtSelfTakeoverNegOrDoneRe.MatchString(s) {
+		return false
+	}
+	return dtSelfTakeoverCommitRe.MatchString(trimmed)
+}
+
+func isSubstantivePeerRequest(cm DingTalkEventMeta) bool {
+	if cm.IsBot || cm.IsSelf {
+		return false
+	}
+	if isReviewablePeerShare(cm) {
+		return true
+	}
+	if isTrivialContextChatter(cm.Text) || IsTrivialDMMessage(cm.Text) {
+		return false
+	}
+	return countMeaningfulRunes(StripURLsForSemantic(cm.Text)) >= 4
+}
+
+// HasRecentPeerActionRequest checks whether a colleague posted a substantive question, problem report,
+// help request, or screenshot/file within maxAge prior to meta (default 15m), returning that colleague's
+// contiguous burst messages so Strategy B self-takeover commitments have grounded context without LLM waste.
+func HasRecentPeerActionRequest(meta DingTalkEventMeta, ctxMsgs []DingTalkEventMeta, maxAge time.Duration) (bool, []DingTalkEventMeta) {
+	if len(ctxMsgs) == 0 {
+		return false, nil
+	}
+	if maxAge <= 0 {
+		maxAge = 15 * time.Minute
+	}
+	asc := sortDingTalkMsgsAsc(ctxMsgs)
+	metaTS, hasMetaTS := ParseDingTalkTime(meta.CreatedAt)
+
+	excluded := map[string]bool{}
+	if meta.MsgID != "" {
+		excluded[meta.MsgID] = true
+	}
+	for _, mid := range meta.MergedMsgIDs {
+		if mid = strings.TrimSpace(mid); mid != "" {
+			excluded[mid] = true
+		}
+	}
+
+	trigIdx := len(asc)
+	for i, cm := range asc {
+		if cm.MsgID != "" && excluded[cm.MsgID] {
+			trigIdx = i
+			break
+		}
+	}
+
+	reqIdx := -1
+	for i := trigIdx - 1; i >= 0; i-- {
+		cm := asc[i]
+		if cm.IsBot || (cm.MsgID != "" && excluded[cm.MsgID]) {
+			continue
+		}
+		cmTS, hasCmTS := ParseDingTalkTime(cm.CreatedAt)
+		if hasMetaTS && hasCmTS {
+			diff := metaTS.Sub(cmTS)
+			if diff < -30*time.Second {
+				continue
+			}
+			if diff > maxAge {
+				break
+			}
+		}
+		if cm.IsSelf {
+			if !IsTrivialDMMessage(cm.Text) {
+				break
+			}
+			continue
+		}
+		if isSubstantivePeerRequest(cm) {
+			reqIdx = i
+			break
+		}
+	}
+	if reqIdx < 0 {
+		return false, nil
+	}
+
+	reqTS, hasReqTS := ParseDingTalkTime(asc[reqIdx].CreatedAt)
+	peerSender := asc[reqIdx].Sender
+	var burst []DingTalkEventMeta
+	for i := max(0, reqIdx-3); i < trigIdx && len(burst) < 4; i++ {
+		cm := asc[i]
+		if cm.IsBot || cm.IsSelf || (cm.MsgID != "" && excluded[cm.MsgID]) {
+			continue
+		}
+		if peerSender != "" && cm.Sender != "" && cm.Sender != peerSender {
+			continue
+		}
+		cmTS, hasCmTS := ParseDingTalkTime(cm.CreatedAt)
+		if hasMetaTS && hasCmTS && metaTS.Sub(cmTS) > maxAge {
+			continue
+		}
+		if hasReqTS && hasCmTS {
+			gap := cmTS.Sub(reqTS)
+			if gap < -5*time.Minute || gap > 5*time.Minute {
+				continue
+			}
+		}
+		if !isSubstantivePeerRequest(cm) {
+			continue
+		}
+		burst = append(burst, cm)
+	}
+	if len(burst) == 0 {
+		burst = []DingTalkEventMeta{asc[reqIdx]}
+	}
+	return true, burst
+}
+
 // isReviewablePeerShare reports whether a peer message shares a document card, file, media, link, or forwarded thread.
 func isReviewablePeerShare(cm DingTalkEventMeta) bool {
 	if cm.IsBot || cm.IsSelf {
@@ -1382,7 +1518,7 @@ func shouldKeepSelfReply(meta DingTalkEventMeta, inActiveTodo bool) bool {
 	if clean == "" {
 		return false
 	}
-	if IsSelfReviewCue(clean) {
+	if IsSelfReviewCue(clean) || IsSelfActionTakeoverCue(clean) {
 		return true
 	}
 	if dtSelfTrivialMsgs[clean] && !meta.IsReply {
@@ -1438,15 +1574,17 @@ func ShouldAcceptDingTalkEventWithOptions(kind string, meta DingTalkEventMeta, c
 	}
 
 	// Self-replies in active todos are allowed 24/7 when enabled so user's late/weekend replies still log progress/closure.
-	// Strategy A: In a 1-on-1 DM, an explicit self review cue ("好，我看下", "我看下", "我确认下") is also admitted
-	// even when no active todo exists yet and the peer's document/link share arrived hours earlier; downstream triage
-	// verifies a recent peer reviewable share before invoking the AI engine.
+	// Strategy A: In a 1-on-1 DM, an explicit self review cue ("好，我看下", "我看下", "我确认下") is admitted
+	// even when no active todo exists yet and the peer's document/link share arrived hours earlier.
+	// Strategy B: In any non-ignored group or DM, an explicit self action-takeover commitment ("我给你改吧",
+	// "我来处理", "我帮你开一下", "交给我") is admitted; downstream zero-LLM gate verifies a recent peer request.
 	if kind == "self-reply" || ((kind == "direct" || kind == "group") && meta.IsSelf) {
 		if !cfg.DingTalkWatchSelfReply || ignored {
 			return "", false
 		}
 		isDMReviewCue := kind == "direct" && meta.IsSelf && IsSelfReviewCue(meta.Text)
-		if meta.CID != "" && !inActiveTodo && !recentInbound && !isDMReviewCue {
+		isSelfTakeover := meta.IsSelf && IsSelfActionTakeoverCue(meta.Text)
+		if meta.CID != "" && !inActiveTodo && !recentInbound && !isDMReviewCue && !isSelfTakeover {
 			return "", false
 		}
 		if !shouldKeepSelfReply(meta, inActiveTodo) {
@@ -1977,7 +2115,7 @@ func BuildDingTalkTriagePrompt(in DingTalkTriageInput) string {
    - **禁止由纯确认语反推建单**：像“ok / 好的 / 收到 / 嗯 / 我先看看 / 没事”这类纯回应，绝不可拿上文反推出一条新待办（仅当它明确表示某条已有未完成待办已完结时选 complete，否则一律 skip）。
    - **严格按同一具体事项合并**：只有当消息与【该会话当前未完成待办】中的某一条属于**同一个具体问题/同一个具体需求/同一个工单**的直接补充或追问时，才选 action="progress" 并填入该条 targetTaskId。同一系统/同一产品/同一模块下的**不同故障或不同需求**，必须独立建单（create）或跳过（skip），**严禁**把不相关的报错/排查/需求硬塞进另一条待办的进展！
    - 若话题与【近期已完结待办】一致且仅是收尾致谢/随口讨论，选 skip；只有对方明确提出新的后续动作或重新报障时才建新单。
-3. 本人发言（触发类型为 self-reply）：主要用于给已有未完成待办记录 progress 或 complete。本人顺口解释“我没时间/我要处理某某事/先忙别的”等推脱或闲聊，一律 skip，绝不给自己建新待办。满足以下两类场景且尚无对应未完成待办时，才可 create：① 对方刚刚明确提了需求、且本人在回复中明确承诺“我来处理/今天给/我改下”；② 私聊中对方近几小时发来了文档/简报/方案/链接/文件/截图或进展汇报，本人随后明确回复“我看下 / 好，我看下 / 我看看 / 我确认下 / 我核对下”等表示准备查阅跟进——此时应以对方发来的文档/事项为核心建单（例如“查看《XXX》并确认……”），并在 contextIndices 中选入对方对应的文档卡片与说明消息；严禁因“好的/收到/ok/嗯”等纯应答建单。
+3. 本人发言（触发类型为 self-reply）：主要用于给已有未完成待办记录 progress 或 complete。本人顺口解释“我没时间/我要处理某某事/先忙别的”等推脱或闲聊，一律 skip，绝不给自己建新待办。满足以下两类场景且尚无对应未完成待办时，才可 create：① 对方刚刚在私聊或群里提出了问题、求助或需求（即使群里未 @本人），且本人在回复中明确主动承接“我给你改吧/我来改/我来处理/我帮你开/我来修/交给我/今天给”——此时应以对方诉求为核心建单，并在 contextIndices 中选入对方对应的求助消息与截图；② 私聊中对方近几小时发来了文档/简报/方案/链接/文件/截图或进展汇报，本人随后明确回复“我看下 / 好，我看下 / 我看看 / 我确认下 / 我核对下”等表示准备查阅跟进——此时应以对方发来的文档/事项为核心建单（例如“查看《XXX》并确认……”），并在 contextIndices 中选入对方对应的文档卡片与说明消息；严禁因“好的/收到/ok/嗯”等纯应答建单。
 4. 群内 @所有人（触发类型为 at-all 或 isAtAll=true）：仅当消息明确要求全员或研发/本人执行具体行动（如填写表格、确认排期、提交周报、自查/修复问题、配合发版/升级、按截止时间反馈等）且尚未完成时建单（action="create"）；纯行政公告、放假/活动通知、纯进度播报、表扬祝贺等不需要本人动手的 @所有人 一律 skip。
 5. 群内普通消息（触发类型为 group，既非 at-me 也非 at-all）：仅当消息与【该会话当前未完成待办】中的某一条**明确是同一具体事项**时，才可更新 progress/complete。**若消息明确 @了其他人（例如 @李立龙）且没有 @本人或 @所有人，除非明确引用回复了已有待办原消息，否则无论建单还是进展都一律 skip**；普通群里未 @本人且与已有待办无关的新话题一律 skip！
 6. 跳过不建（action="skip"）：纯通报进度/知会/闲聊/情绪附和/表扬、主要 @别人处理且不需要本人动、或上下文中本人已实质答复/做完/转交他人。（注意：本人只回复“我看下/好的/收到/稍等”不算完成，仍需建单）
@@ -2211,6 +2349,31 @@ func fallbackDingTalkTriage(in DingTalkTriageInput) DingTalkTriageDecision {
 					Category:    "需求分析",
 					Priority:    3,
 					TodoSummary: "查看并核对" + truncate(topic, 48),
+				}
+			}
+		}
+		if len(in.ExistingTasks) == 0 && IsSelfActionTakeoverCue(in.Meta.Text) {
+			if okReq, burst := HasRecentPeerActionRequest(in.Meta, in.ContextMsgs, 15*time.Minute); okReq && len(burst) > 0 {
+				var topic string
+				for i := len(burst) - 1; i >= 0; i-- {
+					if t := strings.TrimSpace(stripMediaTokensForTitle(CleanDingTalkTextLinks(burst[i].Text))); t != "" {
+						firstLine := strings.TrimSpace(strings.Split(strings.ReplaceAll(t, "\r\n", "\n"), "\n")[0])
+						if firstLine != "" && !strings.HasPrefix(firstLine, "http://") && !strings.HasPrefix(firstLine, "https://") {
+							topic = firstLine
+							break
+						}
+					}
+				}
+				if topic == "" {
+					topic = fallbackStr(burst[len(burst)-1].Sender, "同事") + "在群里提出的事项"
+				}
+				return DingTalkTriageDecision{
+					Action:      "create",
+					Reason:      "对方刚提出求助且本人主动承接处理（离线兜底建单）",
+					Title:       "处理：" + truncate(topic, 24),
+					Category:    "任务",
+					Priority:    3,
+					TodoSummary: fmt.Sprintf("跟进处理%s提出的：%s（本人已回复：%s）", fallbackStr(burst[len(burst)-1].Sender, "同事"), truncate(topic, 40), truncate(clean, 16)),
 				}
 			}
 		}
@@ -2770,6 +2933,20 @@ func selectRelevantContextBurstFiltered(meta DingTalkEventMeta, ctxMsgs []DingTa
 	}
 	if meta.IsSelf && IsSelfReviewCue(meta.Text) {
 		if okShare, burst := HasRecentPeerReviewableShare(meta, ctxMsgs, 6*time.Hour); okShare && len(burst) > 0 {
+			var filtered []DingTalkEventMeta
+			for _, cm := range burst {
+				if cm.MsgID != "" && occupiedMsgIDs[cm.MsgID] {
+					continue
+				}
+				filtered = append(filtered, cm)
+			}
+			if len(filtered) > 0 {
+				return filtered
+			}
+		}
+	}
+	if meta.IsSelf && IsSelfActionTakeoverCue(meta.Text) {
+		if okReq, burst := HasRecentPeerActionRequest(meta, ctxMsgs, 15*time.Minute); okReq && len(burst) > 0 {
 			var filtered []DingTalkEventMeta
 			for _, cm := range burst {
 				if cm.MsgID != "" && occupiedMsgIDs[cm.MsgID] {

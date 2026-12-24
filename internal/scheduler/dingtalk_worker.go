@@ -3005,13 +3005,26 @@ func (w *dingTalkWorker) processEventWithAgentOutcome(ctx context.Context, kind 
 		w.persistProcessedMsgIDs(ctx, kind, allIDs...)
 	}
 
-	// Strategy A zero-LLM gate: when a self-reply review cue ("好，我看下") entered triage solely via
-	// the DM review-cue exception (no existing open task in this conversation), require an actual peer
-	// document/link/file/forwarded share within the last 6 hours; otherwise skip immediately without calling AI.
-	if kind == "self-reply" && len(existing) == 0 && sources.IsSelfReviewCue(meta.Text) {
-		if okShare, _ := sources.HasRecentPeerReviewableShare(meta, ctxMsgs, 6*time.Hour); !okShare {
-			commitDone()
-			return false, false
+	// Strategy A & B zero-LLM gates: when a self-reply entered triage with no existing open task in this
+	// conversation, require grounded peer context before invoking the AI engine:
+	// - Strategy A ("好，我看下"): peer document/link/file/forwarded share within 6h
+	// - Strategy B ("我给你改吧" / "我来处理"): substantive peer request/issue within 15m
+	if kind == "self-reply" && len(existing) == 0 {
+		isTakeover := sources.IsSelfActionTakeoverCue(meta.Text)
+		isReview := sources.IsSelfReviewCue(meta.Text)
+		if isTakeover || isReview {
+			okTakeover := false
+			if isTakeover {
+				okTakeover, _ = sources.HasRecentPeerActionRequest(meta, ctxMsgs, 15*time.Minute)
+			}
+			okReview := false
+			if !okTakeover && isReview {
+				okReview, _ = sources.HasRecentPeerReviewableShare(meta, ctxMsgs, 6*time.Hour)
+			}
+			if !okTakeover && !okReview {
+				commitDone()
+				return false, false
+			}
 		}
 	}
 

@@ -3187,3 +3187,100 @@ func TestDingTalkDMSelfReviewCueStrategyA(t *testing.T) {
 		t.Fatalf("expected formatted task body to include Owen's doc link and explanation, got:\n%s", body)
 	}
 }
+
+func TestDingTalkGroupSelfActionTakeoverStrategyB(t *testing.T) {
+	// 1. IsSelfActionTakeoverCue precision: matches explicit active takeovers, rejects acks, Strategy A review cues, questions, negations, and past-tense completions.
+	for _, pos := range []string{"我给你改吧。", "我来处理", "好，我帮你开一下", "交给我吧", "这个我来修下", "我马上查一下", "我接了", "我来部署", "我来调一下"} {
+		if !IsSelfActionTakeoverCue(pos) {
+			t.Fatalf("expected IsSelfActionTakeoverCue(%q)=true", pos)
+		}
+	}
+	for _, neg := range []string{"好", "好的", "收到", "好，我看下", "我看下", "我给你改吗？", "我不改", "我改不了", "我没时间处理", "我给你改好了", "我刚改完", "我改了个字段", "我发了个截图", "已经处理好了"} {
+		if IsSelfActionTakeoverCue(neg) {
+			t.Fatalf("expected IsSelfActionTakeoverCue(%q)=false", neg)
+		}
+	}
+
+	// 2. ShouldAcceptDingTalkEventWithOptions admits group self-takeover even without active todo or @me recentInbound,
+	// while still rejecting ignored groups and bare acks.
+	cfg := domain.AppSettings{
+		DingTalkWatchDirect:    true,
+		DingTalkWatchGroup:     true,
+		DingTalkWatchSelfReply: true,
+		DingTalkIgnoreKeywords: []string{"告警"},
+		DingTalkActiveDays:     []int{1, 2, 3, 4, 5, 6, 7},
+		DingTalkStartTime:      "00:00",
+		DingTalkEndTime:        "23:59",
+	}
+	now := time.Date(2026, 12, 24, 22, 59, 28, 0, time.Local)
+	selfTakeover := DingTalkEventMeta{
+		MsgID:     "msgOEmYgFZtHBhL85/98lyTDA==",
+		CID:       "cidm3HKTghgOXi5NoS+wl0aPQ==",
+		ConvName:  "OONA压测",
+		Sender:    "冯彰显(黄芥子)",
+		Text:      "我给你改吧。",
+		CreatedAt: "2026-12-24 22:59:28",
+		IsSelf:    true,
+	}
+	if eff, ok := ShouldAcceptDingTalkEventWithOptions("group", selfTakeover, cfg, nil, false, now, false); !ok || eff != "self-reply" {
+		t.Fatalf("expected group self-takeover admitted as self-reply, got eff=%q ok=%v", eff, ok)
+	}
+	if eff, ok := ShouldAcceptDingTalkEventWithOptions("self-reply", selfTakeover, cfg, nil, false, now, false); !ok || eff != "self-reply" {
+		t.Fatalf("expected polled self-reply takeover admitted, got eff=%q ok=%v", eff, ok)
+	}
+	ignoredGrp := selfTakeover
+	ignoredGrp.ConvName = "线上告警群"
+	if _, ok := ShouldAcceptDingTalkEventWithOptions("group", ignoredGrp, cfg, nil, false, now, false); ok {
+		t.Fatalf("expected ignored alert group self-takeover to remain blocked")
+	}
+
+	// 3. HasRecentPeerActionRequest captures Liu Kekun's 2-message burst (problem + screenshot request)
+	// and rejects when no substantive colleague request exists in the recent 15m window.
+	peer1 := DingTalkEventMeta{
+		MsgID:     "msg_lkk_1",
+		CID:       selfTakeover.CID,
+		ConvName:  "OONA压测",
+		Sender:    "刘克昆",
+		Text:      "一个服务起来的，一个服务没起来，流量打到没起来的服务，判失败了",
+		CreatedAt: "2026-12-24 22:58:10",
+	}
+	peer2 := DingTalkEventMeta{
+		MsgID:         "msgbcHf5RA8UxCGB7flmsoDVg==",
+		CID:           selfTakeover.CID,
+		ConvName:      "OONA压测",
+		Sender:        "刘克昆",
+		Text:          "谁给我一个权限，我改成一个实例[图片消息](mediaId=@lQLPJyD7mOqY7MnMq80Ch7AG1pYFtOAKMQr7wjc5HIAB)",
+		CreatedAt:     "2026-12-24 22:58:49",
+		IsFileOrMedia: true,
+	}
+	ctxMsgs := []DingTalkEventMeta{peer1, peer2, selfTakeover}
+	okReq, burst := HasRecentPeerActionRequest(selfTakeover, ctxMsgs, 15*time.Minute)
+	if !okReq || len(burst) != 2 {
+		t.Fatalf("expected 2-msg peer request burst, got ok=%v len=%d", okReq, len(burst))
+	}
+	chatter := DingTalkEventMeta{
+		MsgID:     "msg_chatter",
+		CID:       selfTakeover.CID,
+		ConvName:  "OONA压测",
+		Sender:    "刘克昆",
+		Text:      "哈哈",
+		CreatedAt: "2026-12-24 22:59:00",
+	}
+	if okChatter, _ := HasRecentPeerActionRequest(selfTakeover, []DingTalkEventMeta{chatter, selfTakeover}, 15*time.Minute); okChatter {
+		t.Fatalf("expected trivial chatter not to qualify as peer action request")
+	}
+
+	// 4. Offline fallback & context burst selection both produce a clean task carrying colleague's request & media.
+	dec := fallbackDingTalkTriage(DingTalkTriageInput{
+		EventKind:   "self-reply",
+		Meta:        selfTakeover,
+		ContextMsgs: ctxMsgs,
+	})
+	if dec.Action != "create" || !strings.Contains(dec.Title, "谁给我一个权限") {
+		t.Fatalf("expected fallback create for group self-takeover, got %+v", dec)
+	}
+	body := FormatDingTalkTaskBody(selfTakeover, dec, ctxMsgs)
+	if !strings.Contains(body, "一个服务起来的") || !strings.Contains(body, "谁给我一个权限") {
+		t.Fatalf("expected formatted task body to include colleague's context burst, got:\n%s", body)
+	}
+}
