@@ -5050,7 +5050,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     // Omit liveScreen content (and step/running-summary churn in live terminal view) from structural Focus sig
     // so streaming frames and background milestone steps patch #termScreenBody in-place without tearing down #mainStage!
     return JSON.stringify([
-      t.id, t.st, t.title, t.description, t.priority, t.due, t.startAt, t.progress,
+      t.id, t.st, t.starred ? 1 : 0, t.title, t.description, t.priority, t.due, t.startAt, t.progress,
       t.ownerHostId || '', t.ownerHostName || '', t.targetHostId || '', t.scheduledDispatch?.targetHostId || '', remoteSig,
       t.sourceStatus, t.sourceAssignee, t.sourceRequester, t.sourceChannel, t.sourceCreatedAt,
       t.sourceChanged ? 1 : 0, t.sourceUpdateMsg || '',
@@ -23697,26 +23697,27 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         const tObj = (ui.snap?.tasks || []).find(x => x.id === tid);
         const prevPin = Boolean(tObj?.pinned);
         // Optimistic instant feedback (#9)
-        if (tObj) { tObj.pinned = !prevPin; renderSidebar(); }
+        if (tObj) { tObj.pinned = !prevPin; ui.snapSeq++; renderSidebar(); }
         try {
           const res = await callBackend('togglePinTask', { taskId: tid, lean: true });
           const sv = Number(res?.stateVersion || 0);
           if (sv > (ui.appliedStateVersion || 0)) ui.appliedStateVersion = sv;
           if (res?.snapshot) setSnapshot(res.snapshot);
           const nowPinned = Boolean(res?.pinned);
-          if (tObj) { tObj.pinned = nowPinned; renderSidebar(); }
+          if (tObj) { tObj.pinned = nowPinned; ui.snapSeq++; renderSidebar(); }
           toast(nowPinned ? '已置顶到顶部' : '已取消置顶', {
             onUndo: async () => {
-              if (tObj) { tObj.pinned = !nowPinned; renderSidebar(); }
+              if (tObj) { tObj.pinned = !nowPinned; ui.snapSeq++; renderSidebar(); }
               const r2 = await callBackend('togglePinTask', { taskId: tid, lean: true });
               const sv2 = Number(r2?.stateVersion || 0);
               if (sv2 > (ui.appliedStateVersion || 0)) ui.appliedStateVersion = sv2;
               if (r2?.snapshot) setSnapshot(r2.snapshot);
+              if (tObj) { tObj.pinned = Boolean(r2?.pinned); ui.snapSeq++; renderSidebar(); }
               toast(r2?.pinned ? '已恢复置顶' : '已撤销置顶');
             }
           });
         } catch (err) {
-          if (tObj) { tObj.pinned = prevPin; renderSidebar(); }
+          if (tObj) { tObj.pinned = prevPin; ui.snapSeq++; renderSidebar(); }
           toast('置顶操作失败：' + (err?.message || err));
         }
       });
@@ -36078,8 +36079,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             ui._sbForceCollapsed?.delete('starred');
           }
           ui.batchChecked = ui.batchChecked.filter(id => !ids.includes(id));
+          ui.snapSeq++;
           renderSidebar();
-          if (ui.canvasMode === 'focus' && ids.includes(ui.selectedId)) renderFocus();
+          if (ui.canvasMode === 'focus' && ids.includes(ui.selectedId)) {
+            const selObj = (ui.snap?.tasks || []).find(x => x.id === ui.selectedId);
+            if (selObj) syncFocusStarHeader(selObj.id, Boolean(selObj.starred));
+          }
           toast(changed.length ? (targetStar ? `已批量收藏 ${changed.length} 项任务` : `已批量取消收藏 ${changed.length} 项任务`) : '批量收藏操作失败');
         });
         return;
@@ -36162,6 +36167,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       await runGuardedAction('pin:' + tid, null, async () => {
         const prevPin = Boolean(t.pinned);
         t.pinned = !prevPin;
+        ui.snapSeq++;
         renderSidebar();
         try {
           const res = await callBackend('togglePinTask', { taskId: tid, lean: true });
@@ -36170,20 +36176,26 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           if (res?.snapshot) setSnapshot(res.snapshot);
           const nowPinned = Boolean(res?.pinned);
           t.pinned = nowPinned;
+          ui.snapSeq++;
           renderSidebar();
           toast(nowPinned ? '已置顶到顶部' : '已取消置顶', {
             onUndo: async () => {
               t.pinned = !nowPinned;
+              ui.snapSeq++;
               renderSidebar();
               const r2 = await callBackend('togglePinTask', { taskId: tid, lean: true });
               const sv2 = Number(r2?.stateVersion || 0);
               if (sv2 > (ui.appliedStateVersion || 0)) ui.appliedStateVersion = sv2;
               if (r2?.snapshot) setSnapshot(r2.snapshot);
+              t.pinned = Boolean(r2?.pinned);
+              ui.snapSeq++;
+              renderSidebar();
               toast(r2?.pinned ? '已恢复置顶' : '已撤销置顶');
             }
           });
         } catch (err) {
           t.pinned = prevPin;
+          ui.snapSeq++;
           renderSidebar();
           toast('置顶失败：' + (err?.message || err));
         }
@@ -42835,6 +42847,36 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
   });
 
+  function syncFocusStarHeader(tid, isStarred) {
+    if (ui.canvasMode !== 'focus' || ui.selectedId !== tid) return;
+    const bar = $('#mainStage .session-bar');
+    if (!bar) return;
+    const wrap = bar.querySelector('.sb-title-wrap');
+    if (wrap) {
+      const existing = wrap.querySelector('.sb-star-indicator');
+      if (isStarred && !existing) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'sb-star-indicator';
+        btn.dataset.starTask = tid;
+        btn.title = '已收藏（点击取消收藏）';
+        btn.setAttribute('aria-label', '取消收藏');
+        btn.innerHTML = '<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>';
+        const anchor = wrap.querySelector('.sb-tag, .s-dot');
+        if (anchor && anchor.nextSibling) wrap.insertBefore(btn, anchor.nextSibling);
+        else wrap.prepend(btn);
+      } else if (!isStarred && existing) {
+        existing.remove();
+      }
+    }
+    const menuBtn = bar.querySelector(`#sbMoreMenu [data-star-task="${CSS.escape(tid)}"] span`);
+    if (menuBtn) menuBtn.textContent = isStarred ? '取消收藏' : '收藏任务';
+    const curObj = (ui.snap?.tasks || []).find(x => x.id === tid);
+    if (curObj) {
+      ui.lastFocusSig = `${ui.canvasMode}|${ui.rawView}|${getTaskStreamView(curObj)}|${computeSelectedTaskSig(curObj)}`;
+    }
+  }
+
   async function toggleTaskStarWithToast(tid, triggerEl) {
     if (!tid) return;
     await runGuardedAction('star:' + tid, triggerEl || null, async () => {
@@ -42848,8 +42890,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         ui._sbForceCollapsed?.delete('starred');
         if (ui.batchChecked.includes(tid)) ui.batchChecked = ui.batchChecked.filter(x => x !== tid);
       }
+      ui.snapSeq++;
       renderSidebar();
-      if (ui.canvasMode === 'focus' && ui.selectedId === tid) renderFocus();
+      syncFocusStarHeader(tid, nextStar);
       try {
         const res = await callBackend('toggleStarTask', { taskId: tid, starred: nextStar, lean: true });
         const sv = Number(res?.stateVersion || 0);
@@ -42857,9 +42900,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (res?.snapshot) setSnapshot(res.snapshot);
         const nowStarred = Boolean(res?.starred);
         const curObj = (ui.snap?.tasks || []).find(x => x.id === tid);
-        if (curObj) curObj.starred = nowStarred;
-        renderSidebar();
-        if (ui.canvasMode === 'focus' && ui.selectedId === tid) renderFocus();
+        if (curObj && Boolean(curObj.starred) !== nowStarred) {
+          curObj.starred = nowStarred;
+          ui.snapSeq++;
+          renderSidebar();
+          syncFocusStarHeader(tid, nowStarred);
+        }
         toast(nowStarred ? '已加入「收藏」分组' : '已取消收藏', {
           onUndo: async () => {
             const undoStar = !nowStarred;
@@ -42869,8 +42915,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               ui.showStarred = true;
               ui._sbForceCollapsed?.delete('starred');
             }
+            ui.snapSeq++;
             renderSidebar();
-            if (ui.canvasMode === 'focus' && ui.selectedId === tid) renderFocus();
+            syncFocusStarHeader(tid, undoStar);
             try {
               const r2 = await callBackend('toggleStarTask', { taskId: tid, starred: undoStar, lean: true });
               const sv2 = Number(r2?.stateVersion || 0);
@@ -42878,14 +42925,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               if (r2?.snapshot) setSnapshot(r2.snapshot);
               const cur2 = (ui.snap?.tasks || []).find(x => x.id === tid);
               if (cur2) cur2.starred = Boolean(r2?.starred);
+              ui.snapSeq++;
               renderSidebar();
-              if (ui.canvasMode === 'focus' && ui.selectedId === tid) renderFocus();
+              syncFocusStarHeader(tid, Boolean(r2?.starred));
               toast(r2?.starred ? '已恢复收藏' : '已撤销收藏');
             } catch (uErr) {
               const cur2 = (ui.snap?.tasks || []).find(x => x.id === tid);
               if (cur2) cur2.starred = nowStarred;
+              ui.snapSeq++;
               renderSidebar();
-              if (ui.canvasMode === 'focus' && ui.selectedId === tid) renderFocus();
+              syncFocusStarHeader(tid, nowStarred);
               toast('撤销收藏失败：' + (uErr?.message || uErr));
             }
           }
@@ -42893,8 +42942,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       } catch (err) {
         const curObj = (ui.snap?.tasks || []).find(x => x.id === tid);
         if (curObj) curObj.starred = prevStar;
+        ui.snapSeq++;
         renderSidebar();
-        if (ui.canvasMode === 'focus' && ui.selectedId === tid) renderFocus();
+        syncFocusStarHeader(tid, prevStar);
         toast('收藏操作失败：' + (err?.message || err));
       }
     });
