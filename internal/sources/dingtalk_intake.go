@@ -2123,7 +2123,7 @@ func BuildDingTalkTriagePrompt(in DingTalkTriageInput) string {
 8. 标记完成（action="complete"）：**只要当前回复已实质闭环该待办，必须优先选 complete，不要保守地只记 progress！** 适用场景包括：① 待办要求“答复/确认/评估/看截图/通知/给结论或方案”，而本人已给出明确答复、判断、结论、建议或已通知相关人执行（如回复“可以发版”、已解释清楚规则/逻辑、已发完文件或链接）；② 本人或对方已明确表示已修复/已上线/已恢复/已解决/取消/无需再处理，或已明确交由其他角色（如运营、产品、其他同事）决定或跟进、不再需要本人动手。选 complete 时填入 targetTaskId 和 progressNote（以“【完成】”开头）。仅当仍明确需要本人继续后续动作（如“正在查/晚点回复/等复测/先看下”）时才选 progress。
 9. 分类 category 仅选：问题排查 | 需求分析 | 服务 | 任务 | 后续跟踪 | 收集箱。
 10. 紧急度 priority 仅选：5（今明到期/线上故障/对方在催/卡住别人）、3（常规明确要做）、1（低优先级/备查）。
-11. 关联上下文 contextIndices（仅 action="create" 时填写，数组，如 ["C3"] 或 []）：只填写**与本条新待办属于同一具体事项**且为理解或执行本待办所必需的上文编号（如紧邻配图、文件、报错日志或前置铺垫）。**严禁**把同一人前面聊的另一件无关事项、已归属【该会话当前未完成待办】的消息、@其他人 处理的消息、或“好的/都没有/收到”等无关短句选入！若触发消息本身已说清楚，直接返回 []。
+11. 关联上下文 contextIndices（仅 action="create" 时填写，数组，如 ["C3"] 或 []）：只填写**与本条新待办确属同一具体事项**且为理解或执行本待办所必需的上文编号（如紧邻配图、文件、报错日志或前置铺垫）。**宁缺毋滥，严禁串台**：① 群里旁人互相 @ 或在聊另一件事/另一个版本（哪怕其中某句没带 @，如“放下个版本吧”），严禁选入；② 会话里前面**已经收尾解决的上一件事**（如“这个好了 / 其他的都好了 / 已修复”及其配图）或已归属【该会话当前未完成待办】的消息，严禁混入当前新问题；③ “好的/都没有/收到”等无关短句严禁选入。若触发消息本身已说清楚，直接返回 []。
 
 请严格返回如下 JSON 格式：
 {"action":"create|progress|complete|skip","reason":"一句话说明判定理由","targetTaskId":"","title":"≤30字动词开头标题","category":"问题排查","priority":3,"due":"YYYY-MM-DD HH:MM 或留空","todoSummary":"一句话写清要做和期望结果（≤60字）","acceptance":"怎么算做完（≤40字，可留空）","progressNote":"【进展】或【完成】说明","contextIndices":[]}
@@ -2812,6 +2812,272 @@ func isTrivialContextChatter(text string) bool {
 	return false
 }
 
+// isTopicClosureChatter reports whether a short message signals that an earlier topic has wrapped up
+// (e.g. "这个好了", "其他的都好了", "都好了", "搞定了", "已解决"), acting as a boundary so previous finished
+// issues don't bleed into a newly raised question right after them.
+func isTopicClosureChatter(text string) bool {
+	plain := strings.TrimSpace(stripMediaTokensForTitle(CleanDingTalkTextLinks(text)))
+	if plain == "" || len([]rune(plain)) > 16 {
+		return false
+	}
+	low := strings.ToLower(strings.TrimRight(plain, "。！!？?~～哈啊呀哦啦咯了"))
+	switch low {
+	case "好了", "都好", "这个好", "那个好", "其他的都好", "其他都好", "其余都好",
+		"搞定", "解决", "已解决", "修复", "已修复", "弄好", "改好", "正常", "恢复", "ok":
+		return true
+	}
+	return false
+}
+
+// expandDingTalkIdentityNames splits display names like "李婷婷(Protea)" or "冯彰显(黄芥子)"
+// into normalized lowercase aliases so sender names match @mentions reliably.
+func expandDingTalkIdentityNames(raw string) []string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	add := func(v string) {
+		v = strings.ToLower(strings.TrimSpace(v))
+		if len([]rune(v)) < 2 || seen[v] {
+			return
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	add(s)
+	norm := strings.NewReplacer("（", "(", "）", ")").Replace(s)
+	if lp := strings.IndexByte(norm, '('); lp >= 0 {
+		add(norm[:lp])
+		if rp := strings.IndexByte(norm[lp+1:], ')'); rp >= 0 {
+			add(norm[lp+1 : lp+1+rp])
+		}
+	}
+	return out
+}
+
+func identitiesOverlap(a, b map[string]bool) bool {
+	for k := range a {
+		if b[k] {
+			return true
+		}
+	}
+	return false
+}
+
+func buildIdentitySet(names ...string) map[string]bool {
+	out := make(map[string]bool, len(names)*2)
+	for _, n := range names {
+		for _, alias := range expandDingTalkIdentityNames(n) {
+			out[alias] = true
+		}
+	}
+	return out
+}
+
+func shareStrongTopicTokens(aText, bText string) bool {
+	keysA := ExtractIssueKeys(aText)
+	if len(keysA) > 0 {
+		keysB := ExtractIssueKeys(bText)
+		if len(keysB) > 0 {
+			setA := make(map[string]bool, len(keysA))
+			for _, k := range keysA {
+				setA[k] = true
+			}
+			for _, k := range keysB {
+				if setA[k] {
+					return true
+				}
+			}
+		}
+	}
+	cleanA := StripURLsForSemantic(dtMergeStripMentions(aText))
+	cleanB := StripURLsForSemantic(dtMergeStripMentions(bText))
+	_, identsA, bigramsA := dtMergeExtractTokens(cleanA)
+	_, identsB, bigramsB := dtMergeExtractTokens(cleanB)
+	for k := range identsA {
+		if !genericSemanticStopIdents[k] && len(k) >= 3 && identsB[k] {
+			return true
+		}
+	}
+	sharedBigrams := 0
+	for k := range bigramsA {
+		if !genericSemanticStopBigrams[k] && bigramsB[k] {
+			sharedBigrams++
+			if sharedBigrams >= 2 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// collectBystanderSideThreadSenders finds group participants who are conversing with each other
+// via explicit @mentions that do not involve any participant of the triggering thread.
+func collectBystanderSideThreadSenders(msgs []DingTalkEventMeta, threadParticipants map[string]bool) map[string]bool {
+	side := map[string]bool{}
+	for _, cm := range msgs {
+		if cm.IsBot {
+			continue
+		}
+		mentions := ExtractDingTalkAtMentions(cm.Text)
+		if len(mentions) == 0 {
+			continue
+		}
+		isAll := false
+		mSet := map[string]bool{}
+		for _, m := range mentions {
+			low := strings.ToLower(strings.TrimSpace(m))
+			if strings.Contains(low, "所有人") || low == "all" {
+				isAll = true
+				break
+			}
+			for _, a := range expandDingTalkIdentityNames(m) {
+				mSet[a] = true
+			}
+		}
+		if isAll || len(mSet) == 0 || identitiesOverlap(mSet, threadParticipants) {
+			continue
+		}
+		// This message explicitly targets someone outside our thread: mark sender & targets as side-thread bystanders.
+		for _, a := range expandDingTalkIdentityNames(cm.Sender) {
+			if !threadParticipants[a] {
+				side[a] = true
+			}
+		}
+		for a := range mSet {
+			if !threadParticipants[a] {
+				side[a] = true
+			}
+		}
+	}
+	return side
+}
+
+func messageMentionsOutsideThread(text string, threadParticipants map[string]bool) bool {
+	mentions := ExtractDingTalkAtMentions(text)
+	if len(mentions) == 0 {
+		return false
+	}
+	mSet := map[string]bool{}
+	for _, m := range mentions {
+		low := strings.ToLower(strings.TrimSpace(m))
+		if strings.Contains(low, "所有人") || low == "all" {
+			return false
+		}
+		for _, a := range expandDingTalkIdentityNames(m) {
+			mSet[a] = true
+		}
+	}
+	return len(mSet) > 0 && !identitiesOverlap(mSet, threadParticipants)
+}
+
+// SelectRelatedNeighborContextMsgs filters surrounding conversation messages down to ONLY those that
+// genuinely belong to the same thread/topic as meta (oldest -> newest, capped at maxItems).
+// It isolates unrelated side-threads in busy group chats (e.g. Protea @王舒 discussing v1.5 while
+// the user @陈念鹏 asks about v1.4.0 store submission).
+func SelectRelatedNeighborContextMsgs(meta DingTalkEventMeta, ctxMsgs []DingTalkEventMeta, maxItems int) []DingTalkEventMeta {
+	if len(ctxMsgs) == 0 {
+		return nil
+	}
+	if maxItems <= 0 {
+		maxItems = 3
+	}
+	asc := sortDingTalkMsgsAsc(ctxMsgs)
+	metaTS, hasMetaTS := ParseDingTalkTime(meta.CreatedAt)
+
+	excluded := map[string]bool{}
+	if meta.MsgID != "" {
+		excluded[meta.MsgID] = true
+	}
+	for _, mid := range meta.MergedMsgIDs {
+		if mid = strings.TrimSpace(mid); mid != "" {
+			excluded[mid] = true
+		}
+	}
+
+	metaMentions := ExtractDingTalkAtMentions(meta.Text)
+	var explicitTargets []string
+	for _, m := range metaMentions {
+		low := strings.ToLower(strings.TrimSpace(m))
+		if !strings.Contains(low, "所有人") && low != "all" {
+			explicitTargets = append(explicitTargets, m)
+		}
+	}
+	participants := buildIdentitySet(append([]string{meta.Sender}, explicitTargets...)...)
+	sideBystanders := collectBystanderSideThreadSenders(asc, participants)
+	isGroup := meta.ConvName != "" && meta.ConvName != "单聊" && !identitiesOverlap(buildIdentitySet(meta.ConvName), buildIdentitySet(meta.Sender))
+
+	trigIdx := len(asc)
+	for i, cm := range asc {
+		if cm.MsgID != "" && excluded[cm.MsgID] {
+			trigIdx = i
+			break
+		}
+	}
+
+	var picked []DingTalkEventMeta
+	for i := trigIdx - 1; i >= 0 && len(picked) < maxItems; i-- {
+		cm := asc[i]
+		if cm.IsBot || (cm.MsgID != "" && excluded[cm.MsgID]) {
+			continue
+		}
+		if hasMetaTS {
+			if cmTS, ok := ParseDingTalkTime(cm.CreatedAt); ok {
+				diff := metaTS.Sub(cmTS)
+				if diff < -2*time.Minute || diff > 15*time.Minute {
+					continue
+				}
+			}
+		}
+		ct := CleanLinkedDisplayText(CleanDingTalkTextLinks(cm.Text))
+		if ct == "" {
+			continue
+		}
+		hasAsset := cm.IsFileOrMedia || len(ExtractDingTalkMediaRefs(cm.Text)) > 0 || dtHTTPURLRe.MatchString(cm.Text)
+		if !hasAsset && (isTrivialContextChatter(cm.Text) || IsTrivialDMMessage(cm.Text)) {
+			continue
+		}
+		// Never pull a message explicitly @mentioning someone outside this thread.
+		if messageMentionsOutsideThread(cm.Text, participants) {
+			continue
+		}
+		senderSet := buildIdentitySet(cm.Sender)
+		inThread := identitiesOverlap(senderSet, participants)
+		strongTopic := shareStrongTopicTokens(meta.Text, cm.Text)
+
+		// Stop crossing an explicit wrap-up of a previous unrelated topic.
+		if !hasAsset && isTopicClosureChatter(cm.Text) && !strongTopic {
+			break
+		}
+		if isGroup {
+			// If sender is part of an unrelated side-thread (e.g. Protea chatting with 王舒), skip unless strong topic match.
+			if !inThread && identitiesOverlap(senderSet, sideBystanders) && !strongTopic {
+				continue
+			}
+			// When meta explicitly @mentions specific colleague(s), only keep messages from those thread participants
+			// or messages with strong shared topic tokens.
+			if len(explicitTargets) > 0 && !inThread && !strongTopic {
+				continue
+			}
+			// General group message without @targets: require same sender (within 8m), strong topic overlap,
+			// or immediate peer request before a self-reply.
+			if len(explicitTargets) == 0 && !inThread && !strongTopic {
+				if !(meta.IsSelf && !cm.IsSelf && len(picked) == 0) {
+					continue
+				}
+			}
+		}
+		picked = append(picked, cm)
+	}
+	// Reverse to chronological order (oldest -> newest)
+	for i, j := 0, len(picked)-1; i < j; i, j = i+1, j-1 {
+		picked[i], picked[j] = picked[j], picked[i]
+	}
+	return picked
+}
+
 func collectOccupiedDingTalkMsgIDs(tasks ...[]domain.Task) map[string]bool {
 	out := map[string]bool{}
 	addAnchor := func(raw string) {
@@ -2902,6 +3168,36 @@ func ResolveSelectedContextMsgs(meta DingTalkEventMeta, dec DingTalkTriageDecisi
 			}
 		}
 	}
+	participants := buildIdentitySet(append(append([]string{meta.Sender}, ExtractDingTalkAtMentions(meta.Text)...), selfAliases...)...)
+	sideBystanders := collectBystanderSideThreadSenders(asc, participants)
+	metaTS, hasMetaTS := ParseDingTalkTime(meta.CreatedAt)
+	isDMReview := meta.IsSelf && IsSelfReviewCue(meta.Text)
+	isGroupCtx := meta.ConvName != "" && meta.ConvName != "单聊"
+
+	// Locate trigger index and any recent topic-closure boundary ("这个好了", "其他的都好了", "搞定了")
+	// strictly before the trigger so finished previous issues & their screenshots don't bleed into a new question.
+	trigIdx := len(asc)
+	for i, cm := range asc {
+		if cm.MsgID != "" && excluded[cm.MsgID] {
+			trigIdx = i
+			break
+		}
+	}
+	closureBoundaryIdx := -1
+	if !isDMReview {
+		for i := trigIdx - 1; i >= 0; i-- {
+			cm := asc[i]
+			if cm.IsBot || (cm.MsgID != "" && excluded[cm.MsgID]) {
+				continue
+			}
+			cmHasAsset := cm.IsFileOrMedia || len(ExtractDingTalkMediaRefs(cm.Text)) > 0 || dtHTTPURLRe.MatchString(cm.Text)
+			if !cmHasAsset && isTopicClosureChatter(cm.Text) && !shareStrongTopicTokens(meta.Text, cm.Text) {
+				closureBoundaryIdx = i
+				break
+			}
+		}
+	}
+
 	var out []DingTalkEventMeta
 	for i, cm := range asc {
 		if !pickedIdx[i] {
@@ -2912,6 +3208,38 @@ func ResolveSelectedContextMsgs(meta DingTalkEventMeta, dec DingTalkTriageDecisi
 		}
 		if isDingTalkDirectedAtOtherOnly(cm.Text, selfAliases) {
 			continue
+		}
+		hasAsset := cm.IsFileOrMedia || len(ExtractDingTalkMediaRefs(cm.Text)) > 0 || dtHTTPURLRe.MatchString(cm.Text)
+		strongTopic := shareStrongTopicTokens(meta.Text, cm.Text)
+		// Never cross a finished previous-topic boundary unless the earlier message shares strong topic tokens with meta.
+		if closureBoundaryIdx >= 0 && i <= closureBoundaryIdx && !strongTopic {
+			continue
+		}
+		// Strip pure trivial acks and previous-topic wrap-ups ("这个好了", "其他的都好了") that AI occasionally over-selects.
+		if !hasAsset && (isTrivialContextChatter(cm.Text) || (isTopicClosureChatter(cm.Text) && !strongTopic)) {
+			continue
+		}
+		// Reject unrelated group side-thread chatter (e.g. bystander chatting with another colleague).
+		if isGroupCtx {
+			if messageMentionsOutsideThread(cm.Text, participants) && !strongTopic {
+				continue
+			}
+			senderSet := buildIdentitySet(cm.Sender)
+			if !identitiesOverlap(senderSet, participants) && identitiesOverlap(senderSet, sideBystanders) && !strongTopic {
+				continue
+			}
+		}
+		// Guard against stale earlier topics from hours ago (except Strategy A 6h DM doc review).
+		if hasMetaTS && !isDMReview {
+			if cmTS, ok := ParseDingTalkTime(cm.CreatedAt); ok {
+				diff := metaTS.Sub(cmTS)
+				if diff > 2*time.Hour {
+					continue
+				}
+				if isGroupCtx && diff > 30*time.Minute && !strongTopic {
+					continue
+				}
+			}
 		}
 		out = append(out, cm)
 		if len(out) >= 4 {
@@ -2983,6 +3311,8 @@ func selectRelevantContextBurstFiltered(meta DingTalkEventMeta, ctxMsgs []DingTa
 			break
 		}
 	}
+	participants := buildIdentitySet(append(append([]string{meta.Sender}, ExtractDingTalkAtMentions(meta.Text)...), selfAliases...)...)
+	sideBystanders := collectBystanderSideThreadSenders(asc, participants)
 	var picked []DingTalkEventMeta
 	for i := trigIdx - 1; i >= 0 && len(picked) < 4; i-- {
 		cm := asc[i]
@@ -2997,6 +3327,14 @@ func selectRelevantContextBurstFiltered(meta DingTalkEventMeta, ctxMsgs []DingTa
 		if isDingTalkDirectedAtOtherOnly(cm.Text, selfAliases) {
 			continue
 		}
+		if messageMentionsOutsideThread(cm.Text, participants) {
+			continue
+		}
+		senderSet := buildIdentitySet(cm.Sender)
+		strongTopic := shareStrongTopicTokens(meta.Text, cm.Text)
+		if !identitiesOverlap(senderSet, participants) && identitiesOverlap(senderSet, sideBystanders) && !strongTopic {
+			continue
+		}
 		cmTS, hasCmTS := ParseDingTalkTime(cm.CreatedAt)
 		if hasMetaTS && hasCmTS {
 			diff := metaTS.Sub(cmTS)
@@ -3005,6 +3343,10 @@ func selectRelevantContextBurstFiltered(meta DingTalkEventMeta, ctxMsgs []DingTa
 			}
 		}
 		hasRichAsset := cm.IsFileOrMedia || len(ExtractDingTalkMediaRefs(cm.Text)) > 0 || dtHTTPURLRe.MatchString(cm.Text)
+		if !hasRichAsset && isTopicClosureChatter(cm.Text) && !strongTopic {
+			// Stop before an already-finished previous issue so its screenshots/messages don't leak in.
+			break
+		}
 		if !hasRichAsset && isTrivialContextChatter(cm.Text) {
 			continue
 		}

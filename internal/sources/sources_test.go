@@ -3284,3 +3284,124 @@ func TestDingTalkGroupSelfActionTakeoverStrategyB(t *testing.T) {
 		t.Fatalf("expected formatted task body to include colleague's context burst, got:\n%s", body)
 	}
 }
+
+func TestDingTalkContextThreadIsolationAcrossGroupSideThreadsAndTopicClosures(t *testing.T) {
+	// 1. Busy group chat: user @陈念鹏 about More Like This in v1.4.0 right after 陈念鹏 posted v1.4.0 store submission,
+	// while Protea & 王舒 were having a separate v1.5 side-thread nearby.
+	trig := DingTalkEventMeta{
+		MsgID:     "msg_trig_mlt",
+		CID:       "cid_oona_dev",
+		ConvName:  "OONA 开发沟通群",
+		Sender:    "冯彰显(黄芥子)",
+		Text:      "@陈念鹏(陈念鹏) 晚上提的More Like This 分来源归因上报 是已经在这个版本里了吗",
+		CreatedAt: "2026-12-24 23:44:20",
+		IsSelf:    true,
+	}
+	side1 := DingTalkEventMeta{
+		MsgID:     "msg_side_1",
+		CID:       "cid_oona_dev",
+		ConvName:  "OONA 开发沟通群",
+		Sender:    "王舒",
+		Text:      "@李婷婷(Protea) 客户端下个版本加上吧或者服务器兼容也行",
+		CreatedAt: "2026-12-24 23:40:10",
+	}
+	side2 := DingTalkEventMeta{
+		MsgID:     "msg_side_2",
+		CID:       "cid_oona_dev",
+		ConvName:  "OONA 开发沟通群",
+		Sender:    "Protea",
+		Text:      "放下个版本吧",
+		CreatedAt: "2026-12-24 23:40:35",
+	}
+	side3 := DingTalkEventMeta{
+		MsgID:     "msg_side_3",
+		CID:       "cid_oona_dev",
+		ConvName:  "OONA 开发沟通群",
+		Sender:    "Protea",
+		Text:      "@王舒 给我提个优化需求，放 1.5",
+		CreatedAt: "2026-12-24 23:41:00",
+	}
+	related := DingTalkEventMeta{
+		MsgID:         "msg_cnp_140",
+		CID:           "cid_oona_dev",
+		ConvName:      "OONA 开发沟通群",
+		Sender:        "陈念鹏",
+		Text:          "[图片消息](mediaId=@lQLPJx3JDSsoXQnNBFjNBlywPbXrL2qsPpEK-8xerEz9AA)OONA v1.4.0 已提交商店审核",
+		CreatedAt:     "2026-12-24 23:43:10",
+		IsFileOrMedia: true,
+	}
+	allMsgs := []DingTalkEventMeta{side1, side2, side3, related, trig}
+
+	// Neighbor context selector for linked contexts must keep ONLY 陈念鹏 and drop all 3 Protea/王舒 side-thread messages.
+	neighbors := SelectRelatedNeighborContextMsgs(trig, allMsgs, 3)
+	if len(neighbors) != 1 || neighbors[0].MsgID != "msg_cnp_140" {
+		t.Fatalf("expected ONLY 陈念鹏's v1.4.0 message in related neighbors, got %+v", neighbors)
+	}
+
+	// Even if AI over-selects C1..C4 in contextIndices for a task, ResolveSelectedContextMsgs must strip the Protea/王舒 side-thread.
+	overSelected := ResolveSelectedContextMsgs(
+		trig,
+		DingTalkTriageDecision{Action: "create", HasContextSelection: true, ContextIndices: []string{"C1", "C2", "C3", "C4"}},
+		allMsgs,
+		nil,
+		nil,
+		[]string{"冯彰显", "黄芥子"},
+	)
+	if len(overSelected) != 1 || overSelected[0].MsgID != "msg_cnp_140" {
+		t.Fatalf("expected ResolveSelectedContextMsgs to strip Protea/王舒 side-thread, got %+v", overSelected)
+	}
+
+	// 2. DM topic-closure boundary: previous issue wrapped up ("这个好了", "其他的都好了") must NOT bleed into a new question.
+	dmNewQ := DingTalkEventMeta{
+		MsgID:     "msg_dm_newq",
+		CID:       "cid_dm_wjj",
+		ConvName:  "单聊",
+		Sender:    "伍娟娟",
+		Text:      "管理后台这个统计，只是查询，应该不影响什么吧",
+		CreatedAt: "2026-12-24 22:15:00",
+	}
+	dmOld1 := DingTalkEventMeta{
+		MsgID:     "msg_dm_old1",
+		CID:       "cid_dm_wjj",
+		ConvName:  "单聊",
+		Sender:    "冯彰显(黄芥子)",
+		Text:      "创作漏斗还是加载不出来",
+		CreatedAt: "2026-12-24 22:10:00",
+		IsSelf:    true,
+	}
+	dmOld2 := DingTalkEventMeta{
+		MsgID:     "msg_dm_old2",
+		CID:       "cid_dm_wjj",
+		ConvName:  "单聊",
+		Sender:    "冯彰显(黄芥子)",
+		Text:      "其他的都好了",
+		CreatedAt: "2026-12-24 22:12:00",
+		IsSelf:    true,
+	}
+	dmOld3 := DingTalkEventMeta{
+		MsgID:     "msg_dm_old3",
+		CID:       "cid_dm_wjj",
+		ConvName:  "单聊",
+		Sender:    "冯彰显(黄芥子)",
+		Text:      "这个好了",
+		CreatedAt: "2026-12-24 22:13:00",
+		IsSelf:    true,
+	}
+	dmAll := []DingTalkEventMeta{dmOld1, dmOld2, dmOld3, dmNewQ}
+	dmSelected := ResolveSelectedContextMsgs(
+		dmNewQ,
+		DingTalkTriageDecision{Action: "create", HasContextSelection: true, ContextIndices: []string{"C1", "C2", "C3"}},
+		dmAll,
+		nil,
+		nil,
+		[]string{"冯彰显", "黄芥子"},
+	)
+	if len(dmSelected) != 0 {
+		t.Fatalf("expected finished previous topic ('创作漏斗', '其他的都好了', '这个好了') stripped from new DM question, got %+v", dmSelected)
+	}
+	// Deterministic fallback must also stop at the closure boundary and not pull dmOld1.
+	dmFallback := SelectRelevantContextBurst(dmNewQ, dmAll)
+	if len(dmFallback) != 0 {
+		t.Fatalf("expected deterministic burst to stop at topic closure boundary, got %+v", dmFallback)
+	}
+}

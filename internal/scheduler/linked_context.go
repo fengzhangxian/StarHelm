@@ -126,13 +126,11 @@ func (w *dingTalkWorker) correlateDingTalkEventToOtherTasks(
 		fmt.Fprintf(&detailBuf, "引用：%s\n\n", clipLinkedSnippet(q, 240))
 	}
 	detailBuf.WriteString(displayText)
-	// Attach up to 4 neighboring context messages so users can judge relevance when opening detail.
-	if len(ctxMsgs) > 0 {
+	// Attach up to 3 topic-related neighboring context messages (filtering out unrelated side-threads in group chats).
+	selectedCtxMsgs := sources.SelectRelatedNeighborContextMsgs(meta, ctxMsgs, 3)
+	if len(selectedCtxMsgs) > 0 {
 		var ctxLines []string
-		for _, cm := range ctxMsgs {
-			if strings.TrimSpace(meta.MsgID) != "" && strings.EqualFold(strings.TrimSpace(cm.MsgID), strings.TrimSpace(meta.MsgID)) {
-				continue
-			}
+		for _, cm := range selectedCtxMsgs {
 			ct := sources.CleanLinkedDisplayText(sources.CleanDingTalkTextLinks(cm.Text))
 			if ct == "" {
 				continue
@@ -142,9 +140,6 @@ func (w *dingTalkWorker) correlateDingTalkEventToOtherTasks(
 				cs = "同事"
 			}
 			ctxLines = append(ctxLines, fmt.Sprintf("- %s：%s", cs, clipLinkedSnippet(ct, 220)))
-			if len(ctxLines) >= 4 {
-				break
-			}
 		}
 		if len(ctxLines) > 0 {
 			detailBuf.WriteString("\n\n【相邻上下文】\n")
@@ -153,14 +148,36 @@ func (w *dingTalkWorker) correlateDingTalkEventToOtherTasks(
 	}
 	detail := detailBuf.String()
 
-	refs := sources.ExtractDingTalkMediaRefs(meta.Text)
-	mediaItems := make([]dingTalkMediaDownloadItem, 0, len(refs))
-	for _, ref := range refs {
-		mediaItems = append(mediaItems, dingTalkMediaDownloadItem{
-			Ref:   ref,
-			CID:   meta.CID,
-			MsgID: resolveMediaOwnerMsgID(ref.ResourceID, meta, ctxMsgs),
-		})
+	// Collect media refs from the triggering message, quoted text, AND selected neighboring context messages
+	// so images embedded in【相邻上下文】(e.g. colleague screenshots right next to the matched line) preview cleanly.
+	var mediaItems []dingTalkMediaDownloadItem
+	seenMediaCanon := map[string]bool{}
+	addMediaRefs := func(rawTxt, cid, ownerMsgID string) {
+		for _, ref := range sources.ExtractDingTalkMediaRefs(rawTxt) {
+			if len(mediaItems) >= 8 {
+				return
+			}
+			canon := sources.CanonicalDingTalkMediaKey(ref.ResourceID)
+			if canon == "" {
+				canon = strings.TrimSpace(ref.ResourceID)
+			}
+			if canon == "" || seenMediaCanon[canon] {
+				continue
+			}
+			seenMediaCanon[canon] = true
+			mediaItems = append(mediaItems, dingTalkMediaDownloadItem{
+				Ref:   ref,
+				CID:   firstNonEmpty(cid, meta.CID),
+				MsgID: firstNonEmpty(ownerMsgID, resolveMediaOwnerMsgID(ref.ResourceID, meta, ctxMsgs)),
+			})
+		}
+	}
+	addMediaRefs(meta.Text, meta.CID, meta.MsgID)
+	if strings.TrimSpace(meta.QuotedText) != "" {
+		addMediaRefs(meta.QuotedText, meta.CID, "")
+	}
+	for _, cm := range selectedCtxMsgs {
+		addMediaRefs(cm.Text, cm.CID, cm.MsgID)
 	}
 	stubs := buildPendingMediaStubs(mediaItems)
 	msgKey := strings.TrimSpace(meta.MsgID)
@@ -840,6 +857,135 @@ func (s *Scheduler) GetLinkedContextDetail(ctx context.Context, taskID, contextI
 				RemoteCID:   effCID,
 				RemoteMsgID: effMsgID,
 			})
+		}
+
+		// Legacy backfill: if detail/summary mentions cleaned placeholders like "[图片]" / "[文件]"
+		// (e.g. from【相邻上下文】whose media refs weren't captured at link time), fetch recent messages
+		// from the same conversation on demand and recover the matching message's media refs.
+		combinedDisplay := lc.Detail + "\n" + lc.Summary
+		hasPlaceholderMedia := strings.Contains(combinedDisplay, "[图片]") ||
+			strings.Contains(combinedDisplay, "[文件]") ||
+			strings.Contains(combinedDisplay, "[视频]") ||
+			strings.Contains(combinedDisplay, "[附件]")
+		if len(mediaList) == 0 && hasPlaceholderMedia && effCID != "" {
+			if liveMsgs, fErr := sources.FetchDingTalkContextMessagesErr(ctx, cfg, effCID, lc.Channel, 30, time.Time{}); fErr == nil && len(liveMsgs) > 0 {
+				// If we find the exact triggering message in liveMsgs, re-run SelectRelatedNeighborContextMsgs
+				// to both recover missing neighbor media AND purge any legacy unrelated side-thread lines!
+				var matchedOrigin *sources.DingTalkEventMeta
+				if effMsgID != "" {
+					for i := range liveMsgs {
+						if strings.EqualFold(strings.TrimSpace(liveMsgs[i].MsgID), effMsgID) {
+							cp := liveMsgs[i]
+							if cp.ConvName == "" {
+								cp.ConvName = lc.Channel
+							}
+							matchedOrigin = &cp
+							break
+						}
+					}
+				}
+				var candidateMsgs []sources.DingTalkEventMeta
+				if matchedOrigin != nil {
+					relNeighbors := sources.SelectRelatedNeighborContextMsgs(*matchedOrigin, liveMsgs, 3)
+					candidateMsgs = append(candidateMsgs, *matchedOrigin)
+					candidateMsgs = append(candidateMsgs, relNeighbors...)
+					// Rebuild clean detail without unrelated side-thread chatter
+					mainDisp := sources.CleanLinkedDisplayText(sources.CleanDingTalkTextLinks(matchedOrigin.Text))
+					if mainDisp != "" {
+						var rebuilt strings.Builder
+						rebuilt.WriteString(mainDisp)
+						var nbLines []string
+						for _, nb := range relNeighbors {
+							ct := sources.CleanLinkedDisplayText(sources.CleanDingTalkTextLinks(nb.Text))
+							if ct == "" {
+								continue
+							}
+							nbLines = append(nbLines, fmt.Sprintf("- %s：%s", firstNonEmpty(strings.TrimSpace(nb.Sender), "同事"), clipLinkedSnippet(ct, 220)))
+						}
+						if len(nbLines) > 0 {
+							rebuilt.WriteString("\n\n【相邻上下文】\n")
+							rebuilt.WriteString(strings.Join(nbLines, "\n"))
+						}
+						if rebuilt.String() != lc.Detail {
+							lc.Detail = rebuilt.String()
+							changed = true
+						}
+					}
+				} else {
+					// Fallback text-fragment matching when the original message scrolled past the latest 30 messages
+					var detailFragments []string
+					pureMediaSenders := map[string]bool{}
+					for _, ln := range strings.Split(strings.ReplaceAll(lc.Detail, "\r\n", "\n"), "\n") {
+						ln = strings.TrimSpace(ln)
+						if ln == "" || ln == "【相邻上下文】" {
+							continue
+						}
+						ln = strings.TrimPrefix(ln, "- ")
+						lineSender := ""
+						if colonIdx := strings.Index(ln, "："); colonIdx > 0 && colonIdx <= 36 {
+							lineSender = strings.TrimSpace(ln[:colonIdx])
+							ln = strings.TrimSpace(ln[colonIdx+len("："):])
+						}
+						stripped := strings.TrimSpace(strings.NewReplacer("[图片]", "", "[文件]", "", "[视频]", "", "[语音]", "", "[附件]", "").Replace(ln))
+						if len([]rune(stripped)) >= 4 {
+							detailFragments = append(detailFragments, stripped)
+						} else if lineSender != "" && (strings.Contains(ln, "[图片]") || strings.Contains(ln, "[文件]") || strings.Contains(ln, "[视频]") || strings.Contains(ln, "[附件]")) {
+							pureMediaSenders[lineSender] = true
+						}
+					}
+					for _, cm := range liveMsgs {
+						cmClean := sources.CleanLinkedDisplayText(sources.CleanDingTalkTextLinks(cm.Text))
+						cmStripped := strings.TrimSpace(strings.NewReplacer("[图片]", "", "[文件]", "", "[视频]", "", "[语音]", "", "[附件]", "").Replace(cmClean))
+						hit := false
+						if cmStripped == "" {
+							if pureMediaSenders[strings.TrimSpace(cm.Sender)] {
+								hit = true
+								if !lc.LinkedAt.IsZero() {
+									if cmTS, ok := sources.ParseDingTalkTime(cm.CreatedAt); ok {
+										diff := lc.LinkedAt.Sub(cmTS)
+										if diff < -5*time.Minute || diff > 20*time.Minute {
+											hit = false
+										}
+									}
+								}
+							}
+						} else {
+							for _, frag := range detailFragments {
+								if strings.Contains(cmStripped, frag) || strings.Contains(frag, cmStripped) {
+									hit = true
+									break
+								}
+							}
+						}
+						if hit {
+							candidateMsgs = append(candidateMsgs, cm)
+						}
+					}
+				}
+				for _, cm := range candidateMsgs {
+					for _, ref := range sources.ExtractDingTalkMediaRefs(cm.Text) {
+						rid := strings.TrimSpace(ref.ResourceID)
+						if rid == "" || seenRes[rid] {
+							continue
+						}
+						seenRes[rid] = true
+						idType := ref.IDType
+						if idType == "" {
+							idType = "mediaId"
+						}
+						mediaList = append(mediaList, domain.SourceMedia{
+							ID:          fmt.Sprintf("lc_m_%s", sources.StableLinkedContextID(idType, rid)),
+							Name:        firstNonEmpty(ref.Label, "钉钉图片"),
+							Kind:        firstNonEmpty(ref.Kind, "image"),
+							RemoteID:    rid,
+							RemoteURL:   fmt.Sprintf("dingtalk-media://%s:%s", idType, rid),
+							RemoteCID:   firstNonEmpty(cm.CID, effCID),
+							RemoteMsgID: firstNonEmpty(cm.MsgID, effMsgID),
+						})
+						changed = true
+					}
+				}
+			}
 		}
 
 		const maxInspectMedia = 8
