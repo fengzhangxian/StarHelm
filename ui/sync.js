@@ -2062,6 +2062,61 @@
     };
   }
 
+  function getPolicyDefaultDispatchHost(snap) {
+    const s = snap || C()?.ui?.snap;
+    const hosts = getDispatchTargetHosts(s);
+    if (hosts.length < 2) return null;
+    const ss = getSyncStatusFrom(s);
+    const policy = getExecPolicyInfo(ss);
+    if (!policy || policy.mode === 'auto') return null;
+
+    const isHostDispatchable = h => {
+      if (!h) return false;
+      if (h.isSelf) return true;
+      if (!h.online || !h.reachable) return false;
+      if (Array.isArray(h.readyStations) && h.readyStations.length > 0 && !h.readyStations.some(st => st && st.ready !== false)) {
+        return false;
+      }
+      return true;
+    };
+
+    const byIdLower = new Map();
+    for (const h of hosts) {
+      const low = String(h?.hostId || '').trim().toLowerCase();
+      if (low) byIdLower.set(low, h);
+    }
+
+    if (policy.mode === 'ordered') {
+      const order = Array.isArray(policy.order) ? policy.order : [];
+      for (const hid of order) {
+        const h = byIdLower.get(String(hid || '').trim().toLowerCase());
+        if (isHostDispatchable(h)) return h;
+      }
+    }
+
+    const activeLower = String(policy.activeHostId || '').trim().toLowerCase();
+    if (activeLower) {
+      const h = byIdLower.get(activeLower);
+      if (isHostDispatchable(h)) return h;
+    }
+
+    if (policy.mode === 'least_busy') {
+      const orderLower = Array.isArray(policy.order) ? policy.order.map(id => String(id || '').trim().toLowerCase()) : [];
+      const cands = hosts.filter(isHostDispatchable);
+      cands.sort((a, b) => {
+        const ra = Math.max(0, Number(a.activeRuns || 0));
+        const rb = Math.max(0, Number(b.activeRuns || 0));
+        if (ra !== rb) return ra - rb;
+        const ia = orderLower.indexOf(String(a.hostId || '').trim().toLowerCase());
+        const ib = orderLower.indexOf(String(b.hostId || '').trim().toLowerCase());
+        return (ia === -1 ? 9999 : ia) - (ib === -1 ? 9999 : ib);
+      });
+      if (cands.length > 0) return cands[0];
+    }
+
+    return null;
+  }
+
   function getDispatchTargetHosts(snap) {
     const s = snap || C()?.ui?.snap;
     const ss = getSyncStatusFrom(s);
@@ -2923,6 +2978,7 @@
       } else if (nextSyncStatus && core.ui?.snap) {
         core.ui.snap.syncStatus = nextSyncStatus;
       }
+      try { sessionStorage.removeItem('starhelm_quick_host_id'); } catch {}
       renderStatusBar(S.status || core.ui?.snap?.syncStatus);
       if (core.ui) core.ui._lastSidebarSnapSeq = -1;
       core.renderAll?.(true);
@@ -3984,6 +4040,7 @@
     getRemoteOwnerInfo,
     getRemoteBannerState,
     getDispatchTargetHosts,
+    getPolicyDefaultDispatchHost,
     getRemoteHostBadgeInfo,
     renderRemoteHostBadge,
     resolveCustomHostName,

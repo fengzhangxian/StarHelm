@@ -2613,11 +2613,19 @@ func (m *Manager) handlePeerHandoffPrepare(ctx context.Context, raw json.RawMess
 	}
 
 	var blobSHA, baseCommit, canonicalRepoID string
+	nonGitWorkspace := false
 	repoDir := m.resolveLocalTaskRepoDir(ctx, task)
 	if repoDir != "" {
 		blobSHA, baseCommit, canonicalRepoID, err = coord.UploadWorkspaceDelta(ctx, repoDir)
 		if err != nil {
-			return connectproto.MobileRPCResponse{OK: false, Code: "rpc_error", Error: err.Error()}
+			if isNonGitWorkspaceErr(err) {
+				// Independent non-code directory (no .git): skip Git delta upload and proceed with
+				// handoff context + task run + blob flush so cross-host handoff succeeds cleanly.
+				nonGitWorkspace = true
+				blobSHA, baseCommit, canonicalRepoID = "", "", ""
+			} else {
+				return connectproto.MobileRPCResponse{OK: false, Code: "rpc_error", Error: err.Error()}
+			}
 		}
 	}
 
@@ -2690,8 +2698,16 @@ func (m *Manager) handlePeerHandoffPrepare(ctx context.Context, raw json.RawMess
 			"baseCommitSHA":   baseCommit,
 			"repoCanonicalId": canonicalRepoID,
 			"handoffContext":  handoffCtx,
+			"nonGitWorkspace": nonGitWorkspace,
 		},
 	}
+}
+
+func isNonGitWorkspaceErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "not a git repository")
 }
 
 func (m *Manager) handlePeerFetchWorkspaceDelta(ctx context.Context, raw json.RawMessage) connectproto.MobileRPCResponse {

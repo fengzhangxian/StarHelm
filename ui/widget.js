@@ -3574,20 +3574,64 @@
     }
   }
 
+  function resolveWidgetPolicyDefaultHost(hostsOverride) {
+    const hosts = Array.isArray(hostsOverride) ? hostsOverride : getWidgetDispatchHosts();
+    if (hosts.length < 2) return null;
+    const ss = state.syncStatus;
+    if (!ss || !ss.enabled) return null;
+    const rawMode = String(ss.execMode || '').trim().toLowerCase();
+    const prefId = String(ss.preferredExecHostId || '').trim();
+    const mode = rawMode || (prefId ? 'ordered' : 'auto');
+    if (!mode || mode === 'auto') return null;
+
+    const isDispatchable = h => {
+      if (!h) return false;
+      if (h.isSelf) return true;
+      if (!h.online || !h.reachable) return false;
+      return isRemoteHostDispatchReady(h);
+    };
+    const byIdLower = new Map();
+    for (const h of hosts) {
+      const low = String(h?.hostId || '').trim().toLowerCase();
+      if (low) byIdLower.set(low, h);
+    }
+    if (mode === 'ordered') {
+      const order = Array.isArray(ss.execHostOrder) && ss.execHostOrder.length > 0
+        ? ss.execHostOrder
+        : (prefId ? [prefId] : []);
+      for (const hid of order) {
+        const h = byIdLower.get(String(hid || '').trim().toLowerCase());
+        if (isDispatchable(h)) return h;
+      }
+    }
+    const activeLower = String(ss.activeExecHostId || '').trim().toLowerCase();
+    if (activeLower) {
+      const h = byIdLower.get(activeLower);
+      if (isDispatchable(h)) return h;
+    }
+    return null;
+  }
+
   async function dispatchTaskToDefault(taskId, targetHostId = '') {
     if (!taskId || state.pendingDispatchIds.has(taskId)) return null;
     state.pendingDispatchIds.add(taskId);
     try {
+      const hosts = getWidgetDispatchHosts();
       let cleanHost = String(targetHostId || '').trim();
       let stationId = state.defaultStationId;
+      if (!cleanHost) {
+        const policyHost = resolveWidgetPolicyDefaultHost(hosts);
+        if (policyHost && !policyHost.isSelf && policyHost.reachable) {
+          cleanHost = policyHost.hostId;
+        }
+      }
       if (!cleanHost && !stationId) {
-        const firstReadyRemote = getWidgetDispatchHosts()
+        const firstReadyRemote = hosts
           .filter(h => !h.isSelf && h.reachable)
           .find(isRemoteHostDispatchReady);
         if (firstReadyRemote) cleanHost = firstReadyRemote.hostId;
       }
       if (cleanHost) {
-        const hosts = getWidgetDispatchHosts();
         const targetHost = hosts.find(h => !h.isSelf && h.hostId === cleanHost && h.reachable) || null;
         const rStations = Array.isArray(targetHost?.readyStations)
           ? targetHost.readyStations.filter(s => s && s.id && s.ready !== false)
@@ -3608,7 +3652,7 @@
         stationId,
         strategy: 'single',
         mode: 'editable',
-        ...(cleanHost ? { targetHostId: cleanHost } : {}),
+        ...(cleanHost ? { targetHostId: cleanHost } : (hosts.length >= 2 ? { forceLocal: true } : {})),
       });
       return res || true;
     } finally {
@@ -5755,6 +5799,12 @@
         const hit = pfHosts.find(h => !h.isSelf && h.hostId.toLowerCase() === cands[0].toLowerCase() && h.reachable);
         if (hit) initTargetHostId = hit.hostId;
       }
+      if (!initTargetHostId) {
+        const policyHost = resolveWidgetPolicyDefaultHost(pfHosts);
+        if (policyHost && !policyHost.isSelf && policyHost.reachable) {
+          initTargetHostId = policyHost.hostId;
+        }
+      }
     }
 
     const pf = {
@@ -5828,7 +5878,7 @@
         stationName: st.name || pf.stationId,
         strategy: pf.tasks.length >= 2 ? pf.strategy : 'single',
         repoPath: isRemote ? '' : (repoVal === '__noncode__' ? '' : repoVal),
-        ...(isRemote ? { targetHostId: pf.targetHostId, ...(repoCanonicalId ? { repoCanonicalId } : {}) } : {}),
+        ...(isRemote ? { targetHostId: pf.targetHostId, ...(repoCanonicalId ? { repoCanonicalId } : {}) } : (getWidgetDispatchHosts(pf.peers, pf.selfHostId, pf.selfHostName).length >= 2 ? { forceLocal: true } : {})),
         isCodeTask,
         mode: $('#wPfMode')?.value || pf.mode || 'autonomous_local',
         model: String($('#wPfModel')?.value || '').trim(),

@@ -2779,6 +2779,9 @@ func (s *Service) resolveRemoteDispatchTarget(ctx context.Context, req domain.Di
 			return "", "", nil, false, errors.New("批量派发包含归属不同主机的任务，无法作为单批次混派；请先点击「接管到本机」统一归属，或按归属主机分开派发。")
 		}
 		if len(remoteOwners) == 0 {
+			if polID, polName, polRemote := s.resolvePolicyDispatchTarget(ctx, syncKeys); polRemote && polID != "" {
+				return polID, polName, syncKeys, true, nil
+			}
 			return "", "", nil, false, nil
 		}
 		target := commonOwner
@@ -2811,6 +2814,114 @@ func (s *Service) resolveRemoteDispatchTarget(ctx context.Context, req domain.Di
 		name = explicitTarget
 	}
 	return explicitTarget, name, syncKeys, true, nil
+}
+
+// resolvePolicyDispatchTarget consults the space-wide Sync execution policy (ordered / round_robin /
+// random / least_busy) when a dispatch request did not explicitly specify a target host or forceLocal.
+// It returns a reachable online remote desktop host when the policy selects another host, or ("", "", false)
+// to execute locally (including when mode is "auto" or no preferred remote host is reachable).
+func (s *Service) resolvePolicyDispatchTarget(ctx context.Context, syncKeys []string) (hostID, hostName string, isRemote bool) {
+	if s == nil {
+		return "", "", false
+	}
+	st := s.currentSyncStatus(ctx)
+	if st == nil || !st.Enabled {
+		return "", "", false
+	}
+	selfHostID := strings.TrimSpace(s.currentSelfHostID(ctx))
+	if selfHostID == "" {
+		selfHostID = strings.TrimSpace(st.HostID)
+	}
+	if selfHostID == "" {
+		return "", "", false
+	}
+	rawMode := strings.TrimSpace(st.ExecMode)
+	mode := domain.NormalizeSyncExecMode(rawMode)
+	if rawMode == "" && strings.TrimSpace(st.PreferredExecHostID) != "" {
+		mode = domain.SyncExecModeOrdered
+	}
+	if mode == domain.SyncExecModeAuto {
+		return "", "", false
+	}
+
+	peerByLower := make(map[string]domain.SyncPeerProfile, len(st.Peers))
+	for _, p := range st.Peers {
+		if hid := strings.TrimSpace(p.HostID); hid != "" {
+			peerByLower[strings.ToLower(hid)] = p
+		}
+	}
+	isReachableRemote := func(hid string) (string, string, bool) {
+		clean := strings.TrimSpace(hid)
+		if clean == "" || strings.EqualFold(clean, selfHostID) {
+			return "", "", false
+		}
+		p, ok := peerByLower[strings.ToLower(clean)]
+		if !ok || !p.Online {
+			return "", "", false
+		}
+		if p.ConnectEnabled != nil && !*p.ConnectEnabled {
+			return "", "", false
+		}
+		if strings.EqualFold(strings.TrimSpace(p.Role), domain.SyncRoleMobileClient) {
+			return "", "", false
+		}
+		canon := fallbackNonEmpty(strings.TrimSpace(p.HostID), clean)
+		name := ""
+		if st.MemberAliases != nil {
+			for k, v := range st.MemberAliases {
+				if strings.EqualFold(strings.TrimSpace(k), canon) && strings.TrimSpace(v) != "" {
+					name = strings.TrimSpace(v)
+					break
+				}
+			}
+		}
+		if name == "" {
+			name = fallbackNonEmpty(strings.TrimSpace(p.HostName), canon)
+		}
+		return canon, name, true
+	}
+
+	if mode == domain.SyncExecModeOrdered {
+		order := st.ExecHostOrder
+		if len(order) == 0 && strings.TrimSpace(st.PreferredExecHostID) != "" {
+			order = []string{strings.TrimSpace(st.PreferredExecHostID)}
+		}
+		for _, raw := range order {
+			cand := strings.TrimSpace(raw)
+			if cand == "" {
+				continue
+			}
+			if strings.EqualFold(cand, selfHostID) {
+				return "", "", false
+			}
+			if rid, rname, ok := isReachableRemote(cand); ok {
+				return rid, rname, true
+			}
+		}
+	}
+
+	workKey := ""
+	for _, sk := range syncKeys {
+		if sTrim := strings.TrimSpace(sk); sTrim != "" {
+			workKey = "task:" + sTrim
+			break
+		}
+	}
+	chosen := ""
+	if eng := s.currentSyncEngine(); eng != nil {
+		if target, deferExec := eng.SelectExecHostForWork(ctx, workKey); deferExec && target != "" {
+			chosen = target
+		} else if !deferExec && target != "" {
+			return "", "", false
+		}
+	}
+	if chosen == "" {
+		chosen = strings.TrimSpace(st.ActiveExecHostID)
+	}
+	if rid, rname, ok := isReachableRemote(chosen); ok {
+		return rid, rname, true
+	}
+	return "", "", false
 }
 
 func (s *Service) buildRemoteDispatchPayload(ctx context.Context, req domain.DispatchRequest, targetHostID string, syncKeys []string) map[string]any {

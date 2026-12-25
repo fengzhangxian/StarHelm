@@ -6692,6 +6692,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			AutoCrossReview   bool                     `json:"autoCrossReview"`
 			ScheduleRunAt     string                   `json:"scheduleRunAt"`
 			TargetHostID      string                   `json:"targetHostId"`
+			ForceLocal        bool                     `json:"forceLocal"`
 			Attachments       []domain.AttachmentInput `json:"attachments"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.StationID) == "" {
@@ -6794,7 +6795,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			}
 		}
 		if schedRunAt == "" {
-			if targetHostID, targetHostName, syncKeys, isRemote, rErr := s.resolveRemoteDispatchTarget(pfCtx, req, false); rErr != nil {
+			if targetHostID, targetHostName, syncKeys, isRemote, rErr := s.resolveRemoteDispatchTarget(pfCtx, req, p.ForceLocal); rErr != nil {
 				return nil, rErr
 			} else if isRemote {
 				s.ensureTasksAndAttachmentsSyncedToPeer(pfCtx, targetHostID, cleanIDs, syncKeys)
@@ -8874,7 +8875,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			return nil, err
 		}
 		if _, ownerOnline, prepErr := s.bestEffortPeerHandoffPrepare(ctx, p.TaskID); ownerOnline && prepErr != nil && !p.ForceWithoutDelta {
-			return nil, fmt.Errorf("无法从原执行主机获取最新工作区改动（%v），为防丢失未提交代码已中止接管；请待网络恢复后重试或选择强制接管", prepErr)
+			if !strings.Contains(strings.ToLower(prepErr.Error()), "not a git repository") {
+				return nil, fmt.Errorf("无法从原执行主机获取最新工作区改动（%v），为防丢失未提交代码已中止接管；请待网络恢复后重试或选择强制接管", prepErr)
+			}
 		}
 		eng := s.ensureSyncEngine()
 		wtPath, hCtx, err := eng.HandoffTaskToLocal(ctx, p.TaskID)

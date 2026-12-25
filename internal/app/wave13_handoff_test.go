@@ -157,3 +157,28 @@ func TestWave13HandoffTaskToLocalAllowsOfflinePeerWithoutForce(t *testing.T) {
 		t.Fatalf("expected ownerHostId to transfer to self %q, got %q", svc.currentSelfHostID(ctx), tkAfter.OwnerHostID)
 	}
 }
+
+func TestWave13HandoffTaskToLocalAllowsNonGitWorkspacePeerPrepare(t *testing.T) {
+	ctx := context.Background()
+	svc, st, taskID := setupWave13HandoffTestService(t, true)
+
+	svc.callRemoteOwnerActionFn = func(_ context.Context, targetHostID, action string, payload map[string]any, timeout time.Duration) (connectproto.MobileRPCResponse, error) {
+		return connectproto.MobileRPCResponse{
+			OK:    false,
+			Code:  "rpc_error",
+			Error: "sync: detect repo identity: git rev-parse --show-toplevel: fatal: not a git repository (or any of the parent directories): .git",
+		}, nil
+	}
+
+	reqRaw, _ := json.Marshal(map[string]any{"taskId": taskID})
+	if _, err := svc.Call(ctx, "handoffTaskToLocal", reqRaw); err != nil {
+		t.Fatalf("expected non-git workspace handoff to succeed without forceWithoutDelta, got: %v", err)
+	}
+	tkAfter, err := st.GetTaskMeta(ctx, taskID)
+	if err != nil || tkAfter == nil {
+		t.Fatalf("GetTaskMeta: %v", err)
+	}
+	if tkAfter.OwnerHostID != svc.currentSelfHostID(ctx) {
+		t.Fatalf("expected ownerHostId to transfer to self %q, got %q", svc.currentSelfHostID(ctx), tkAfter.OwnerHostID)
+	}
+}

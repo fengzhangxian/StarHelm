@@ -3169,3 +3169,130 @@ func TestWave6_LocalDoneNoProbeNegativeCacheSingleProbeAndAttachmentDedupe(t *te
 		t.Fatalf("expected ensureTasksAndAttachmentsSyncedToPeer to abort remaining pushes on timeout, got %d pushes", got)
 	}
 }
+
+func TestResolveRemoteDispatchTargetHonorsExecPolicy(t *testing.T) {
+	ctx := context.Background()
+	stHome, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer stHome.Close()
+	now := time.Now().UTC()
+	if err := stHome.SaveTask(ctx, domain.Task{
+		ID:        "task_home_inbox",
+		SyncKey:   "local:home-policy-1",
+		Source:    domain.SourceLocal,
+		Title:     "需要按顺序优先派发的任务",
+		Status:    domain.StatusInbox,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("SaveTask: %v", err)
+	}
+	sched := scheduler.New(stHome, probe.New(), sources.NewSyncer(stHome), agents.NewRegistry(), nil, func(string, any) {})
+	svc := NewService(stHome, sched, nil, nil, true)
+	mgr := connect.NewManager(connect.Options{Store: stHome, RPCFn: svc.Call, SnapFn: sched.Snapshot})
+	defer mgr.Close()
+	svc.SetConnectManager(mgr)
+
+	homeID := "host-home-2"
+	companyID := "host-company-1"
+	laptopID := "host-laptop-3"
+	connTrue := true
+	connFalse := false
+
+	curStatus := &domain.SyncStatus{
+		Enabled:          true,
+		HostID:           homeID,
+		HostName:         "DESKTOP-HOME",
+		ExecMode:         domain.SyncExecModeOrdered,
+		ExecHostOrder:    []string{companyID, homeID, laptopID},
+		ActiveExecHostID: companyID,
+		MemberAliases: map[string]string{
+			companyID: "公司主机",
+			homeID:    "家里主机",
+			laptopID:  "笔记本",
+		},
+		Peers: []domain.SyncPeerProfile{
+			{HostID: companyID, HostName: "DESKTOP-COMPANY", Role: domain.SyncRoleDesktopAdmin, Online: true, ConnectEnabled: &connTrue},
+			{HostID: laptopID, HostName: "LAPTOP", Role: domain.SyncRoleDesktopAdmin, Online: true, ConnectEnabled: &connTrue},
+		},
+	}
+	coordHome := &stubAppSyncCoord{
+		enabled:      true,
+		selfHostID:   homeID,
+		selfHostName: "DESKTOP-HOME",
+		spaceID:      "space_policy_test",
+		status:       curStatus,
+	}
+	mgr.SetSyncCoordinator(coordHome)
+	svc.syncStatusFn = func(context.Context) *domain.SyncStatus { return curStatus }
+
+	// 1. All 3 online, ordered [company, home(self), laptop]: implicit dispatch from home MUST route to #1 company host!
+	hid, hname, _, isRemote, rErr := svc.resolveRemoteDispatchTarget(ctx, domain.DispatchRequest{
+		TaskIDs:   []string{"task_home_inbox"},
+		StationID: domain.StationClaude,
+		Strategy:  "single",
+	}, false)
+	if rErr != nil || !isRemote || hid != companyID || hname != "公司主机" {
+		t.Fatalf("expected ordered policy to route to #1 公司主机, got hid=%q hname=%q isRemote=%v err=%v", hid, hname, isRemote, rErr)
+	}
+
+	// 2. Explicit forceLocal=true MUST stay on home host even when #1 company host is online!
+	hid, _, _, isRemote, rErr = svc.resolveRemoteDispatchTarget(ctx, domain.DispatchRequest{
+		TaskIDs:   []string{"task_home_inbox"},
+		StationID: domain.StationClaude,
+		Strategy:  "single",
+	}, true)
+	if rErr != nil || isRemote || hid != "" {
+		t.Fatalf("expected forceLocal=true to stay local, got hid=%q isRemote=%v err=%v", hid, isRemote, rErr)
+	}
+
+	// 3. Explicit targetHostId=homeID (self) MUST stay local!
+	hid, _, _, isRemote, rErr = svc.resolveRemoteDispatchTarget(ctx, domain.DispatchRequest{
+		TaskIDs:      []string{"task_home_inbox"},
+		StationID:    domain.StationClaude,
+		Strategy:     "single",
+		TargetHostID: homeID,
+	}, false)
+	if rErr != nil || isRemote || hid != "" {
+		t.Fatalf("expected explicit self targetHostId to stay local, got hid=%q isRemote=%v err=%v", hid, isRemote, rErr)
+	}
+
+	// 4. When #1 company host has direct connect disabled, ordered policy falls through to #2 home (self -> local)!
+	curStatus.Peers[0].ConnectEnabled = &connFalse
+	hid, _, _, isRemote, rErr = svc.resolveRemoteDispatchTarget(ctx, domain.DispatchRequest{
+		TaskIDs:   []string{"task_home_inbox"},
+		StationID: domain.StationClaude,
+		Strategy:  "single",
+	}, false)
+	if rErr != nil || isRemote || hid != "" {
+		t.Fatalf("expected failover to #2 self when #1 connect disabled, got hid=%q isRemote=%v err=%v", hid, isRemote, rErr)
+	}
+
+	// 5. When order is [company(offline), laptop(online), home(self)], failover routes to #2 laptop!
+	curStatus.Peers[0].Online = false
+	curStatus.Peers[0].ConnectEnabled = &connTrue
+	curStatus.ExecHostOrder = []string{companyID, laptopID, homeID}
+	curStatus.ActiveExecHostID = laptopID
+	hid, hname, _, isRemote, rErr = svc.resolveRemoteDispatchTarget(ctx, domain.DispatchRequest{
+		TaskIDs:   []string{"task_home_inbox"},
+		StationID: domain.StationClaude,
+		Strategy:  "single",
+	}, false)
+	if rErr != nil || !isRemote || hid != laptopID || hname != "笔记本" {
+		t.Fatalf("expected failover to #2 笔记本, got hid=%q hname=%q isRemote=%v err=%v", hid, hname, isRemote, rErr)
+	}
+
+	// 6. Auto mode stays local for manual dispatch.
+	curStatus.ExecMode = domain.SyncExecModeAuto
+	curStatus.Peers[0].Online = true
+	hid, _, _, isRemote, rErr = svc.resolveRemoteDispatchTarget(ctx, domain.DispatchRequest{
+		TaskIDs:   []string{"task_home_inbox"},
+		StationID: domain.StationClaude,
+		Strategy:  "single",
+	}, false)
+	if rErr != nil || isRemote || hid != "" {
+		t.Fatalf("expected auto mode to stay local, got hid=%q isRemote=%v err=%v", hid, isRemote, rErr)
+	}
+}

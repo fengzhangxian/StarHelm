@@ -19217,21 +19217,38 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     ].join('');
   }
 
+  const QUICK_HOST_SELF_SENTINEL = '__self__';
+
   function getQuickDispatchTargetHost() {
+    const hosts = window.StarHelmSync?.getDispatchTargetHosts?.(ui.snap) || [];
+    if (hosts.length < 2) return '';
     let saved = '';
     try { saved = String(sessionStorage.getItem('starhelm_quick_host_id') || '').trim(); } catch {}
-    if (!saved) return '';
-    const hosts = window.StarHelmSync?.getDispatchTargetHosts?.(ui.snap) || [];
-    const hit = hosts.find(h => !h.isSelf && h.hostId === saved && h.reachable);
-    if (!hit) return '';
-    return hit.hostId;
+    if (saved === QUICK_HOST_SELF_SENTINEL) return '';
+    if (saved) {
+      const hit = hosts.find(h => !h.isSelf && h.hostId === saved && h.reachable);
+      if (hit) return hit.hostId;
+    }
+    const policyHost = window.StarHelmSync?.getPolicyDefaultDispatchHost?.(ui.snap);
+    if (policyHost && !policyHost.isSelf && policyHost.reachable) {
+      return policyHost.hostId;
+    }
+    return '';
   }
 
   function setQuickDispatchTargetHost(hostId) {
     const clean = String(hostId || '').trim();
     try {
-      if (clean) sessionStorage.setItem('starhelm_quick_host_id', clean);
-      else sessionStorage.removeItem('starhelm_quick_host_id');
+      if (clean) {
+        sessionStorage.setItem('starhelm_quick_host_id', clean);
+      } else {
+        const policyHost = window.StarHelmSync?.getPolicyDefaultDispatchHost?.(ui.snap);
+        if (policyHost && !policyHost.isSelf) {
+          sessionStorage.setItem('starhelm_quick_host_id', QUICK_HOST_SELF_SENTINEL);
+        } else {
+          sessionStorage.removeItem('starhelm_quick_host_id');
+        }
+      }
     } catch {}
   }
 
@@ -19357,7 +19374,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         stationId: st.id,
         strategy: 'single',
         repoPath: isRemote ? '' : repoPath,
-        ...(isRemote ? { targetHostId: targetHost.hostId, ...(repoCanonicalId ? { repoCanonicalId } : {}) } : {}),
+        ...(isRemote ? { targetHostId: targetHost.hostId, ...(repoCanonicalId ? { repoCanonicalId } : {}) } : (hosts.length >= 2 ? { forceLocal: true } : {})),
         isCodeTask: isCode,
         mode: ov.defaultMode || ca?.defaultMode || 'autonomous_local',
         model: (ov.defaultModel || '').trim(),
@@ -19436,6 +19453,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (firstCand && sharedCandidates.every(c => c.toLowerCase() === firstCand.toLowerCase())) {
         const matchedHost = hosts.find(h => !h.isSelf && h.hostId.toLowerCase() === firstCand.toLowerCase() && h.reachable);
         if (matchedHost) initialHostId = matchedHost.hostId;
+      }
+      if (!initialHostId && presetTargetHostId === undefined) {
+        const policyHost = window.StarHelmSync?.getPolicyDefaultDispatchHost?.(ui.snap);
+        if (policyHost && !policyHost.isSelf && policyHost.reachable) {
+          initialHostId = policyHost.hostId;
+        }
       }
     }
     ui.pfTargetHostId = initialHostId;
@@ -19856,7 +19879,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         stationId: ui.pfBay,
         strategy: dispatchedIds.length >= 2 ? ui.pfStrategy : 'single',
         repoPath: isRemote ? '' : (repoVal === '__noncode__' ? '' : repoVal),
-        ...(isRemote ? { targetHostId: targetHost.hostId, ...(repoCanonicalId ? { repoCanonicalId } : {}) } : {}),
+        ...(isRemote ? { targetHostId: targetHost.hostId, ...(repoCanonicalId ? { repoCanonicalId } : {}) } : (hosts.length >= 2 ? { forceLocal: true } : {})),
         isCodeTask: isCode,
         mode: $('#pfMode')?.value || 'autonomous_local',
         model: ($('#pfModel')?.value || '').trim(),
