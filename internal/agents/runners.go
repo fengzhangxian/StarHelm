@@ -1691,15 +1691,34 @@ func sendOrcaTerminalInputWithOpts(ctx context.Context, exePath, termID, text st
 	}
 	usedWaitSubmit := isNormalPrompt && !noWaitSubmit && !alreadyWorking
 	out, errOut, err := runCmdSplitOutput(ctx, "", "", exePath, buildArgs(usedWaitSubmit)...)
-	if err != nil && usedWaitSubmit && isOrcaUnknownFlagErr(formatCmdErrDetail(out, errOut), "wait-submit") {
-		// Older Orca CLI binary does not support --wait-submit: remember & retry once cleanly without it!
-		orcaNoWaitSubmitExes.Store(exePath, true)
-		usedWaitSubmit = false
-		out, errOut, err = runCmdSplitOutput(ctx, "", "", exePath, buildArgs(false)...)
-	}
 	receipt := parseOrcaTerminalSendResp(out)
 	if err == nil && receipt.hasJSON && receipt.explicitFail {
 		err = errors.New(receipt.errMsg)
+	}
+	if err != nil && usedWaitSubmit {
+		detail := formatCmdErrDetail(out, errOut)
+		if detail == "" && receipt.errMsg != "" {
+			detail = receipt.errMsg
+		}
+		if isOrcaUnknownFlagErr(detail, "wait-submit") {
+			// Older Orca CLI binary does not support --wait-submit: remember & retry once cleanly without it!
+			orcaNoWaitSubmitExes.Store(exePath, true)
+			usedWaitSubmit = false
+			out, errOut, err = runCmdSplitOutput(ctx, "", "", exePath, buildArgs(false)...)
+			receipt = parseOrcaTerminalSendResp(out)
+			if err == nil && receipt.hasJSON && receipt.explicitFail {
+				err = errors.New(receipt.errMsg)
+			}
+		} else if isOrcaWaitSubmitUnsupportedErr(detail) {
+			// Newer Orca CLI refused --wait-submit before sending ANY input (e.g. older orca-terminal-host or
+			// runtime_unavailable verifying prompt-delivery support): retry once cleanly without --wait-submit.
+			usedWaitSubmit = false
+			out, errOut, err = runCmdSplitOutput(ctx, "", "", exePath, buildArgs(false)...)
+			receipt = parseOrcaTerminalSendResp(out)
+			if err == nil && receipt.hasJSON && receipt.explicitFail {
+				err = errors.New(receipt.errMsg)
+			}
+		}
 	}
 	finishNormalPrompt := func(baselineWorkingHint bool) error {
 		if isNormalPrompt {
@@ -1852,6 +1871,36 @@ func isOrcaUnknownFlagErr(detail, flag string) bool {
 		return false
 	}
 	return strings.Contains(low, "unknown") || strings.Contains(low, "unexpected") || strings.Contains(low, "unrecognized") || strings.Contains(low, "invalid")
+}
+
+// isOrcaWaitSubmitUnsupportedErr reports whether a newer Orca CLI refused `--wait-submit` before
+// writing any bytes to the terminal (for example when talking to an older `orca-terminal-host` or
+// when prompt-delivery capability verification returns `runtime_unavailable`). Because Orca guarantees
+// no input was sent, retrying once without `--wait-submit` is safe and will not duplicate input.
+func isOrcaWaitSubmitUnsupportedErr(detail string) bool {
+	low := strings.ToLower(strings.TrimSpace(detail))
+	if low == "" {
+		return false
+	}
+	if strings.Contains(low, "prompt-delivery") {
+		return strings.Contains(low, "no input was") ||
+			strings.Contains(low, "could not verify") ||
+			strings.Contains(low, "runtime_unavailable") ||
+			strings.Contains(low, "unsupported") ||
+			strings.Contains(low, "not supported") ||
+			strings.Contains(low, "does not support") ||
+			strings.Contains(low, "refused") ||
+			strings.Contains(low, "old-host") ||
+			strings.Contains(low, "older host")
+	}
+	if strings.Contains(low, "wait-submit") || strings.Contains(low, "old-host") || strings.Contains(low, "older host") {
+		return strings.Contains(low, "no input was") ||
+			strings.Contains(low, "unsupported") ||
+			strings.Contains(low, "not supported") ||
+			strings.Contains(low, "does not support") ||
+			strings.Contains(low, "refused")
+	}
+	return false
 }
 
 type orcaSendReceipt struct {
@@ -4059,9 +4108,29 @@ func (o *orcaSession) run() {
 				}
 				args = append(args, "--json")
 				sOut, sErrOut, sErr := runCmdSplitOutput(sCtx, "", "", spec.ExecutablePath, args...)
-				if sErr != nil && !noWS && isOrcaUnknownFlagErr(formatCmdErrDetail(sOut, sErrOut), "wait-submit") {
-					orcaNoWaitSubmitExes.Store(spec.ExecutablePath, true)
-					sOut, sErrOut, sErr = runCmdSplitOutput(sCtx, "", "", spec.ExecutablePath, "terminal", "send", "--terminal", termID, "--text", promptArg, "--enter", "--json")
+				sRec := parseOrcaTerminalSendResp(sOut)
+				if sErr == nil && sRec.hasJSON && sRec.explicitFail {
+					sErr = errors.New(sRec.errMsg)
+				}
+				if sErr != nil && !noWS {
+					sDetail := formatCmdErrDetail(sOut, sErrOut)
+					if sDetail == "" && sRec.errMsg != "" {
+						sDetail = sRec.errMsg
+					}
+					if isOrcaUnknownFlagErr(sDetail, "wait-submit") {
+						orcaNoWaitSubmitExes.Store(spec.ExecutablePath, true)
+						sOut, sErrOut, sErr = runCmdSplitOutput(sCtx, "", "", spec.ExecutablePath, "terminal", "send", "--terminal", termID, "--text", promptArg, "--enter", "--json")
+						sRec = parseOrcaTerminalSendResp(sOut)
+						if sErr == nil && sRec.hasJSON && sRec.explicitFail {
+							sErr = errors.New(sRec.errMsg)
+						}
+					} else if isOrcaWaitSubmitUnsupportedErr(sDetail) {
+						sOut, sErrOut, sErr = runCmdSplitOutput(sCtx, "", "", spec.ExecutablePath, "terminal", "send", "--terminal", termID, "--text", promptArg, "--enter", "--json")
+						sRec = parseOrcaTerminalSendResp(sOut)
+						if sErr == nil && sRec.hasJSON && sRec.explicitFail {
+							sErr = errors.New(sRec.errMsg)
+						}
+					}
 				}
 				if sErr != nil {
 					detail := truncateLine(formatCmdErrDetail(sOut, sErrOut), 180)

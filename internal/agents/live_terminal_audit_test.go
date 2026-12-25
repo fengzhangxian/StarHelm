@@ -2,6 +2,9 @@ package agents
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -286,6 +289,96 @@ func TestIsOrcaUnknownFlagErr(t *testing.T) {
 	}
 	if isOrcaUnknownFlagErr("connection refused", "--wait-submit") {
 		t.Fatal("unrelated error must not trigger --wait-submit fallback")
+	}
+}
+
+func TestIsOrcaWaitSubmitUnsupportedErr(t *testing.T) {
+	realPromptDeliveryErr := `{"id":"local","ok":false,"error":{"code":"runtime_unavailable","message":"Orca could not verify prompt-delivery support, so no input was sent"}}`
+	if !isOrcaWaitSubmitUnsupportedErr(realPromptDeliveryErr) {
+		t.Fatal("expected runtime_unavailable prompt-delivery refusal to trigger fallback without --wait-submit")
+	}
+	oldHostErr := `{"id":"local","ok":false,"error":{"code":"unsupported","message":"old-host does not support --wait-submit; no input was sent"}}`
+	if !isOrcaWaitSubmitUnsupportedErr(oldHostErr) {
+		t.Fatal("expected old-host --wait-submit refusal to trigger fallback")
+	}
+	for _, nonMatch := range []string{
+		`{"id":"local","ok":false,"error":{"code":"runtime_unavailable","message":"Orca daemon is not running"}}`,
+		`{"id":"local","ok":false,"error":{"code":"agent_prompt_blocked","message":"permission menu open"}}`,
+		`timed out waiting for --wait-submit`,
+		`connection refused`,
+		`terminal not found`,
+	} {
+		if isOrcaWaitSubmitUnsupportedErr(nonMatch) {
+			t.Fatalf("must NOT retry without --wait-submit on %q", nonMatch)
+		}
+	}
+}
+
+func TestSendOrcaTerminalInputFallbackOnPromptDeliveryUnavailable(t *testing.T) {
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "invocations.log")
+	var exePath string
+	if runtime.GOOS == "windows" {
+		exePath = filepath.Join(dir, "orca-stub.cmd")
+		script := "@echo off\r\n" +
+			"setlocal enabledelayedexpansion\r\n" +
+			"echo %*>>\"" + logFile + "\"\r\n" +
+			"echo %* | findstr /C:\"terminal read\" >nul\r\n" +
+			"if %errorlevel%==0 (\r\n" +
+			"  echo {\"ok\":true,\"result\":{\"terminal\":{\"tail\":[\"ok\"]}}}\r\n" +
+			"  exit /b 0\r\n" +
+			")\r\n" +
+			"echo %* | findstr /C:\"--wait-submit\" >nul\r\n" +
+			"if %errorlevel%==0 (\r\n" +
+			"  echo {\"id\":\"local\",\"ok\":false,\"error\":{\"code\":\"runtime_unavailable\",\"message\":\"Orca could not verify prompt-delivery support, so no input was sent\"}}\r\n" +
+			"  exit /b 1\r\n" +
+			")\r\n" +
+			"echo {\"id\":\"local\",\"ok\":true,\"result\":{\"send\":{\"accepted\":true,\"prompt\":{\"provider\":\"old-host\",\"observation\":\"unsupported\"}}}}\r\n" +
+			"exit /b 0\r\n"
+		if err := os.WriteFile(exePath, []byte(script), 0o755); err != nil {
+			t.Fatalf("write windows stub: %v", err)
+		}
+	} else {
+		exePath = filepath.Join(dir, "orca-stub.sh")
+		script := "#!/bin/sh\n" +
+			"printf '%s\\n' \"$*\" >> \"" + logFile + "\"\n" +
+			"case \"$*\" in\n" +
+			"  *\"terminal read\"*) printf '%s\\n' '{\"ok\":true,\"result\":{\"terminal\":{\"tail\":[\"ok\"]}}}'; exit 0 ;;\n" +
+			"  *\"--wait-submit\"*) printf '%s\\n' '{\"id\":\"local\",\"ok\":false,\"error\":{\"code\":\"runtime_unavailable\",\"message\":\"Orca could not verify prompt-delivery support, so no input was sent\"}}'; exit 1 ;;\n" +
+			"  *) printf '%s\\n' '{\"id\":\"local\",\"ok\":true,\"result\":{\"send\":{\"accepted\":true,\"prompt\":{\"provider\":\"old-host\",\"observation\":\"unsupported\"}}}}'; exit 0 ;;\n" +
+			"esac\n"
+		if err := os.WriteFile(exePath, []byte(script), 0o755); err != nil {
+			t.Fatalf("write unix stub: %v", err)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := sendOrcaTerminalInputWithOpts(ctx, exePath, "term_old_host_1", "继续整理方案", true, false, false, false, false, "antigravity"); err != nil {
+		t.Fatalf("expected fallback without --wait-submit to succeed, got err: %v", err)
+	}
+	if _, permanentlyDisabled := orcaNoWaitSubmitExes.Load(exePath); permanentlyDisabled {
+		t.Fatalf("runtime_unavailable prompt-delivery refusal must NOT permanently disable --wait-submit for %s", exePath)
+	}
+	rawLog, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatalf("read stub log: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(rawLog)), "\n")
+	var sendLines []string
+	for _, ln := range lines {
+		if strings.Contains(ln, "terminal send") {
+			sendLines = append(sendLines, strings.TrimSpace(ln))
+		}
+	}
+	if len(sendLines) != 2 {
+		t.Fatalf("expected exactly 2 terminal send calls (with then without --wait-submit), got %d:\n%s", len(sendLines), string(rawLog))
+	}
+	if !strings.Contains(sendLines[0], "--wait-submit") {
+		t.Fatalf("first call should include --wait-submit, got: %s", sendLines[0])
+	}
+	if strings.Contains(sendLines[1], "--wait-submit") || !strings.Contains(sendLines[1], "--enter") {
+		t.Fatalf("second call should omit --wait-submit and keep --enter, got: %s", sendLines[1])
 	}
 }
 
