@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"starhelm/internal/domain"
 	"starhelm/internal/sysutil"
@@ -366,6 +367,16 @@ func BuildReviewDiffBatches(files []CodeupDiffFile, maxBatchChars int) []ReviewD
 			prodFiles = append(prodFiles, f)
 		}
 	}
+	sort.SliceStable(prodFiles, func(i, j int) bool {
+		pi := strings.ToLower(NormalizeDiffPath(fallbackStr(prodFiles[i].NewPath, prodFiles[i].OldPath)))
+		pj := strings.ToLower(NormalizeDiffPath(fallbackStr(prodFiles[j].NewPath, prodFiles[j].OldPath)))
+		return pi < pj
+	})
+	sort.SliceStable(testFiles, func(i, j int) bool {
+		pi := strings.ToLower(NormalizeDiffPath(fallbackStr(testFiles[i].NewPath, testFiles[i].OldPath)))
+		pj := strings.ToLower(NormalizeDiffPath(fallbackStr(testFiles[j].NewPath, testFiles[j].OldPath)))
+		return pi < pj
+	})
 	ordered := append(prodFiles, testFiles...)
 	if len(ordered) == 0 {
 		return []ReviewDiffBatch{{Index: 1, Total: 1}}
@@ -451,6 +462,349 @@ func BuildReviewDiffBatches(files []CodeupDiffFile, maxBatchChars int) []ReviewD
 		batches[i].Total = total
 	}
 	return batches
+}
+
+// ExtractChangedNewLines parses unified diffs and returns the set of new-file line numbers
+// actually modified ('+' lines, plus the nearest surviving new-file anchor line for pure '-' deletions).
+func ExtractChangedNewLines(files []CodeupDiffFile) map[string]map[int]bool {
+	out := make(map[string]map[int]bool, len(files))
+	for _, f := range files {
+		path := NormalizeDiffPath(fallbackStr(f.NewPath, f.OldPath))
+		if path == "" {
+			continue
+		}
+		lineSet := out[path]
+		if lineSet == nil {
+			lineSet = make(map[int]bool)
+			out[path] = lineSet
+		}
+		if strings.TrimSpace(f.Diff) == "" {
+			continue
+		}
+		lines := strings.Split(strings.ReplaceAll(f.Diff, "\r\n", "\n"), "\n")
+		newLine := 0
+		inHunk := false
+		for _, ln := range lines {
+			if strings.HasPrefix(ln, "diff --git") || strings.HasPrefix(ln, "index ") ||
+				strings.HasPrefix(ln, "--- ") || strings.HasPrefix(ln, "+++ ") {
+				continue
+			}
+			if m := hunkHeaderRe.FindStringSubmatch(ln); len(m) >= 4 {
+				nStart, _ := strconv.Atoi(m[3])
+				newLine = nStart
+				inHunk = true
+				continue
+			}
+			if !inHunk {
+				continue
+			}
+			if strings.HasPrefix(ln, "+") {
+				if newLine > 0 {
+					lineSet[newLine] = true
+				}
+				newLine++
+			} else if strings.HasPrefix(ln, "-") {
+				if newLine > 0 {
+					lineSet[newLine] = true
+				}
+			} else if strings.HasPrefix(ln, `\`) {
+				continue
+			} else if strings.HasPrefix(ln, " ") && newLine > 0 {
+				newLine++
+			}
+		}
+	}
+	return out
+}
+
+func diffPathsMatch(a, b string) bool {
+	na := strings.ToLower(NormalizeDiffPath(a))
+	nb := strings.ToLower(NormalizeDiffPath(b))
+	if na == "" || nb == "" {
+		return false
+	}
+	return na == nb || strings.HasSuffix(na, "/"+nb) || strings.HasSuffix(nb, "/"+na)
+}
+
+// FilterIncrementalDiffToMR filters commit-to-commit incremental diff files down to paths
+// that belong to the MR itself (or to unresolved previous findings), preventing target-branch
+// merges/rebases from polluting follow-up reviews with unrelated commits.
+func FilterIncrementalDiffToMR(fullDiffFiles, incDiffFiles []CodeupDiffFile, activePrevFindings []domain.CodeReviewFinding) []CodeupDiffFile {
+	if len(incDiffFiles) == 0 {
+		return nil
+	}
+	var allowed []string
+	seenAllowed := map[string]bool{}
+	addAllowed := func(p string) {
+		n := strings.ToLower(NormalizeDiffPath(p))
+		if n != "" && !seenAllowed[n] {
+			seenAllowed[n] = true
+			allowed = append(allowed, n)
+		}
+	}
+	for _, f := range fullDiffFiles {
+		addAllowed(f.NewPath)
+		addAllowed(f.OldPath)
+	}
+	for _, pf := range activePrevFindings {
+		addAllowed(pf.FilePath)
+	}
+	if len(allowed) == 0 {
+		return nil
+	}
+	var filtered []CodeupDiffFile
+	for _, inc := range incDiffFiles {
+		pNew := NormalizeDiffPath(inc.NewPath)
+		pOld := NormalizeDiffPath(inc.OldPath)
+		matched := false
+		for _, a := range allowed {
+			if (pNew != "" && diffPathsMatch(pNew, a)) || (pOld != "" && diffPathsMatch(pOld, a)) {
+				matched = true
+				break
+			}
+		}
+		if matched {
+			filtered = append(filtered, inc)
+		}
+	}
+	return filtered
+}
+
+// CollectFollowUpFindingSets splits historical findings into:
+// - activePrev: findings from the latest round that still require verification (included, and not PASS-accepted suggestions)
+// - dismissed: findings explicitly unchecked by the reviewer or non-blocker suggestions accepted via a PASS submission
+func CollectFollowUpFindingSets(history []domain.CodeReviewRoundRecord) (activePrev []domain.CodeReviewFinding, dismissed []domain.CodeReviewFinding) {
+	if len(history) == 0 {
+		return nil, nil
+	}
+	last := history[len(history)-1]
+	lastPassed := strings.EqualFold(strings.TrimSpace(last.SubmittedAs), "PASS")
+	seenDismissed := map[string]bool{}
+	addDismissed := func(f domain.CodeReviewFinding) {
+		k := strings.ToLower(NormalizeDiffPath(f.FilePath)) + "|" + strconv.Itoa(f.Line) + "|" + normalizeFindingTitle(f.Title)
+		if seenDismissed[k] {
+			return
+		}
+		seenDismissed[k] = true
+		dismissed = append(dismissed, f)
+	}
+
+	for _, f := range last.Findings {
+		if !f.Included {
+			addDismissed(f)
+			continue
+		}
+		if lastPassed && !strings.EqualFold(strings.TrimSpace(f.Severity), "blocker") {
+			addDismissed(f)
+			continue
+		}
+		activePrev = append(activePrev, f)
+	}
+
+	for _, r := range history[:len(history)-1] {
+		rPassed := strings.EqualFold(strings.TrimSpace(r.SubmittedAs), "PASS")
+		for _, f := range r.Findings {
+			if !f.Included || (rPassed && !strings.EqualFold(strings.TrimSpace(f.Severity), "blocker")) {
+				// Do not mark as dismissed if the latest round explicitly still tracks it as active.
+				stillActive := false
+				for _, af := range activePrev {
+					if diffPathsMatch(f.FilePath, af.FilePath) && (findingTitlesSimilar(f.Title, af.Title) || (f.Line > 0 && af.Line > 0 && absInt(f.Line-af.Line) <= 5)) {
+						stillActive = true
+						break
+					}
+				}
+				if !stillActive {
+					addDismissed(f)
+				}
+			}
+		}
+	}
+	return activePrev, dismissed
+}
+
+// SelectIncrementalReviewFiles selects only the subset of MR diff files touched in the latest
+// incremental push or referenced by unresolved previous findings, skipping untouched files from
+// earlier rounds so follow-up reviews stay fast and never re-nitpick already-cleared code.
+func SelectIncrementalReviewFiles(fullDiffFiles, mrIncDiffFiles []CodeupDiffFile, activePrevFindings []domain.CodeReviewFinding) (scoped []CodeupDiffFile, skippedCount int, usedIncremental bool) {
+	if len(fullDiffFiles) == 0 {
+		return nil, 0, true
+	}
+	var targets []string
+	seenTarget := map[string]bool{}
+	addTarget := func(p string) {
+		n := strings.ToLower(NormalizeDiffPath(p))
+		if n != "" && !seenTarget[n] {
+			seenTarget[n] = true
+			targets = append(targets, n)
+		}
+	}
+	for _, inc := range mrIncDiffFiles {
+		addTarget(inc.NewPath)
+		addTarget(inc.OldPath)
+	}
+	for _, pf := range activePrevFindings {
+		addTarget(pf.FilePath)
+	}
+	for _, f := range fullDiffFiles {
+		pNew := NormalizeDiffPath(f.NewPath)
+		pOld := NormalizeDiffPath(f.OldPath)
+		matched := false
+		for _, t := range targets {
+			if (pNew != "" && diffPathsMatch(pNew, t)) || (pOld != "" && diffPathsMatch(pOld, t)) {
+				matched = true
+				break
+			}
+		}
+		if matched {
+			scoped = append(scoped, f)
+		}
+	}
+	skippedCount = len(fullDiffFiles) - len(scoped)
+	return scoped, skippedCount, true
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+func normalizeFindingTitle(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func findingTitlesSimilar(a, b string) bool {
+	na := normalizeFindingTitle(a)
+	nb := normalizeFindingTitle(b)
+	if na == "" || nb == "" {
+		return false
+	}
+	if na == nb {
+		return true
+	}
+	ra := []rune(na)
+	rb := []rune(nb)
+	minLen := len(ra)
+	if len(rb) < minLen {
+		minLen = len(rb)
+	}
+	if minLen >= 6 && (strings.Contains(na, nb) || strings.Contains(nb, na)) {
+		return true
+	}
+	if len(ra) < 2 || len(rb) < 2 {
+		return false
+	}
+	// Character bigram Dice similarity handles minor phrasing edits like "仍存在..." vs "存在...".
+	bgA := make(map[string]int, len(ra)-1)
+	for i := 0; i < len(ra)-1; i++ {
+		bgA[string(ra[i:i+2])]++
+	}
+	inter := 0
+	for i := 0; i < len(rb)-1; i++ {
+		g := string(rb[i : i+2])
+		if bgA[g] > 0 {
+			inter++
+			bgA[g]--
+		}
+	}
+	dice := float64(2*inter) / float64((len(ra)-1)+(len(rb)-1))
+	return dice >= 0.48
+}
+
+func isLineTouchedInIncremental(filePath string, line int, incChangedLines map[string]map[int]bool) bool {
+	if len(incChangedLines) == 0 {
+		return false
+	}
+	var lineSet map[int]bool
+	norm := NormalizeDiffPath(filePath)
+	if ls, ok := incChangedLines[norm]; ok {
+		lineSet = ls
+	} else {
+		for k, ls := range incChangedLines {
+			if diffPathsMatch(k, norm) {
+				lineSet = ls
+				break
+			}
+		}
+	}
+	if lineSet == nil {
+		return false
+	}
+	if line <= 0 {
+		return true
+	}
+	for delta := -5; delta <= 5; delta++ {
+		if line+delta > 0 && lineSet[line+delta] {
+			return true
+		}
+	}
+	return false
+}
+
+func findingMatchesHistoryList(f ParsedReviewFinding, list []domain.CodeReviewFinding) bool {
+	for _, h := range list {
+		if !diffPathsMatch(f.FilePath, h.FilePath) {
+			continue
+		}
+		if findingTitlesSimilar(f.Title, h.Title) {
+			return true
+		}
+		if f.Line > 0 && h.Line > 0 && absInt(f.Line-h.Line) <= 5 {
+			return true
+		}
+	}
+	return false
+}
+
+// FilterFollowUpFindings deterministically enforces re-review convergence:
+// - All blocker findings are always preserved.
+// - Non-blocker suggestions on untouched lines that were previously dismissed/PASS-accepted are dropped.
+// - When incremental diff line data is available, brand-new non-blocker suggestions on lines untouched
+//   in this push (and not matching an unresolved previous finding) are dropped.
+// - If all findings are filtered away, verdict converges cleanly to "pass".
+func FilterFollowUpFindings(
+	parsed ParsedReviewOutput,
+	incChangedLines map[string]map[int]bool,
+	hasIncrementalDiff bool,
+	activePrev, dismissed []domain.CodeReviewFinding,
+) (ParsedReviewOutput, int) {
+	if len(parsed.Findings) == 0 {
+		return parsed, 0
+	}
+	kept := make([]ParsedReviewFinding, 0, len(parsed.Findings))
+	dropped := 0
+	for _, f := range parsed.Findings {
+		if strings.EqualFold(strings.TrimSpace(f.Severity), "blocker") {
+			kept = append(kept, f)
+			continue
+		}
+		touched := hasIncrementalDiff && isLineTouchedInIncremental(f.FilePath, f.Line, incChangedLines)
+		if !touched && findingMatchesHistoryList(f, dismissed) {
+			dropped++
+			continue
+		}
+		if hasIncrementalDiff && !touched && !findingMatchesHistoryList(f, activePrev) {
+			dropped++
+			continue
+		}
+		kept = append(kept, f)
+	}
+	if dropped == 0 {
+		return parsed, 0
+	}
+	parsed.Findings = kept
+	if len(kept) == 0 {
+		parsed.Verdict = "pass"
+		parsed.Summary = "已核对上一轮问题修复及本轮增量改动，未发现新的实质问题，已通过。"
+	}
+	return parsed, dropped
 }
 
 // ValidateInlineTarget checks whether (filePath, line) can safely be posted as a Yunxiao INLINE_COMMENT.

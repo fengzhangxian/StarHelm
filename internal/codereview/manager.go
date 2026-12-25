@@ -1894,18 +1894,43 @@ func (m *Manager) executeReviewWithMode(ctx context.Context, id string, gen uint
 	item.DeletedLines = annotated.TotalDeleted
 	item.DiffPreview = annotated.PreviewText
 
-	// Compute incremental diff when re-reviewing a newer commit after a previous round.
+	// Compute incremental diff & follow-up convergence state when re-reviewing after a previous round.
 	var prevRound *domain.CodeReviewRoundRecord
+	var priorRounds []domain.CodeReviewRoundRecord
+	var activePrevFindings []domain.CodeReviewFinding
+	var dismissedFindings []domain.CodeReviewFinding
 	var incDiffText string
+	var mrIncFiles []CodeupDiffFile
+	var incChangedLines map[string]map[int]bool
+	hasIncrementalDiff := false
 	if len(item.History) > 0 {
 		last := item.History[len(item.History)-1]
 		prevRound = &last
+		if len(item.History) > 1 {
+			priorRounds = item.History[:len(item.History)-1]
+		}
+		activePrevFindings, dismissedFindings = CollectFollowUpFindingSets(item.History)
 		if last.CommitSHA != "" && toPS.CommitID != "" && last.CommitSHA != toPS.CommitID {
-			if incFiles, iErr := m.codeup.CompareDiff(workCtx, cfg, orgID, repoRef, last.CommitSHA, toPS.CommitID); iErr == nil && len(incFiles) > 0 {
-				incDiffText = AnnotateUnifiedDiff(incFiles, 12000, 0).AnnotatedText
+			rawIncFiles, iErr := m.codeup.CompareDiff(workCtx, cfg, orgID, repoRef, last.CommitSHA, toPS.CommitID)
+			if (iErr != nil || len(rawIncFiles) == 0) && localRepoPath != "" {
+				if localInc, lErr := ReadLocalGitDiffFallback(workCtx, localRepoPath, last.CommitSHA, toPS.CommitID); lErr == nil && len(localInc) > 0 {
+					rawIncFiles = localInc
+					iErr = nil
+				}
+			}
+			if iErr == nil && len(rawIncFiles) > 0 {
+				hasIncrementalDiff = true
+				mrIncFiles = FilterIncrementalDiffToMR(diffFiles, rawIncFiles, activePrevFindings)
+				if len(mrIncFiles) > 0 {
+					incDiffText = AnnotateUnifiedDiff(mrIncFiles, 12000, 0).AnnotatedText
+					incChangedLines = ExtractChangedNewLines(mrIncFiles)
+				} else {
+					incDiffText = AnnotateUnifiedDiff(rawIncFiles, 12000, 0).AnnotatedText
+				}
 			}
 		}
 	}
+	isFollowUp := prevRound != nil && !isManualTrigger && item.TriggerSource != "manual"
 
 	riskFlags, highRisk := EvaluateRiskGuardrails(mr, annotated.FileStats, annotated.TotalAdded, annotated.TotalDeleted, crCfg)
 	item.RiskFlags = riskFlags
@@ -1928,192 +1953,242 @@ func (m *Manager) executeReviewWithMode(ctx context.Context, id string, gen uint
 		prefStation = ""
 	}
 
-	// Partition all changed files into complete, non-truncated review batches so large MRs
-	// (30~100+ files) achieve 100% file coverage in fast parallel 1-shot turns without 60KB truncation
-	// or slow unbounded local-disk tool loops.
-	batches := BuildReviewDiffBatches(diffFiles, 48000)
-	updateProgress(
-		fmt.Sprintf("AI 正在审查 %d 个变更文件（共 %d 批）…", len(annotated.FileStats), len(batches)),
-		"", 0, len(batches), true,
-	)
-
-	var doneBatchesMu sync.Mutex
-	completedBatches := 0
-
-	runOneBatch := func(bCtx context.Context, batch ReviewDiffBatch) (ParsedReviewOutput, string, error) {
-		sysPrompt, userPrompt, allowTools := BuildReviewPrompt(ReviewPromptInput{
-			MR:                 mr,
-			AnnotatedDiff:      batch.AnnotatedText,
-			IncrementalDiff:    incDiffText,
-			FileStats:          annotated.FileStats,
-			TotalAdded:         annotated.TotalAdded,
-			TotalDeleted:       annotated.TotalDeleted,
-			DiffTruncated:      batch.Truncated,
-			LocalRepoPath:      localRepoPath,
-			LocalRepoName:      localRepoName,
-			GlobalRules:        crCfg.GlobalRules,
-			RepoRules:          repoRule,
-			PreviousRound:      prevRound,
-			PassCommentHint:    crCfg.PassCommentTemplate,
-			ExtraInstruction:   extraHint,
-			LinkedWorkitemInfo: linkedWorkitemInfo,
-			AlibabaP3CEnabled:  crCfg.IsAlibabaP3CEnabled(),
-			BatchIndex:         batch.Index,
-			BatchTotal:         batch.Total,
-			BatchFiles:         batch.Files,
-		})
-		workDir := ""
-		if allowTools {
-			workDir = localRepoPath
+	// On automatic incremental follow-up rounds, scope review batches strictly to files touched in
+	// the latest push plus files with unresolved previous findings so untouched files from earlier
+	// rounds are not re-scanned and cannot trigger endless new minor suggestions.
+	reviewFiles := diffFiles
+	skippedUnchanged := 0
+	usedIncrementalScope := false
+	if isFollowUp && hasIncrementalDiff && len(diffFiles) > 0 {
+		scoped, skipped, okInc := SelectIncrementalReviewFiles(diffFiles, mrIncFiles, activePrevFindings)
+		if okInc && (len(scoped) > 0 || len(mrIncFiles) > 0 || len(activePrevFindings) == 0) {
+			reviewFiles = scoped
+			skippedUnchanged = skipped
+			usedIncrementalScope = skipped > 0 || len(scoped) == 0
 		}
-		var lastErr error
-		for attempt := 0; attempt < 2; attempt++ {
-			if bCtx.Err() != nil {
-				return ParsedReviewOutput{}, "", bCtx.Err()
+	}
+	prevBriefText := ""
+	if prevRound != nil {
+		prevBriefText = fallbackStr(prevRound.ChangeBrief, item.ChangeBrief)
+	}
+	hasPrevBrief := prevBriefText != ""
+
+	var parsed ParsedReviewOutput
+	engine := ""
+	// Fast-path when an incremental push (e.g. clean target-branch merge) modified zero MR files
+	// and there are zero unresolved findings from the previous round.
+	if isFollowUp && usedIncrementalScope && len(reviewFiles) == 0 && len(mrIncFiles) == 0 && len(activePrevFindings) == 0 {
+		parsed = ParsedReviewOutput{
+			Verdict:     "pass",
+			Summary:     "本轮推送未改动当前 MR 的变更文件，上一轮无未决问题，已通过。",
+			ChangeBrief: prevRound.ChangeBrief,
+		}
+		engine = prevRound.Engine
+	} else {
+		// Partition review files into complete, non-truncated review batches so large MRs
+		// (30~100+ files) achieve 100% file coverage in fast parallel 1-shot turns without 60KB truncation
+		// or slow unbounded local-disk tool loops.
+		batches := BuildReviewDiffBatches(reviewFiles, 48000)
+		if usedIncrementalScope && skippedUnchanged > 0 {
+			updateProgress(
+				fmt.Sprintf("AI 正在增量复审 %d/%d 个变动文件（跳过 %d 个未改动文件，共 %d 批）…", len(reviewFiles), len(diffFiles), skippedUnchanged, len(batches)),
+				"", 0, len(batches), true,
+			)
+		} else {
+			updateProgress(
+				fmt.Sprintf("AI 正在审查 %d 个变更文件（共 %d 批）…", len(annotated.FileStats), len(batches)),
+				"", 0, len(batches), true,
+			)
+		}
+
+		var doneBatchesMu sync.Mutex
+		completedBatches := 0
+
+		runOneBatch := func(bCtx context.Context, batch ReviewDiffBatch) (ParsedReviewOutput, string, error) {
+			sysPrompt, userPrompt, allowTools := BuildReviewPrompt(ReviewPromptInput{
+				MR:                    mr,
+				AnnotatedDiff:         batch.AnnotatedText,
+				IncrementalDiff:       incDiffText,
+				FileStats:             annotated.FileStats,
+				TotalAdded:            annotated.TotalAdded,
+				TotalDeleted:          annotated.TotalDeleted,
+				DiffTruncated:         batch.Truncated,
+				LocalRepoPath:         localRepoPath,
+				LocalRepoName:         localRepoName,
+				GlobalRules:           crCfg.GlobalRules,
+				RepoRules:             repoRule,
+				PreviousRound:         prevRound,
+				PriorRounds:           priorRounds,
+				ActivePrevFindings:    activePrevFindings,
+				DismissedFindings:     dismissedFindings,
+				IncrementalScoped:     usedIncrementalScope,
+				SkippedUnchangedCount: skippedUnchanged,
+				HasPrevChangeBrief:    hasPrevBrief,
+				PassCommentHint:       crCfg.PassCommentTemplate,
+				ExtraInstruction:      extraHint,
+				LinkedWorkitemInfo:    linkedWorkitemInfo,
+				AlibabaP3CEnabled:     crCfg.IsAlibabaP3CEnabled(),
+				BatchIndex:            batch.Index,
+				BatchTotal:            batch.Total,
+				BatchFiles:            batch.Files,
+			})
+			workDir := ""
+			if allowTools {
+				workDir = localRepoPath
 			}
-			raw, eng, aiErr := m.runAIFn(bCtx, cfg, stations, sources.HelperAIOptions{
-				PreferredEngine:    prefStation,
-				SubAgent:           strings.TrimSpace(crCfg.SubAgent),
-				StrictEngine:       strictEngine,
-				Model:              strings.TrimSpace(crCfg.Model),
-				SystemPrompt:       sysPrompt,
-				UserPrompt:         userPrompt,
-				Temperature:        0,
-				NoTimeout:          true,
-				WorkDir:            workDir,
-				AllowReadOnlyTools: allowTools,
-				Effort:             strings.TrimSpace(crCfg.Effort),
-				ExecMode:           agents.HeadlessModeEphemeral,
-				OnStatus: func(st string) {
-					if s := strings.TrimSpace(st); s != "" {
-						updateProgress(s, "", -1, len(batches), false)
+			var lastErr error
+			for attempt := 0; attempt < 2; attempt++ {
+				if bCtx.Err() != nil {
+					return ParsedReviewOutput{}, "", bCtx.Err()
+				}
+				raw, eng, aiErr := m.runAIFn(bCtx, cfg, stations, sources.HelperAIOptions{
+					PreferredEngine:    prefStation,
+					SubAgent:           strings.TrimSpace(crCfg.SubAgent),
+					StrictEngine:       strictEngine,
+					Model:              strings.TrimSpace(crCfg.Model),
+					SystemPrompt:       sysPrompt,
+					UserPrompt:         userPrompt,
+					Temperature:        0,
+					NoTimeout:          true,
+					WorkDir:            workDir,
+					AllowReadOnlyTools: allowTools,
+					Effort:             strings.TrimSpace(crCfg.Effort),
+					ExecMode:           agents.HeadlessModeEphemeral,
+					OnStatus: func(st string) {
+						if s := strings.TrimSpace(st); s != "" {
+							updateProgress(s, "", -1, len(batches), false)
+						}
+					},
+					OnChunk: func(partial, engName string) {
+						chunkLen := len([]rune(partial))
+						doneBatchesMu.Lock()
+						doneNow := completedBatches
+						doneBatchesMu.Unlock()
+						engPrefix := ""
+						if strings.TrimSpace(engName) != "" {
+							engPrefix = engName + " · "
+						}
+						if len(batches) > 1 {
+							updateProgress(
+								fmt.Sprintf("AI 并行审查中（已完成 %d/%d 批）…", doneNow, len(batches)),
+								fmt.Sprintf("%s第 %d 批已输出约 %d 字", engPrefix, batch.Index, chunkLen),
+								doneNow, len(batches), false,
+							)
+						} else {
+							updateProgress("AI 正在生成评审结论…", fmt.Sprintf("%s已生成约 %d 字", engPrefix, chunkLen), 0, 1, false)
+						}
+					},
+				})
+				if aiErr != nil {
+					lastErr = aiErr
+					// Only retry automatically when multi-batch transient failure occurs on attempt 0
+					if len(batches) > 1 && attempt == 0 && bCtx.Err() == nil {
+						continue
 					}
-				},
-				OnChunk: func(partial, engName string) {
-					chunkLen := len([]rune(partial))
+					return ParsedReviewOutput{}, eng, aiErr
+				}
+				p, ok := ParseReviewAIJSON(raw)
+				if ok {
 					doneBatchesMu.Lock()
+					completedBatches++
 					doneNow := completedBatches
 					doneBatchesMu.Unlock()
-					engPrefix := ""
-					if strings.TrimSpace(engName) != "" {
-						engPrefix = engName + " · "
-					}
-					if len(batches) > 1 {
-						updateProgress(
-							fmt.Sprintf("AI 并行审查中（已完成 %d/%d 批）…", doneNow, len(batches)),
-							fmt.Sprintf("%s第 %d 批已输出约 %d 字", engPrefix, batch.Index, chunkLen),
-							doneNow, len(batches), false,
-						)
-					} else {
-						updateProgress("AI 正在生成评审结论…", fmt.Sprintf("%s已生成约 %d 字", engPrefix, chunkLen), 0, 1, false)
-					}
-				},
-			})
-			if aiErr != nil {
-				lastErr = aiErr
-				// Only retry automatically when multi-batch transient failure occurs on attempt 0
-				if len(batches) > 1 && attempt == 0 && bCtx.Err() == nil {
-					continue
+					updateProgress(
+						fmt.Sprintf("已完成 %d/%d 批审查，正在校验行号…", doneNow, len(batches)),
+						"", doneNow, len(batches), true,
+					)
+					return p, eng, nil
 				}
-				return ParsedReviewOutput{}, eng, aiErr
+				preview := truncateRunes(strings.ReplaceAll(strings.TrimSpace(raw), "\n", " "), 80)
+				lastErr = fmt.Errorf("AI 返回格式无法解析（%s）", preview)
 			}
-			p, ok := ParseReviewAIJSON(raw)
-			if ok {
-				doneBatchesMu.Lock()
-				completedBatches++
-				doneNow := completedBatches
-				doneBatchesMu.Unlock()
-				updateProgress(
-					fmt.Sprintf("已完成 %d/%d 批审查，正在校验行号…", doneNow, len(batches)),
-					"", doneNow, len(batches), true,
-				)
-				return p, eng, nil
-			}
-			preview := truncateRunes(strings.ReplaceAll(strings.TrimSpace(raw), "\n", " "), 80)
-			lastErr = fmt.Errorf("AI 返回格式无法解析（%s）", preview)
+			return ParsedReviewOutput{}, "", lastErr
 		}
-		return ParsedReviewOutput{}, "", lastErr
-	}
 
-	batchOutputs := make([]ParsedReviewOutput, len(batches))
-	batchEngines := make([]string, len(batches))
-	batchErrs := make([]error, len(batches))
+		batchOutputs := make([]ParsedReviewOutput, len(batches))
+		batchEngines := make([]string, len(batches))
+		batchErrs := make([]error, len(batches))
 
-	if len(batches) == 1 {
-		batchOutputs[0], batchEngines[0], batchErrs[0] = runOneBatch(workCtx, batches[0])
-	} else {
-		// Run up to 2 batches concurrently so large 3~6 batch MRs complete in ~30-60s total.
-		sem := make(chan struct{}, 2)
-		var wg sync.WaitGroup
-		for i, b := range batches {
-			wg.Add(1)
-			go func(idx int, batch ReviewDiffBatch) {
-				defer wg.Done()
-				select {
-				case sem <- struct{}{}:
-					defer func() { <-sem }()
-				case <-workCtx.Done():
-					batchErrs[idx] = workCtx.Err()
-					return
+		if len(batches) == 1 {
+			batchOutputs[0], batchEngines[0], batchErrs[0] = runOneBatch(workCtx, batches[0])
+		} else {
+			// Run up to 2 batches concurrently so large 3~6 batch MRs complete in ~30-60s total.
+			sem := make(chan struct{}, 2)
+			var wg sync.WaitGroup
+			for i, b := range batches {
+				wg.Add(1)
+				go func(idx int, batch ReviewDiffBatch) {
+					defer wg.Done()
+					select {
+					case sem <- struct{}{}:
+						defer func() { <-sem }()
+					case <-workCtx.Done():
+						batchErrs[idx] = workCtx.Err()
+						return
+					}
+					batchOutputs[idx], batchEngines[idx], batchErrs[idx] = runOneBatch(workCtx, batch)
+				}(i, b)
+			}
+			wg.Wait()
+		}
+
+		if leaseLost.Load() || workCtx.Err() != nil || !m.isCurrentRun(id, gen) {
+			return
+		}
+		var firstErr error
+		for i := range batches {
+			if batchErrs[i] != nil && firstErr == nil {
+				firstErr = batchErrs[i]
+			}
+			if engine == "" && batchEngines[i] != "" {
+				engine = batchEngines[i]
+			}
+		}
+		if firstErr != nil {
+			fail("AI 评审执行失败：" + firstErr.Error())
+			return
+		}
+		parsed = MergeBatchReviewOutputs(batchOutputs)
+		if isFollowUp {
+			parsed, _ = FilterFollowUpFindings(parsed, incChangedLines, hasIncrementalDiff, activePrevFindings, dismissedFindings)
+		}
+		if usedIncrementalScope && hasPrevBrief {
+			parsed.ChangeBrief = MergeFollowUpChangeBrief(prevBriefText, parsed.ChangeBrief)
+		} else if len(batches) > 1 && m.runAIFn != nil && !leaseLost.Load() && workCtx.Err() == nil && m.isCurrentRun(id, gen) {
+			nonEmptyBriefs := make([]string, 0, len(batchOutputs))
+			for _, bo := range batchOutputs {
+				if cb := strings.TrimSpace(bo.ChangeBrief); cb != "" {
+					nonEmptyBriefs = append(nonEmptyBriefs, cb)
 				}
-				batchOutputs[idx], batchEngines[idx], batchErrs[idx] = runOneBatch(workCtx, batch)
-			}(i, b)
-		}
-		wg.Wait()
-	}
-
-	if leaseLost.Load() || workCtx.Err() != nil || !m.isCurrentRun(id, gen) {
-		return
-	}
-	var firstErr error
-	engine := ""
-	for i := range batches {
-		if batchErrs[i] != nil && firstErr == nil {
-			firstErr = batchErrs[i]
-		}
-		if engine == "" && batchEngines[i] != "" {
-			engine = batchEngines[i]
-		}
-	}
-	if firstErr != nil {
-		fail("AI 评审执行失败：" + firstErr.Error())
-		return
-	}
-	parsed := MergeBatchReviewOutputs(batchOutputs)
-	if len(batches) > 1 && m.runAIFn != nil && !leaseLost.Load() && workCtx.Err() == nil && m.isCurrentRun(id, gen) {
-		nonEmptyBriefs := make([]string, 0, len(batchOutputs))
-		for _, bo := range batchOutputs {
-			if cb := strings.TrimSpace(bo.ChangeBrief); cb != "" {
-				nonEmptyBriefs = append(nonEmptyBriefs, cb)
 			}
-		}
-		if len(nonEmptyBriefs) >= 2 {
-			updateProgress("正在汇总多批次改动解读…", "", len(batches), len(batches), true)
-			synSys, synUser := BuildSynthesizeChangeBriefPrompt(ReviewPromptInput{
-				MR:                 mr,
-				FileStats:          annotated.FileStats,
-				TotalAdded:         annotated.TotalAdded,
-				TotalDeleted:       annotated.TotalDeleted,
-				LinkedWorkitemInfo: linkedWorkitemInfo,
-			}, nonEmptyBriefs)
-			synCtx, synCancel := context.WithTimeout(workCtx, 45*time.Second)
-			synRaw, _, synErr := m.runAIFn(synCtx, cfg, stations, sources.HelperAIOptions{
-				PreferredEngine:  prefStation,
-				SubAgent:         strings.TrimSpace(crCfg.SubAgent),
-				StrictEngine:     strictEngine,
-				Model:            strings.TrimSpace(crCfg.Model),
-				SystemPrompt:     synSys,
-				UserPrompt:       synUser,
-				Temperature:      0,
-				Timeout:          45 * time.Second,
-				BackgroundBudget: false,
-				Effort:           strings.TrimSpace(crCfg.Effort),
-				ExecMode:         agents.HeadlessModeEphemeral,
-			})
-			synCancel()
-			if synErr == nil {
-				if unified := ParseChangeBriefOutput(synRaw); unified != "" {
-					parsed.ChangeBrief = unified
+			if len(nonEmptyBriefs) >= 2 {
+				updateProgress("正在汇总多批次改动解读…", "", len(batches), len(batches), true)
+				synSys, synUser := BuildSynthesizeChangeBriefPrompt(ReviewPromptInput{
+					MR:                 mr,
+					FileStats:          annotated.FileStats,
+					TotalAdded:         annotated.TotalAdded,
+					TotalDeleted:       annotated.TotalDeleted,
+					LinkedWorkitemInfo: linkedWorkitemInfo,
+				}, nonEmptyBriefs)
+				synCtx, synCancel := context.WithTimeout(workCtx, 45*time.Second)
+				synRaw, _, synErr := m.runAIFn(synCtx, cfg, stations, sources.HelperAIOptions{
+					PreferredEngine:  prefStation,
+					SubAgent:         strings.TrimSpace(crCfg.SubAgent),
+					StrictEngine:     strictEngine,
+					Model:            strings.TrimSpace(crCfg.Model),
+					SystemPrompt:     synSys,
+					UserPrompt:       synUser,
+					Temperature:      0,
+					Timeout:          45 * time.Second,
+					BackgroundBudget: false,
+					Effort:           strings.TrimSpace(crCfg.Effort),
+					ExecMode:         agents.HeadlessModeEphemeral,
+				})
+				synCancel()
+				if synErr == nil {
+					if unified := ParseChangeBriefOutput(synRaw); unified != "" {
+						parsed.ChangeBrief = unified
+					}
 				}
 			}
 		}

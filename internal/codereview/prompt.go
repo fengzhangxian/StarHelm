@@ -22,10 +22,16 @@ type ReviewPromptInput struct {
 	DiffTruncated      bool
 	LocalRepoPath      string
 	LocalRepoName      string
-	GlobalRules        string
-	RepoRules          string
-	PreviousRound      *domain.CodeReviewRoundRecord
-	PassCommentHint    string
+	GlobalRules           string
+	RepoRules             string
+	PreviousRound         *domain.CodeReviewRoundRecord
+	PriorRounds           []domain.CodeReviewRoundRecord
+	ActivePrevFindings    []domain.CodeReviewFinding
+	DismissedFindings     []domain.CodeReviewFinding
+	IncrementalScoped     bool
+	SkippedUnchangedCount int
+	HasPrevChangeBrief    bool
+	PassCommentHint       string
 	ExtraInstruction   string
 	LinkedWorkitemInfo string
 	AlibabaP3CEnabled  bool
@@ -94,7 +100,7 @@ func BuildReviewPrompt(in ReviewPromptInput) (sysPrompt, userPrompt string, allo
 	b.WriteString("请评审下面这个云效代码合并请求（MR），并只输出严格合法的 JSON 对象。\n\n")
 
 	b.WriteString("【评审原则与自然表达要求】\n")
-	b.WriteString("1. 只抓真问题、高信噪比：重点检查逻辑缺陷、空指针/边界条件、并发/事务一致性、SQL 性能与索引、接口/字段向后兼容性、错误处理与安全权限隐患，以及**可配置项硬编码**（如把业务应用 ID、路由白名单、环境参数写死在代码里导致后续漏维护）、**生产/发布 MR 夹带无关文档或临时文件**等明确会带来维护或上线隐患的编码规范问题。严禁吹毛求疵——不要报告纯命名偏好、排版缩进、注释风格或与本次改动无关的旧代码。\n")
+	b.WriteString("1. 只抓真问题、高信噪比：重点检查逻辑缺陷、空指针/边界条件、并发/事务一致性、SQL 性能与索引、接口/字段向后兼容性、错误处理与安全权限隐患，以及**可配置项硬编码**（如把业务应用 ID、路由白名单、环境参数写死在代码里导致后续漏维护）、**生产/发布 MR 夹带无关文档或临时文件**等明确会带来维护或上线隐患的编码规范问题。严禁吹毛求疵——不要报告纯命名偏好、排版缩进、注释风格或与本次改动无关的旧代码。**同类问题同批一次扫清**：若在审查范围内发现共性规范或缺陷（如 catch 仅打印异常类名未保留堆栈、同类入口漏校验、相同硬编码模式），请在当前审查范围内一次性查全并按文件合并成一条（在 detail 中注明所有行号），避免首轮只提一两处、后续轮次反复补报。\n")
 	b.WriteString("2. 像真人同事一样说话：评审意见会直接以我的名义发到云效。要求简短、自然、直接说清问题与改法；严禁客套话和 AI 套话（不要写「总体实现良好」「整体代码结构清晰」「从架构层面看」「建议考虑进一步优化」「形成闭环」「赋能」「综上」等）。\n")
 	b.WriteString("3. 无实质问题直接通过：如果改动清晰、没有发现需要修改的实质问题，`verdict` 填 `\"pass\"`，`findings` 填 `[]`，`summary` 给一句简短自然的通过确认（例如「改动清晰，逻辑和边界都没看出问题，已通过。」）。\n")
 	if tpl := strings.TrimSpace(in.PassCommentHint); tpl != "" {
@@ -102,21 +108,28 @@ func BuildReviewPrompt(in ReviewPromptInput) (sysPrompt, userPrompt string, allo
 	}
 	b.WriteString("4. 有问题精准定位：如果发现实质问题，`verdict` 填 `\"issues\"`。每条问题区分 `severity`：`blocker`（必须修改，会影响正确性/稳定性/数据安全/兼容性）或 `suggestion`（有价值的改进/规范建议，如硬编码抽配置、生产 MR 剥离无关文档、增强健壮性等，不强制阻塞）。\n")
 	b.WriteString("5. 精确引用行号：下方 Diff 每一行已预先标注新文件行号（如 `L142: + ...`）。`filePath` 必须使用 Diff 中的相对路径，`line` 必须直接填 `L` 后面的整数行号（如 `142`），不要自己重算偏移。\n")
-	b.WriteString("6. 同步输出 `changeBrief`（仅展示给评审人本人帮助快速看懂本次提交，**不会**发到云效，因此与简短的 `summary` 分开）：\n")
-	b.WriteString("   - 使用清晰、自然、直白的中文 Markdown（禁用空话和 AI 套话），控制在 300~900 字内，让评审人快速判断改动目的、设计优劣、业务逻辑以及上线风险和依赖：\n")
-	b.WriteString("   - `### 改动目的`：结合关联需求/缺陷、MR 说明与代码改动，1~2 句说清这次提交要解决什么问题；若未关联需求，也根据代码如实说明。\n")
-	b.WriteString("   - `### 核心改动点`：按功能/模块归类列出实际改动（带上关键相对文件名，用反引号包裹，如 `` `FooService.java` ``，不要流水账罗列文件名）。\n")
-	b.WriteString("   - `### 设计方案要点`：提炼实现思路、接口/数据结构/表结构/配置/缓存/事务/并发/向后兼容等关键决策；若改动很简短可精炼为一两条。\n")
-	b.WriteString("   - `### 业务逻辑与流转`：用业务语言讲清主流程、关键判断分支和边界行为。**仅当涉及多步流转、状态变化或跨模块链路时**，可附一段简洁的 ` ```mermaid ` 流程图（严格使用 `flowchart LR` 或 `flowchart TD`，节点不超过 10 个，节点文案简短且不写 HTML 标签）；简单改动不要强行画图。\n")
-	b.WriteString("   - `### 设计方案评审`：站在技术负责人视角客观评价本次设计方案的优缺点，分成两小点：\n")
-	b.WriteString("     - **优点**：具体指出设计合理、复用得当、解耦清晰、性能/并发/安全/兼容性做得好的地方（禁止空泛夸奖）。\n")
-	b.WriteString("     - **缺点与权衡**：客观指出潜在局限、隐含假设、边界风险、维护或扩展成本，以及是否存在更稳妥的替代方案；若是小修小补，直接评估是否治本、有无副作用。**凡是能定位到具体变更文件的缺点，必须用反引号附上带扩展名的文件名及行号（如 `` `TraceIdFilter.java:42` `` 或 `` `TraceIdFilter.java` ``）**，方便评审人一键跳转到对应 Diff 查看。\n")
-	b.WriteString("   - `### 上线风险与方案依赖`：帮助评审人把控上线窗口与发布协同，分成两小点：\n")
-	b.WriteString("     - **上线风险**：标明风险等级（低/中/高）并聚焦发布与灰度期的真实隐患，如存量数据或旧客户端兼容、缓存/索引切换抖动、配置缺失或热更新边界、SQL 锁表或慢查询、回滚难度及上线后需盯防的关键指标；涉及具体文件时同样用反引号标注文件名/行号；低风险改动简短说明即可，不危言耸听。\n")
-	b.WriteString("     - **方案依赖**：列明上线前后的前置条件或跨端协同项（如 SQL/索引迁移、Apollo 配置新增或修改、上下游服务/前端/App 配套发布顺序、历史数据回刷或索引重建等）；若无外部依赖，直接写「无外部依赖」。\n")
-	b.WriteString("   - **【评审意见与改动解读一致性校验（重要）】**：凡是在「缺点与权衡」或「上线风险」中指出的、**属于具体代码实现或工程规范层面的可改问题**（例如硬编码路由/应用 ID 清单、缺少判空导致埋点异常、生产 MR 混入无关流程文档、状态丢失/并发隐患等），**必须同步在 `findings` 中输出对应的 `blocker` 或 `suggestion` 条目并精确定位到 `filePath` 和 `line`**，绝不能只在改动解读里提到而漏掉 `findings`！只有纯背景说明或短期合理取舍才无需放进 `findings`。\n")
-	if in.PreviousRound != nil {
-		b.WriteString("   - `### 本轮新增改动`：简要说明相对上一轮评审后新推送了哪些修改。\n")
+	if in.IncrementalScoped && in.HasPrevChangeBrief {
+		b.WriteString("6. 同步输出 `changeBrief`（仅展示给评审人本人，**不会**发到云效）：\n")
+		b.WriteString("   - 本轮为增量复审，完整的 MR 改动解读已从上一轮保留。`changeBrief` 只需输出精炼的 `### 本轮新增改动`（1~3 句概括本轮新推送修复了什么或新增了什么改动，带关键文件名反引号；无需重写整个 MR 的改动解读）。\n")
+	} else {
+		b.WriteString("6. 同步输出 `changeBrief`（仅展示给评审人本人帮助快速看懂本次提交，**不会**发到云效，因此与简短的 `summary` 分开）：\n")
+		b.WriteString("   - 使用清晰、自然、直白的中文 Markdown（禁用空话和 AI 套话），控制在 300~900 字内，让评审人快速判断改动目的、设计优劣、业务逻辑以及上线风险和依赖：\n")
+		b.WriteString("   - `### 改动目的`：结合关联需求/缺陷、MR 说明与代码改动，1~2 句说清这次提交要解决什么问题；若未关联需求，也根据代码如实说明。\n")
+		b.WriteString("   - `### 核心改动点`：按功能/模块归类列出实际改动（带上关键相对文件名，用反引号包裹，如 `` `FooService.java` ``，不要流水账罗列文件名）。\n")
+		b.WriteString("   - `### 设计方案要点`：提炼实现思路、接口/数据结构/表结构/配置/缓存/事务/并发/向后兼容等关键决策；若改动很简短可精炼为一两条。\n")
+		b.WriteString("   - `### 业务逻辑与流转`：用业务语言讲清主流程、关键判断分支和边界行为。**仅当涉及多步流转、状态变化或跨模块链路时**，可附一段简洁的 ` ```mermaid ` 流程图（严格使用 `flowchart LR` 或 `flowchart TD`，节点不超过 10 个，节点文案简短且不写 HTML 标签）；简单改动不要强行画图。\n")
+		b.WriteString("   - `### 设计方案评审`：站在技术负责人视角客观评价本次设计方案的优缺点，分成两小点：\n")
+		b.WriteString("     - **优点**：具体指出设计合理、复用得当、解耦清晰、性能/并发/安全/兼容性做得好的地方（禁止空泛夸奖）。\n")
+		b.WriteString("     - **缺点与权衡**：客观指出潜在局限、隐含假设、边界风险、维护或扩展成本，以及是否存在更稳妥的替代方案；若是小修小补，直接评估是否治本、有无副作用。**凡是能定位到具体变更文件的缺点，必须用反引号附上带扩展名的文件名及行号（如 `` `TraceIdFilter.java:42` `` 或 `` `TraceIdFilter.java` ``）**，方便评审人一键跳转到对应 Diff 查看。\n")
+		b.WriteString("   - `### 上线风险与方案依赖`：帮助评审人把控上线窗口与发布协同，分成两小点：\n")
+		b.WriteString("     - **上线风险**：标明风险等级（低/中/高）并聚焦发布与灰度期的真实隐患，如存量数据或旧客户端兼容、缓存/索引切换抖动、配置缺失或热更新边界、SQL 锁表或慢查询、回滚难度及上线后需盯防的关键指标；涉及具体文件时同样用反引号标注文件名/行号；低风险改动简短说明即可，不危言耸听。\n")
+		b.WriteString("     - **方案依赖**：列明上线前后的前置条件或跨端协同项（如 SQL/索引迁移、Apollo 配置新增或修改、上下游服务/前端/App 配套发布顺序、历史数据回刷或索引重建等）；若无外部依赖，直接写「无外部依赖」。\n")
+		if in.PreviousRound != nil {
+			b.WriteString("   - **【评审意见与改动解读一致性校验（重要）】**：复审轮次严格以【复审收敛原则】为准——仅对上一轮未修好的问题、本轮新增增量改动引入的问题、或新发现的严重 `blocker` 输出 `findings`，**严禁**借改动解读把未改动旧代码的非阻塞 `suggestion` 或已放行项重新塞回 `findings`。\n")
+			b.WriteString("   - `### 本轮新增改动`：简要说明相对上一轮评审后新推送了哪些修改。\n")
+		} else {
+			b.WriteString("   - **【评审意见与改动解读一致性校验（重要）】**：凡是在「缺点与权衡」或「上线风险」中指出的、**属于具体代码实现或工程规范层面的可改问题**（例如硬编码路由/应用 ID 清单、缺少判空导致埋点异常、生产 MR 混入无关流程文档、状态丢失/并发隐患等），**必须同步在 `findings` 中输出对应的 `blocker` 或 `suggestion` 条目并精确定位到 `filePath` 和 `line`**，绝不能只在改动解读里提到而漏掉 `findings`！只有纯背景说明或短期合理取舍才无需放进 `findings`。\n")
+		}
 	}
 
 	if allowReadOnlyTools {
@@ -166,18 +179,44 @@ func BuildReviewPrompt(in ReviewPromptInput) (sysPrompt, userPrompt string, allo
 	}
 
 	if in.PreviousRound != nil {
-		b.WriteString(fmt.Sprintf("\n【上一轮评审记录（第 %d 轮 · 增量复审重点）】\n", in.PreviousRound.Round))
+		b.WriteString(fmt.Sprintf("\n【上一轮评审记录（第 %d 轮 · 复审收敛原则，必须严格遵守）】\n", in.PreviousRound.Round))
+		b.WriteString("- 复审核心目标只有两件：(1) 逐条核对下方「待核验问题」是否已修复（已修好的不要再报，确实未修或修歪的继续指出）；(2) 审查「本次新推送的增量 Diff」是否引入了新缺陷或回归。\n")
+		b.WriteString("- **严禁翻旧账 / 挤牙膏**：对于上一轮已审过且本轮未改动的代码，**禁止新增 `suggestion` 级别意见**；只有当本次增量改动本身有问题，或在旧代码中发现会导致线上故障、数据损坏或安全漏洞的严重 `blocker` 时才允许新增。\n")
+		b.WriteString("- **严禁锚定扩散**：不要因为上一轮提过某条小建议（如异常日志格式、局部命名或风格），就顺藤摸瓜去翻扫未改动的老代码补提同类 `suggestion`。\n")
 		if in.PreviousRound.Summary != "" {
 			b.WriteString("上一轮结论：" + truncateRunes(in.PreviousRound.Summary, 400) + "\n")
 		}
-		if len(in.PreviousRound.Findings) > 0 {
-			b.WriteString("上一轮提出的问题（请逐条核对本轮新提交是否已修好，修好的不要再报，未修好的继续指出）：\n")
-			for i, f := range in.PreviousRound.Findings {
+		activeList := in.ActivePrevFindings
+		if len(activeList) == 0 && len(in.DismissedFindings) == 0 && len(in.PreviousRound.Findings) > 0 {
+			// Backwards-compatible fallback when caller only populates PreviousRound.
+			activeList = in.PreviousRound.Findings
+		}
+		if len(activeList) > 0 {
+			b.WriteString("上一轮待核验的问题（请逐条核对本轮新提交是否已修好，修好的不要再报，未修好的继续指出）：\n")
+			for i, f := range activeList {
 				loc := f.FilePath
 				if f.Line > 0 {
 					loc = fmt.Sprintf("%s:%d", f.FilePath, f.Line)
 				}
 				b.WriteString(fmt.Sprintf("%d. [%s] %s - %s：%s\n", i+1, f.Severity, loc, f.Title, truncateRunes(f.Detail, 180)))
+			}
+		} else {
+			b.WriteString("上一轮无待修复的未决问题。\n")
+		}
+		if len(in.DismissedFindings) > 0 {
+			b.WriteString("评审人已忽略或上一轮 PASS 已放行的问题（**严禁再次提出**）：\n")
+			for i, f := range in.DismissedFindings {
+				loc := f.FilePath
+				if f.Line > 0 {
+					loc = fmt.Sprintf("%s:%d", f.FilePath, f.Line)
+				}
+				b.WriteString(fmt.Sprintf("%d. [%s] %s - %s\n", i+1, f.Severity, loc, f.Title))
+			}
+		}
+		if len(in.PriorRounds) > 0 {
+			b.WriteString("更早轮次简要记录（仅供连贯记忆，已解决的勿重复提及）：\n")
+			for _, pr := range in.PriorRounds {
+				b.WriteString(fmt.Sprintf("- 第 %d 轮（%s，提交：%s，问题数：%d）：%s\n", pr.Round, fallbackStr(pr.Verdict, "-"), fallbackStr(pr.SubmittedAs, "未提交"), len(pr.Findings), truncateRunes(pr.Summary, 140)))
 			}
 		}
 		if inc := strings.TrimSpace(in.IncrementalDiff); inc != "" {
@@ -204,6 +243,11 @@ func BuildReviewPrompt(in ReviewPromptInput) (sysPrompt, userPrompt string, allo
 		}
 	}
 
+	if in.IncrementalScoped {
+		b.WriteString(fmt.Sprintf("\n【本轮增量复审范围（已跳过 %d 个上一轮已审且本轮未改动的文件）】\n", in.SkippedUnchangedCount))
+		b.WriteString("下方仅提供本轮新改动或上一轮存在待核验问题的文件 Diff。请专注核验上述问题与本次增量改动，不要因为其他未改动文件未展示而写「未完整核验」。\n")
+	}
+
 	if in.BatchTotal > 1 {
 		truncLabel := "无截断"
 		if in.DiffTruncated {
@@ -216,9 +260,15 @@ func BuildReviewPrompt(in ReviewPromptInput) (sysPrompt, userPrompt string, allo
 		}
 	}
 
-	b.WriteString("\n【带精确行号的完整变更 Diff】\n")
+	if in.IncrementalScoped {
+		b.WriteString("\n【本次复审涉及文件的带精确行号 Diff】\n")
+	} else {
+		b.WriteString("\n【带精确行号的完整变更 Diff】\n")
+	}
 	if strings.TrimSpace(in.AnnotatedDiff) != "" {
 		b.WriteString(in.AnnotatedDiff)
+	} else if in.IncrementalScoped && strings.TrimSpace(in.IncrementalDiff) != "" {
+		b.WriteString("（本轮增量涉及的文件已回退至基线或无剩余 MR 差异，请结合上方增量 Diff 核验上一轮问题是否已解决。）")
 	} else {
 		b.WriteString("（未获取到文本 Diff，请据实说明无法完整核验。）")
 	}
@@ -887,6 +937,67 @@ func ParseChangeBriefOutput(raw string) string {
 		}
 	}
 	return SanitizeReviewComment(s)
+}
+
+// MergeFollowUpChangeBrief preserves the complete MR-level ChangeBrief from the previous round
+// and refreshes its "### 本轮新增改动" section with the latest incremental review delta.
+func MergeFollowUpChangeBrief(prevBrief, deltaBrief string) string {
+	prev := strings.TrimSpace(strings.ReplaceAll(prevBrief, "\r\n", "\n"))
+	delta := strings.TrimSpace(strings.ReplaceAll(deltaBrief, "\r\n", "\n"))
+	if prev == "" {
+		return delta
+	}
+	if delta == "" {
+		return prev
+	}
+	// Strip any stale "### 本轮新增改动" section from prev before appending the latest delta.
+	prevLines := strings.Split(prev, "\n")
+	cleanedPrev := make([]string, 0, len(prevLines))
+	skipping := false
+	for _, ln := range prevLines {
+		tr := strings.TrimSpace(ln)
+		if strings.HasPrefix(tr, "### ") || strings.HasPrefix(tr, "## ") {
+			skipping = strings.Contains(tr, "本轮新增改动")
+		}
+		if !skipping {
+			cleanedPrev = append(cleanedPrev, ln)
+		}
+	}
+	base := strings.TrimSpace(strings.Join(cleanedPrev, "\n"))
+
+	// Extract the "### 本轮新增改动" body from delta if present, or wrap a short delta directly.
+	var deltaBody []string
+	foundDeltaHeading := false
+	hasFullSections := strings.Contains(delta, "### 改动目的")
+	for _, ln := range strings.Split(delta, "\n") {
+		tr := strings.TrimSpace(ln)
+		if strings.HasPrefix(tr, "### ") || strings.HasPrefix(tr, "## ") {
+			if strings.Contains(tr, "本轮新增改动") {
+				foundDeltaHeading = true
+				continue
+			}
+			if foundDeltaHeading {
+				break
+			}
+			continue
+		}
+		if foundDeltaHeading {
+			deltaBody = append(deltaBody, ln)
+		}
+	}
+	var deltaText string
+	if foundDeltaHeading {
+		deltaText = strings.TrimSpace(strings.Join(deltaBody, "\n"))
+	} else if !hasFullSections {
+		deltaText = delta
+	}
+	if deltaText == "" {
+		return base
+	}
+	if base == "" {
+		return "### 本轮新增改动\n" + deltaText
+	}
+	return base + "\n\n### 本轮新增改动\n" + deltaText
 }
 
 func fallbackStr(a, b string) string {
