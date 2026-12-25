@@ -193,3 +193,45 @@ func TestDeliverQueuedMessageSync_OrcaEmptySessionRoutesToTerminalRecovery(t *te
 		t.Fatalf("must NOT fall through to SendSteerWithOpts unresumable error, got: %v", err)
 	}
 }
+
+func TestSendTerminalInputContinuesHandedOffReviewTaskLocally(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	sched := New(st, probe.New(), sources.NewSyncer(st), agents.NewRegistry(), &mockNotifier{}, nil)
+	// Simulates a review task just handed off to this host: local Orca has no SessionID/OrcaResumeCmd yet.
+	if err := st.SaveTask(ctx, domain.Task{
+		ID:         "task_handed_off_review",
+		Source:     domain.SourceLocal,
+		ExternalID: "ext-handed-off-review",
+		Title:      "整理OONA推荐引擎下一步工作计划",
+		Status:     domain.StatusReview,
+		Phase:      "执行完毕 · 待验收",
+		StationID:  domain.StationOrca,
+		Summary:    "已完成推荐引擎工作计划初稿",
+		Detachable: true,
+	}); err != nil {
+		t.Fatalf("SaveTask: %v", err)
+	}
+
+	if _, err := sched.SendTerminalInputWithOpts(ctx, "task_handed_off_review", "再补充一版结论", true, false, false, false); err != nil {
+		t.Fatalf("expected handed-off review task follow-up to queue local continuation, got err: %v", err)
+	}
+	got, err := st.GetTask(ctx, "task_handed_off_review")
+	if err != nil || got == nil {
+		t.Fatalf("GetTask: %v", err)
+	}
+	if got.Status != domain.StatusQueued && got.Status != domain.StatusRunning && got.Status != domain.StatusFailed {
+		t.Fatalf("expected task promoted out of review into local execution pipeline, got status=%s phase=%q", got.Status, got.Phase)
+	}
+	if !strings.Contains(got.ExtraNotes, "再补充一版结论") {
+		t.Fatalf("expected follow-up prompt appended to ExtraNotes, got %q", got.ExtraNotes)
+	}
+	if !strings.Contains(got.HandoffContext, "已完成推荐引擎工作计划初稿") {
+		t.Fatalf("expected Summary preserved into HandoffContext for fresh local session, got %q", got.HandoffContext)
+	}
+}

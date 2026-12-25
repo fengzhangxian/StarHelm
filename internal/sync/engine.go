@@ -7254,6 +7254,21 @@ func (e *Engine) HandoffTaskToLocal(ctx context.Context, taskID string) (string,
 		}
 	}
 
+	// Ensure handed-off task always preserves a concise context summary even when peer prepare was skipped/non-git.
+	if strings.TrimSpace(handoffCtx) == "" {
+		var parts []string
+		if s := strings.TrimSpace(t.Summary); s != "" {
+			parts = append(parts, s)
+		}
+		if s := strings.TrimSpace(t.LatestProgress); s != "" && s != strings.TrimSpace(t.Summary) {
+			parts = append(parts, s)
+		}
+		if s := strings.TrimSpace(t.Phase); s != "" {
+			parts = append(parts, "阶段："+s)
+		}
+		handoffCtx = strings.Join(parts, "\n")
+	}
+
 	// Update task ownership & handoff context locally (syncs out as new HLC).
 	if _, uErr := e.store.UpdateTask(ctx, t.ID, func(cur *domain.Task) (bool, error) {
 		cur.OwnerHostID = e.SelfHostID()

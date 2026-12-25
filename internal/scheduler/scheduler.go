@@ -5985,11 +5985,12 @@ func (s *Scheduler) SendTerminalInputWithOpts(ctx context.Context, taskID, text 
 		return "", errors.New("任务不存在")
 	}
 	if t.StationID != domain.StationOrca {
-		// Dormant/evicted native PTY (Claude/Codex/Agy/Cursor/dsh): auto-resume via SendSteer ONLY when actually resumable!
-		canResume := (t.Status == domain.StatusPaused || t.Status == domain.StatusReview || t.Status == domain.StatusShelved) &&
-			t.Detachable && strings.TrimSpace(t.SessionID) != ""
+		// Dormant/evicted native PTY or locally handed-off review/paused task: continue via SendSteer!
+		isLocalFollowUpState := t.Status == domain.StatusPaused || t.Status == domain.StatusReview || t.Status == domain.StatusShelved
+		canResume := isLocalFollowUpState && t.StationID != "" && t.StationID != domain.StationID("external") &&
+			((t.Detachable && strings.TrimSpace(t.SessionID) != "") || t.Status == domain.StatusReview || t.Status == domain.StatusPaused)
 		if canResume && enter && !raw && !interrupt && trimText != "" && !isSlashCmd {
-			return "", s.SendSteer(ctx, taskID, trimText)
+			return "", s.SendSteerWithOpts(ctx, taskID, trimText, immediate)
 		}
 		if t.Status == domain.StatusFailed || t.Status == domain.StatusDone || t.Status == domain.StatusInbox || !canResume {
 			return "", errors.New("当前终端会话已结束且不可自动续接，请重新派发任务")
@@ -6000,6 +6001,8 @@ func (s *Scheduler) SendTerminalInputWithOpts(ctx context.Context, taskID, text 
 	if strings.HasPrefix(sid, "orca_session_id:") {
 		return "", errors.New("该会话不是托管终端，无法直接发送终端按键")
 	}
+	isLocalFollowUpPrompt := (t.Status == domain.StatusPaused || t.Status == domain.StatusReview || t.Status == domain.StatusShelved) &&
+		enter && !raw && !interrupt && trimText != "" && !isSlashCmd
 	if sid == "" || watcherGone {
 		hasSavedResume := false
 		if sid == "" && t.OrcaPaneKey == "" && t.OrcaResumeCmd == "" && t.OrcaSessionID == "" {
@@ -6007,6 +6010,10 @@ func (s *Scheduler) SendTerminalInputWithOpts(ctx context.Context, taskID, text 
 				hasSavedResume = true
 			}
 			if !hasSavedResume {
+				if isLocalFollowUpPrompt {
+					// Task handed off to this host (no local Orca terminal yet): launch a fresh local Orca turn with handoff context!
+					return "", s.SendSteerWithOpts(ctx, taskID, trimText, immediate)
+				}
 				return "", errors.New("该会话不是托管终端，无法直接发送终端按键")
 			}
 		}
@@ -6014,6 +6021,9 @@ func (s *Scheduler) SendTerminalInputWithOpts(ctx context.Context, taskID, text 
 		upd, _, recErr := s.syncDesktopSessionWithOpts(recCtx, taskID, true, true)
 		recCancel()
 		if recErr != nil || upd == nil || strings.TrimSpace(upd.SessionID) == "" || strings.HasPrefix(strings.TrimSpace(upd.SessionID), "orca_session_id:") {
+			if isLocalFollowUpPrompt {
+				return "", s.SendSteerWithOpts(ctx, taskID, trimText, immediate)
+			}
 			return "", errors.New("未能恢复 Orca 托管终端，请点击「打开桌面端」检查会话")
 		}
 		sid = strings.TrimSpace(upd.SessionID)
@@ -11425,8 +11435,13 @@ func (s *Scheduler) SendSteerWithOpts(ctx context.Context, taskID, text string, 
 		} else {
 			return errors.New("当前任务暂无活跃会话句柄，无法实时发送指令")
 		}
-	} else if (t.Status == domain.StatusPaused || t.Status == domain.StatusReview || t.Status == domain.StatusShelved) && ((t.Detachable && hasResumableHandle(t, sid)) || s.hasLiveManagedPTY(taskID)) && !(t.StationID == domain.StationOrca && strings.HasPrefix(sid, "orca_session_id:")) {
-		// Seamlessly resume restart-recovered, paused, shelved, or completed review detachable sessions through PromoteQueue (§4.8 / G1)
+	} else if (t.Status == domain.StatusPaused || t.Status == domain.StatusReview || t.Status == domain.StatusShelved) &&
+		t.StationID != "" && t.StationID != domain.StationID("external") &&
+		!(t.StationID == domain.StationOrca && strings.HasPrefix(sid, "orca_session_id:")) &&
+		((t.Detachable && hasResumableHandle(t, sid)) || s.hasLiveManagedPTY(taskID) || t.Status == domain.StatusReview || t.Status == domain.StatusPaused) {
+		// Seamlessly resume restart-recovered, paused, shelved, or completed review sessions (including tasks handed off
+		// from another host that don't yet have a local terminal handle) through PromoteQueue (§4.8 / G1).
+		hasHandle := hasResumableHandle(t, sid) || s.hasLiveManagedPTY(taskID)
 		s.promoteMu.Lock()
 		nextOrd := s.nextQueueOrder(ctx)
 		s.mu.Lock()
@@ -11439,6 +11454,18 @@ func (s *Scheduler) SendSteerWithOpts(ctx context.Context, taskID, text string, 
 			if cur.Status != domain.StatusPaused && cur.Status != domain.StatusReview && cur.Status != domain.StatusShelved {
 				return false, nil
 			}
+			if !hasHandle && strings.TrimSpace(cur.HandoffContext) == "" {
+				var hcParts []string
+				if sum := strings.TrimSpace(cur.Summary); sum != "" {
+					hcParts = append(hcParts, sum)
+				}
+				if lp := strings.TrimSpace(cur.LatestProgress); lp != "" && lp != strings.TrimSpace(cur.Summary) {
+					hcParts = append(hcParts, lp)
+				}
+				if len(hcParts) > 0 {
+					cur.HandoffContext = strings.Join(hcParts, "\n")
+				}
+			}
 			cur.ExtraNotes = mergeNotes(cur.ExtraNotes, text)
 			cur.Status = domain.StatusQueued
 			cur.ShelvedFrom = ""
@@ -11446,7 +11473,11 @@ func (s *Scheduler) SendSteerWithOpts(ctx context.Context, taskID, text string, 
 			cur.ShelvedUntil = nil
 			cur.ActiveRunID = ""
 			cur.NeedsMeSince = nil
-			cur.Phase = "排队续接中"
+			if hasHandle {
+				cur.Phase = "排队续接中"
+			} else {
+				cur.Phase = "本机续跑启动中"
+			}
 			cur.LastError = ""
 			cur.Stalled = false
 			cur.QueueOrder = nextOrd

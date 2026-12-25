@@ -4166,6 +4166,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const isRemoteUnreachable = Boolean(remoteState && !remoteState.reachable);
       const isTerminalSt = t.st === 'done' || t.st === 'cancelled' || t.st === 'archived';
       const canInteract = canInteractUnifiedTerm(t);
+      const hasLocalHandle = hasLocalTermSessionHandle(t);
       const liveBadge = termShell.querySelector('.term-live-badge');
       if (liveBadge) {
         liveBadge.classList.toggle('is-idle', !isRun || isRemoteUnreachable || isTerminalSt);
@@ -4175,7 +4176,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               : (isTerminalSt
                   ? `🖥 远程快照 (${remoteState.hostName})`
                   : (isRun ? `● 远程实时 (${remoteState.hostName})` : (canInteract ? `🖥 远程可续接 (${remoteState.hostName})` : `🖥 远程快照 (${remoteState.hostName})`))))
-          : (isRun ? '● 实时同步' : (canInteract ? '🖥 可续接' : '已定格'));
+          : (isRun ? '● 实时同步' : (canInteract ? (hasLocalHandle ? '🖥 可续接' : '🖥 本机可续跑') : '已定格'));
       }
       const kbdTxt = termShell.querySelector('.term-kbd-badge span');
       if (kbdTxt) {
@@ -8616,13 +8617,24 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     });
   }
 
+  function hasLocalTermSessionHandle(t) {
+    if (!t) return false;
+    if (t.bay === 'orca') return hasOrcaResumableSession(t);
+    return Boolean(String(t.sessionId || '').trim());
+  }
+
   function canInteractUnifiedTerm(t) {
     if (!t || t.st === 'inbox' || t.st === 'queued' || t.st === 'shelved' || t.st === 'failed' || t.st === 'done' || t.st === 'cancelled' || t.st === 'archived') return false;
     if (getRemoteTaskOwnerInfo(t)) return true;
-    if (t.bay === 'orca') return hasOrcaResumableSession(t);
+    const sid = String(t.sessionId || '').trim();
+    if (t.bay === 'orca') {
+      if (sid.startsWith('orca_session_id:')) return false;
+      if (hasOrcaResumableSession(t)) return true;
+      return t.st === 'review' || t.st === 'paused';
+    }
     if (isStationNativePTY(t.bay)) {
-      if (t.st === 'running' || t.st === 'needs_me') return true;
-      return Boolean(t.sessionId);
+      if (t.st === 'running' || t.st === 'needs_me' || t.st === 'review' || t.st === 'paused') return true;
+      return Boolean(sid);
     }
     return false;
   }
@@ -12924,6 +12936,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const isTerminalSt = t.st === 'done' || t.st === 'cancelled' || t.st === 'archived';
     const isOrcaTerm = t.bay === 'orca' && !!t.sessionId && !String(t.sessionId).startsWith('orca_session_id:');
     const canInteract = canInteractUnifiedTerm(t);
+    const hasLocalHandle = hasLocalTermSessionHandle(t);
     const termDraft = ui.drafts['term:' + t.id] || '';
     const liveBadgeIdle = !isRunning || isRemoteUnreachable || isTerminalSt;
     const liveBadgeText = remoteState
@@ -12932,14 +12945,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           : (isTerminalSt
               ? `🖥 远程快照 (${remoteState.hostName})`
               : (isRunning ? `● 远程实时 (${remoteState.hostName})` : (canInteract ? `🖥 远程可续接 (${remoteState.hostName})` : `🖥 远程快照 (${remoteState.hostName})`))))
-      : (isRunning ? '● 实时同步' : (canInteract ? '🖥 可续接' : '已定格'));
+      : (isRunning ? '● 实时同步' : (canInteract ? (hasLocalHandle ? '🖥 可续接' : '🖥 本机可续跑') : '已定格'));
     const termPlaceholder = remoteState
       ? (isRemoteUnreachable
           ? (remoteState.online
               ? `「${remoteState.hostName}」在线但未开启直连，升级至最新版或开启移动连接即可实时遥控，或点击上方「接管到本机」…`
               : `「${remoteState.hostName}」当前离线，可点击上方「接管到本机」在当前电脑继续…`)
           : `输入消息或 / 命令，将发送到「${remoteState.hostName}」原地继续执行…`)
-      : (isTaskQueuePreferred(t) ? '输入消息或 / 命令（Enter 排队 · Ctrl+Enter 立即发）' : '输入消息或 / 命令（Enter 立即发 · Ctrl+Enter 排队）');
+      : (!isRunning && canInteract && !hasLocalHandle
+          ? `输入消息，将在本机启动「${t.bayName || '智能体'}」带着上下文继续执行…`
+          : (isTaskQueuePreferred(t) ? '输入消息或 / 命令（Enter 排队 · Ctrl+Enter 立即发）' : '输入消息或 / 命令（Enter 立即发 · Ctrl+Enter 排队）'));
     const termSendTitle = remoteState
       ? (isRemoteUnreachable
           ? (remoteState.online
@@ -17266,7 +17281,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           ${(() => {
             const canInteractTerm = canInteractUnifiedTerm(t);
             if (isTermFocus && canInteractTerm) return '';
-            const canFollowUpReview = t.st === 'review' && !isTermFocus && (Boolean(remoteOwner) || (t.detachable && (Boolean(t.sessionId) || hasOrcaResumableSession(t)) && !isOrcaChatSession));
+            const canFollowUpReview = t.st === 'review' && !isTermFocus && !isOrcaChatSession && t.bay !== 'external' && (Boolean(remoteOwner) || (t.detachable && (Boolean(t.sessionId) || hasOrcaResumableSession(t))) || Boolean(t.bay));
             if (!(t.st === 'running' || t.st === 'needs_me' || t.st === 'queued' || t.st === 'paused' || canFollowUpReview)) return '';
             const stInfo = (ui.snap.stations || []).find(x => x.id === t.bay) || {};
             const liveModels = isHostSubAgentStation(t.bay) ? getStationModelsForSubAgent(stInfo, t.subAgent) : (stInfo.availableModels || []);
