@@ -2705,6 +2705,36 @@ func (s *Service) materializeRemoteLocalFile(ctx context.Context, taskID, origPa
 	return localPath, name, nil
 }
 
+// findExistingRemoteCacheFile returns a previously materialized deterministic remote_cache copy
+// for (taskID, origPath) so files opened while the owner host was online remain accessible offline.
+func (s *Service) findExistingRemoteCacheFile(taskID, origPath string) string {
+	if s == nil || s.store == nil || strings.TrimSpace(s.store.RootDir()) == "" || strings.TrimSpace(origPath) == "" {
+		return ""
+	}
+	cleaned := cleanLocalFileRef(origPath)
+	if cleaned == "" {
+		cleaned = strings.TrimSpace(origPath)
+	}
+	name := sanitizeCacheSegment(filepath.Base(cleaned), "")
+	name = strings.TrimRight(name, ". ")
+	if name == "" {
+		return ""
+	}
+	safeTask := sanitizeCacheSegment(taskID, "_shared")
+	dir := filepath.Join(s.store.RootDir(), "tasks", safeTask, "remote_cache")
+	cacheKey := canonicalRemoteFileCacheKey("", cleaned)
+	if cacheKey == "" {
+		cacheKey = strings.ToLower(name)
+	}
+	sum := sha256.Sum256([]byte(cacheKey))
+	prefix := hex.EncodeToString(sum[:4])
+	cand := filepath.Join(dir, prefix+"_"+name)
+	if fi, err := os.Stat(cand); err == nil && !fi.IsDir() && fi.Size() > 0 {
+		return cand
+	}
+	return ""
+}
+
 // resolveRemoteDispatchTarget determines whether a dispatch request should be forwarded in-place
 // to a remote owner host (or explicit targetHostId), returning target info and per-task syncKeys.
 // Mixed-ownership batches (local + remote or multiple distinct remote owners) return an explicit

@@ -9802,7 +9802,23 @@ body.is-pointer-dragging.is-drag-has-append.is-drag-has-dock:not(.is-drag-dock-z
 .auto-run-sum {
   font-size: 12.5px; color: var(--text-2); line-height: 1.65; white-space: normal;
   padding-top: 8px; border-top: 1px solid var(--line); overflow-x: auto;
+  user-select: text; -webkit-user-select: text; cursor: text;
 }
+.auto-run-sum *,
+.auto-run-err,
+.auto-prompt-preview,
+.auto-prompt-preview * {
+  user-select: text; -webkit-user-select: text;
+}
+.auto-run-sum button,
+.auto-run-sum button *,
+.auto-run-sum .md-file-pill,
+.auto-run-sum .md-file-pill *,
+.auto-prompt-preview button,
+.auto-prompt-preview button * {
+  user-select: none; -webkit-user-select: none; cursor: pointer;
+}
+.auto-run-err { font-size: 11.5px; color: var(--danger); cursor: text; }
 .auto-run-sum.is-collapsed {
   position: relative; max-height: 220px; overflow: hidden;
 }

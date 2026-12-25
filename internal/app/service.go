@@ -2940,18 +2940,24 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			Path         string `json:"path"`
 			TaskID       string `json:"taskId"`
 			AttachmentID string `json:"attachmentId"`
+			HostID       string `json:"hostId"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil || (strings.TrimSpace(p.Path) == "" && strings.TrimSpace(p.AttachmentID) == "") {
 			return nil, errors.New("文件路径为空")
 		}
+		explicitHostID := strings.TrimSpace(p.HostID)
+		selfHostID := strings.TrimSpace(s.currentSelfHostID(ctx))
+		explicitRemoteHost := explicitHostID != "" && (selfHostID == "" || !strings.EqualFold(explicitHostID, selfHostID))
 		// Allow opening any existing local directory clicked as a path pill directly in Explorer (reject UNC paths & executable bundles)
-		if cleaned := cleanLocalFileRef(p.Path); cleaned != "" && !isUNCPath(cleaned) && filepath.IsAbs(cleaned) {
-			if absDir, aErr := filepath.Abs(cleaned); aErr == nil && !isUNCPath(absDir) {
-				if isBlockedExecutablePath(absDir) {
-					return nil, errors.New("安全限制：禁止直接运行本地可执行程序或应用包（" + filepath.Base(absDir) + "），请在访达/资源管理器中查看")
-				}
-				if fi, sErr := os.Stat(absDir); sErr == nil && fi.IsDir() {
-					return map[string]any{"ok": true, "localPath": absDir, "name": filepath.Base(absDir)}, desktop.OpenInExplorer(absDir)
+		if !explicitRemoteHost {
+			if cleaned := cleanLocalFileRef(p.Path); cleaned != "" && !isUNCPath(cleaned) && filepath.IsAbs(cleaned) {
+				if absDir, aErr := filepath.Abs(cleaned); aErr == nil && !isUNCPath(absDir) {
+					if isBlockedExecutablePath(absDir) {
+						return nil, errors.New("安全限制：禁止直接运行本地可执行程序或应用包（" + filepath.Base(absDir) + "），请在访达/资源管理器中查看")
+					}
+					if fi, sErr := os.Stat(absDir); sErr == nil && fi.IsDir() {
+						return map[string]any{"ok": true, "localPath": absDir, "name": filepath.Base(absDir)}, desktop.OpenInExplorer(absDir)
+					}
 				}
 			}
 		}
@@ -2970,6 +2976,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 					return "", false
 				}
 				preferredHostID, syncKey := s.peerFallbackPreferredAndSyncKey(ctx, p.TaskID)
+				if explicitRemoteHost {
+					preferredHostID = explicitHostID
+				}
 				payload := map[string]any{
 					"taskId": p.TaskID,
 					"path":   p.Path,
@@ -2985,18 +2994,22 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				}
 				return "", false
 			}
-			// For remote-owned tasks, always fetch the freshest version from the owner host first
-			// (unless the clicked path is already inside local StarHelm storage such as remote_cache/attachments),
-			// so opening a repeatedly edited remote file always overwrites and opens the exact same stable local cache path!
+			// For remote-owned tasks or automation runs from another host, fetch the freshest version from
+			// the executing host first (unless the clicked path is already inside local StarHelm storage),
+			// then fall back to Sync Space encrypted blob hydration (offline-capable!) and local disk/cache.
 			preferRemoteFirst := false
-			if !connect.IsIncomingPeerRPC(ctx) && strings.TrimSpace(p.TaskID) != "" && strings.TrimSpace(p.Path) != "" {
+			if !connect.IsIncomingPeerRPC(ctx) && strings.TrimSpace(p.Path) != "" {
 				localRoot := ""
 				if s.store != nil {
 					localRoot = s.store.RootDir()
 				}
 				if !isPathUnderRootDir(localRoot, p.Path) {
-					if _, isRemoteOwner := s.resolveRemoteTaskOwner(ctx, p.TaskID); isRemoteOwner {
+					if explicitRemoteHost {
 						preferRemoteFirst = true
+					} else if strings.TrimSpace(p.TaskID) != "" {
+						if _, isRemoteOwner := s.resolveRemoteTaskOwner(ctx, p.TaskID); isRemoteOwner {
+							preferRemoteFirst = true
+						}
 					}
 				}
 			}
@@ -3006,11 +3019,27 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 					err = nil
 				}
 			}
+			if absPath == "" && preferRemoteFirst && strings.TrimSpace(p.TaskID) != "" {
+				// Executing host offline: hydrate synced output file from Sync Space encrypted blob!
+				if hydrated, hErr := s.tryHydrateTaskAttachment(ctx, p.TaskID, "", p.Path); hErr == nil && hydrated != "" {
+					if fi, sErr := os.Stat(hydrated); sErr == nil && !fi.IsDir() {
+						absPath = hydrated
+						err = nil
+					}
+				}
+			}
 			if absPath == "" {
 				absPath, err = s.resolveAllowedLocalFile(ctx, p.Path, p.TaskID)
 				if err != nil && !preferRemoteFirst {
 					if cachedPath, ok := fetchRemoteAndMaterialize(); ok {
 						absPath = cachedPath
+						err = nil
+					}
+				}
+				if err != nil {
+					// Final offline fallback: check previously materialized deterministic remote_cache copy.
+					if cached := s.findExistingRemoteCacheFile(p.TaskID, p.Path); cached != "" {
+						absPath = cached
 						err = nil
 					}
 				}
@@ -3031,6 +3060,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		var p struct {
 			Path   string `json:"path"`
 			TaskID string `json:"taskId"`
+			HostID string `json:"hostId"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.Path) == "" {
 			return nil, errors.New("文件路径为空")
@@ -3046,6 +3076,31 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			}
 		}
 		absPath, err := s.resolveAllowedLocalFile(ctx, p.Path, p.TaskID)
+		if err != nil && !connect.IsIncomingPeerRPC(ctx) {
+			preferredHostID, syncKey := s.peerFallbackPreferredAndSyncKey(ctx, p.TaskID)
+			if hid := strings.TrimSpace(p.HostID); hid != "" {
+				selfID := strings.TrimSpace(s.currentSelfHostID(ctx))
+				if selfID == "" || !strings.EqualFold(hid, selfID) {
+					preferredHostID = hid
+				}
+			}
+			payload := map[string]any{"taskId": p.TaskID, "path": p.Path, "thumb": false}
+			if syncKey != "" {
+				payload["syncKey"] = syncKey
+			}
+			if _, resp, rErr := s.callAnyOnlineDesktopPeer(ctx, preferredHostID, "peer.previewLocalFile", payload, 25*time.Second); rErr == nil && resp.OK && resp.Data != nil {
+				if cachedPath, _, mErr := s.materializeRemoteLocalFile(ctx, p.TaskID, p.Path, resp.Data); mErr == nil && strings.TrimSpace(cachedPath) != "" {
+					absPath = cachedPath
+					err = nil
+				}
+			}
+			if err != nil {
+				if cached := s.findExistingRemoteCacheFile(p.TaskID, p.Path); cached != "" {
+					absPath = cached
+					err = nil
+				}
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -3180,15 +3235,22 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			Path     string `json:"path"`
 			TaskID   string `json:"taskId"`
 			BaseDir  string `json:"baseDir"`
+			HostID   string `json:"hostId"`
 			Thumb    bool   `json:"thumb"`
 			MaxBytes int64  `json:"maxBytes"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.Path) == "" {
 			return nil, errors.New("文件路径为空")
 		}
+		explicitHostID := strings.TrimSpace(p.HostID)
+		selfHostID := strings.TrimSpace(s.currentSelfHostID(ctx))
+		explicitRemoteHost := explicitHostID != "" && (selfHostID == "" || !strings.EqualFold(explicitHostID, selfHostID))
 		tryRemotePreviewLocalFile := func(origErr error) (any, error) {
 			if !connect.IsIncomingPeerRPC(ctx) {
 				preferredHostID, syncKey := s.peerFallbackPreferredAndSyncKey(ctx, p.TaskID)
+				if explicitRemoteHost {
+					preferredHostID = explicitHostID
+				}
 				payload := map[string]any{
 					"taskId":   p.TaskID,
 					"path":     p.Path,
@@ -3216,13 +3278,19 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 					p.Path = m.LocalPath
 				}
 			}
-		} else if !connect.IsIncomingPeerRPC(ctx) && strings.TrimSpace(p.TaskID) != "" && strings.TrimSpace(p.Path) != "" {
+		} else if !connect.IsIncomingPeerRPC(ctx) && strings.TrimSpace(p.Path) != "" {
 			localRoot := ""
 			if s.store != nil {
 				localRoot = s.store.RootDir()
 			}
 			if !isPathUnderRootDir(localRoot, p.Path) {
-				if _, isRemoteOwner := s.resolveRemoteTaskOwner(ctx, p.TaskID); isRemoteOwner {
+				shouldPreferRemote := explicitRemoteHost
+				if !shouldPreferRemote && strings.TrimSpace(p.TaskID) != "" {
+					if _, isRemoteOwner := s.resolveRemoteTaskOwner(ctx, p.TaskID); isRemoteOwner {
+						shouldPreferRemote = true
+					}
+				}
+				if shouldPreferRemote {
 					if data, rErr := tryRemotePreviewLocalFile(errors.New("remote_unavailable")); rErr == nil && data != nil {
 						return data, nil
 					}
@@ -3231,7 +3299,15 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		absPath, err := s.resolveAllowedLocalFileWithBaseDir(ctx, p.Path, p.TaskID, p.BaseDir)
 		if err != nil {
-			return tryRemotePreviewLocalFile(err)
+			if data, rErr := tryRemotePreviewLocalFile(err); rErr == nil && data != nil {
+				return data, nil
+			}
+			if cached := s.findExistingRemoteCacheFile(p.TaskID, p.Path); cached != "" {
+				absPath = cached
+				err = nil
+			} else {
+				return nil, err
+			}
 		}
 		if isBlockedExecutablePath(absPath) {
 			return nil, errors.New("安全限制：不支持预览可执行程序或系统二进制（" + filepath.Base(absPath) + "）")
@@ -9359,8 +9435,15 @@ func (s *Service) tryHydrateTaskAttachment(ctx context.Context, taskID, attachme
 		return "", nil
 	}
 	hintBase := ""
+	hintCanonical := ""
 	if pathHint != "" {
-		hintBase = filepath.Base(pathHint)
+		cleanedHint := cleanLocalFileRef(pathHint)
+		if cleanedHint != "" {
+			hintBase = filepath.Base(cleanedHint)
+			hintCanonical = canonicalRemoteFileCacheKey("", cleanedHint)
+		} else {
+			hintBase = filepath.Base(pathHint)
+		}
 	}
 	var matched *domain.Attachment
 	for i := range atts {
@@ -9372,7 +9455,12 @@ func (s *Service) tryHydrateTaskAttachment(ctx context.Context, taskID, attachme
 		if pathHint == "" {
 			continue
 		}
+		storedCanon := ""
+		if a.StoredPath != "" {
+			storedCanon = canonicalRemoteFileCacheKey("", a.StoredPath)
+		}
 		if a.ID == pathHint ||
+			(hintCanonical != "" && storedCanon != "" && storedCanon == hintCanonical) ||
 			(a.StoredPath != "" && strings.EqualFold(a.StoredPath, pathHint)) ||
 			(a.Name != "" && strings.EqualFold(a.Name, pathHint)) ||
 			(hintBase != "" && a.Name != "" && strings.EqualFold(a.Name, hintBase)) ||

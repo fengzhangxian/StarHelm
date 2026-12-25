@@ -1374,7 +1374,11 @@
   const BARE_FILE_PATH_RE = /(^|[\s(（\[「『：:,，>*])((?:file:\/\/\/[^\s<)"'\]」』*]+|(?:[A-Za-z]:[\\/]|\/(?:Users|home|opt|var|tmp|mnt|Volumes|private|Applications|Library)\/)[^\s<)"'\]」』<>|*?]+|[A-Za-z0-9_.\u4e00-\u9fa5-]+[\\/][A-Za-z0-9_.\/\\\u4e00-\u9fa5-]+\.[A-Za-z0-9]{1,10}|[A-Za-z0-9_-]+\.(?:png|jpe?g|webp|gif|bmp|svg|pdf|docx?|xlsx?|pptx?|csv|md|go|js|cjs|mjs|ts|tsx|jsx|py|java|kt|dart|vue|css|html|json|yaml|yml|sql|sh|ps1|iss|rs|rb))(?:#L?\d+(?:-L?\d+)?|:\d+(?::\d+|-\d+)?)?)(?![A-Za-z0-9_])/g;
 
   function parseLocalFileRef(raw) {
-    let decoded = String(raw || '')
+    let s = String(raw || '').trim();
+    if (s.startsWith('<') && s.endsWith('>') && s.length > 2) {
+      s = s.slice(1, -1).trim();
+    }
+    let decoded = s
       .replace(/^file:\/\/\/(?=[A-Za-z]:)/i, '')
       .replace(/^file:\/\/localhost(?=\/)/i, '')
       .replace(/^file:\/\//i, '')
@@ -1389,8 +1393,12 @@
   }
 
   function isLikelyLocalFilePath(raw) {
-    const s = String(raw || '').trim();
-    if (!s || s.length > 260 || /\s|[;|&$`<>?*]/.test(s) || /^https?:\/\//i.test(s)) return false;
+    let s = String(raw || '').trim();
+    const angleWrapped = s.startsWith('<') && s.endsWith('>') && s.length > 2;
+    if (angleWrapped) s = s.slice(1, -1).trim();
+    const allowSpaces = angleWrapped || /^file:\/\//i.test(s);
+    if (!s || s.length > 320 || /^https?:\/\//i.test(s)) return false;
+    if (allowSpaces ? /[\r\n;|&$`<>?*]/.test(s) : /\s|[;|&$`<>?*]/.test(s)) return false;
     const { filePart, baseName } = parseLocalFileRef(s);
     if (!LOCAL_FILE_EXT_RE.test(filePart)) return false;
     // Reject shorthand like `FooMapper.java/.xml` where baseName is only a bare extension (`.xml`)
@@ -1490,16 +1498,17 @@
       return `\u0000CODE${idx}\u0000`;
     });
     const restoreCodeRaw = str => unescHtml(String(str || '').replace(/\u0000CODE(\d+)\u0000/g, (_, i) => esc(codeRaw[Number(i)] ?? '')));
-    // Inline images ![alt](url or local/file path) -> strictly linear O(N) non-backtracking regex!
+    // Inline images ![alt](<url or path>) or ![alt](url or local/file path) -> strictly linear O(N) non-backtracking regex!
     const imgTokens = [];
-    s = s.replace(/!\[([^\]]{0,240})\]\(([^()\s]*(?:\([^()\s]*\)[^()\s]*)*)\)/g, (full, alt, rawTarget) => {
+    s = s.replace(/!\[([^\]]{0,240})\]\((?:&lt;([^&<>\r\n]+)&gt;|([^()\s]*(?:\([^()\s]*\)[^()\s]*)*))\)/g, (full, alt, angleTarget, plainTarget) => {
+      const rawTarget = angleTarget || plainTarget || '';
       if (!rawTarget) return full;
       const cleanAltRaw = restoreCodeRaw(alt) || '';
       if (isPlain) {
         return esc(cleanAltRaw ? `[图片: ${cleanAltRaw}]` : '[图片]');
       }
       const cleanAlt = esc(cleanAltRaw || '图片');
-      const target = restoreCodeRaw(rawTarget);
+      const target = restoreCodeRaw(rawTarget).trim();
       const safeTargetAttr = esc(target);
       let html;
       if (/^(?:https?:|dingtalk-media:)\/\//i.test(target)) {
@@ -1614,17 +1623,19 @@
       .replace(/(^|[^A-Za-z0-9_])__([^_\n\s](?:[^_\n]*?[^_\n\s])?)__(?![A-Za-z0-9_])/g, '$1<strong>$2</strong>')
       .replace(/~~([^~\n]+?)~~/g, '<del>$1</del>')
       .replace(/(^|[^*\w])\*([^*\n\s](?:[^*\n]*?[^*\n\s])?)\*(?![*\w])/g, '$1<em>$2</em>');
-    // Tokenize Markdown links [label](file:///... or local path) -> sleek clickable file/image pills (or plain label in isPlain mode)
+    // Tokenize Markdown links [label](<file:///...>) or [label](file:///...) -> sleek clickable file/image pills (or plain label in isPlain mode)
     const linkTokens = [];
-    s = s.replace(/\[([^\]]{1,240})\]\((file:\/\/\/[^()\s]*(?:\([^()\s]*\)[^()\s]*)*)\)/g, (_, lbl, rawHref) => {
+    s = s.replace(/\[([^\]]{1,240})\]\((?:&lt;(file:\/\/\/[^<>\r\n]+)&gt;|(file:\/\/\/[^()\s]*(?:\([^()\s]*\)[^()\s]*)*))\)/gi, (_, lbl, angleHref, plainHref) => {
       if (isPlain) return lbl;
+      const rawHref = angleHref || plainHref || '';
       const idx = linkTokens.push(buildLocalFilePillHTML(restoreCodeRaw(rawHref), restoreCodeRaw(lbl), scopedTid)) - 1;
       return `\u0000LINK${idx}\u0000`;
     });
-    // Tokenize Markdown links [label](https://...) BEFORE bare URL linking so nested <a> tags can never happen
-    s = s.replace(/\[([^\]]{1,240})\]\((https?:\/\/[^()\s]*(?:\([^()\s]*\)[^()\s]*)*)\)/g, (_, lbl, url) => {
+    // Tokenize Markdown links [label](<https://...>) or [label](https://...) BEFORE bare URL linking so nested <a> tags can never happen
+    s = s.replace(/\[([^\]]{1,240})\]\((?:&lt;(https?:\/\/[^<>\r\n]+)&gt;|(https?:\/\/[^()\s]*(?:\([^()\s]*\)[^()\s]*)*))\)/gi, (_, lbl, angleUrl, plainUrl) => {
       if (isPlain) return formatEmphasis(lbl);
-      const cleanUrl = esc(restoreCodeRaw(url));
+      const url = angleUrl || plainUrl || '';
+      const cleanUrl = esc(restoreCodeRaw(url).trim());
       // Avoid invalid nested <button> inside <a> if code token inside link label was a local file pill
       const safeLbl = formatEmphasis(lbl).replace(/\u0000CODE(\d+)\u0000/g, (m, i) => {
         const rawCode = codeRaw[Number(i)];
@@ -1635,11 +1646,13 @@
       const idx = linkTokens.push(`<a class="md-link" href="#" data-open-url="${cleanUrl}">${safeLbl}</a>`) - 1;
       return `\u0000LINK${idx}\u0000`;
     });
-    // Local Markdown links [label](D:\...\foo.md or docs/guide.md)
-    s = s.replace(/\[([^\]]{1,240})\]\(([^()\s]*(?:\([^()\s]*\)[^()\s]*)*)\)/g, (full, lbl, href) => {
+    // Local Markdown links [label](<D:\...\foo.md>) or [label](D:\...\foo.md or docs/guide.md)
+    s = s.replace(/\[([^\]]{1,240})\]\((?:&lt;([^<>\r\n]+)&gt;|([^()\s]*(?:\([^()\s]*\)[^()\s]*)*))\)/g, (full, lbl, angleHref, plainHref) => {
+      const href = angleHref || plainHref || '';
       if (!href) return full;
-      const unescHref = restoreCodeRaw(href);
-      if (!isLikelyLocalFilePath(unescHref)) return full;
+      const unescHref = restoreCodeRaw(href).trim();
+      const checkCandidate = angleHref ? `<${unescHref}>` : unescHref;
+      if (!isLikelyLocalFilePath(checkCandidate)) return full;
       if (isPlain) return lbl;
       const idx = linkTokens.push(buildLocalFilePillHTML(unescHref, restoreCodeRaw(lbl), scopedTid)) - 1;
       return `\u0000LINK${idx}\u0000`;
@@ -8708,7 +8721,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (isTuiKeyboardFooter(compact)) return false;
     if (isClaudeCustomStatusBarLine(compact)) return true;
     const low = compact.toLowerCase();
-    if (low.includes('esc to cancel') || low.includes('esc to interrupt') || low.includes('? for shortcuts') || low.includes('← for agents') || low.includes('ctrl+c to') || low.includes('bypass permissions') || low.includes('shift+tab') || low.includes('press up to edit') || /\b\d+\s+warnings?\b.*f2\s+to\s+view/i.test(low)) return true;
+    if (low.includes('esc to cancel') || low.includes('esc to interrupt') || low.includes('? for shortcuts') || low.includes('← for agents') || low.includes('ctrl+c to') || low.includes('bypass permissions') || low.includes('shift+tab') || low.includes('press up to edit') || low.includes('press esc again') || low.includes('press ctrl+c again') || low.includes('double-tap esc') || /\b\d+\s+warnings?\b.*f2\s+to\s+view/i.test(low)) return true;
     if (/^(?:auto|plan|default|request-review|ask|accept edits)\s*·/i.test(compact)) return true;
     // Codex bottom status bar (`智能路由 · routing group ... · ~\AppData\...` or `gpt-... · ~\\...`)
     if ((low.includes('routing group') || /^(?:智能路由|gpt-|o[134]-|group\/group|codex)/i.test(compact)) && compact.includes('·') && /(?:~[\\/]|[A-Za-z]:[\\/]|workspace|high|medium|low|fast)/i.test(compact)) return true;
@@ -9045,9 +9058,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       let idx = rawLines.length - 1;
       while (idx >= 0 && !stripAnsiPlain(rawLines[idx]).trim()) idx--;
       if (idx >= 0 && isTermRuleLine(rawLines[idx])) {
-        // Check for rule + empty '>' + rule pattern first
+        // Check for rule + empty '>' (+ optional transient hint like "press esc again to browse or rewind") + rule pattern first
         let pIdx = idx - 1;
-        while (pIdx >= 0 && !stripAnsiPlain(rawLines[pIdx]).trim()) pIdx--;
+        while (pIdx >= 0 && (!stripAnsiPlain(rawLines[pIdx]).trim() || isTermHintOrModeLine(rawLines[pIdx]))) pIdx--;
         if (pIdx >= 0 && /^[>❯]\s*$/.test(stripAnsiPlain(rawLines[pIdx]).trim())) {
           let topRuleIdx = pIdx - 1;
           while (topRuleIdx >= 0 && !stripAnsiPlain(rawLines[topRuleIdx]).trim()) topRuleIdx--;
@@ -9167,6 +9180,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             seg && !/^⎇\s*/.test(seg) && !/^\([+-]\d+,\s*[+-]\d+\)$/.test(seg)
           ).slice(0, 2).join(' · ');
           if (cleanModel) hintRight = hintRight ? `${hintRight} · ${cleanModel}` : cleanModel;
+        } else if (/^(?:press\s+(?:esc|ctrl\+c)\s+again|double-tap\s+esc)\b/i.test(p)) {
+          // Transient CLI rewind/exit prompt hint: peel cleanly from body without polluting hintLeft/hintRight.
         } else if (/^(?:esc\b|\?\s*for|←\s*for\s+agents|ctrl\+|shift\+|press\s+up\s+to\s+edit)/i.test(p)) hintLeft = hintLeft || p;
         else if (!/^·\s+\S.{2,64}[…\.]{1,3}$/.test(p) && !/^\s*[⚠!]?\s*\d+\s+warnings?\b.*f2\s+to\s+view/i.test(p)) {
           hintRight = hintRight ? `${hintRight} · ${p}` : p;
@@ -9494,34 +9509,38 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
       return stash(`<span class="t-code">${code}</span>`);
     });
-    // 1.5. Markdown images: ![alt](path-or-url) — handle before links so no stray `!` leaks!
-    s = s.replace(/!\[([^\]\n]{0,180})\]\(([^()\s\n]*(?:\([^()\s\n]*\)[^()\s\n]*)*)\)/g, (full, alt, href) => {
+    // 1.5. Markdown images: ![alt](<path>) or ![alt](path-or-url) — handle before links so no stray `!` leaks!
+    s = s.replace(/!\[([^\]\n]{0,180})\]\((?:&lt;([^<>\n]+)&gt;|([^()\s\n]*(?:\([^()\s\n]*\)[^()\s\n]*)*))\)/g, (full, alt, angleHref, plainHref) => {
+      const href = angleHref || plainHref || '';
       if (!href) return full;
-      const unescHref = unescHtml(href);
+      const unescHref = unescHtml(href).trim();
+      const checkCand = angleHref ? `<${unescHref}>` : unescHref;
       const lbl = formatLinkLabel(alt) || esc(unescHref.split(/[\\/]/).pop() || '图片');
-      if (/^file:\/\/\//i.test(unescHref) || isLikelyLocalFilePath(unescHref)) {
+      if (/^file:\/\/\//i.test(unescHref) || isLikelyLocalFilePath(checkCand)) {
         const { filePart } = parseLocalFileRef(unescHref);
         return stash(`<button type="button" class="t-path is-clickable is-img" data-open-local-image="${esc(filePart)}" title="点击预览图片：${esc(filePart)}">${PILL_IMG_ICO}<span>${lbl}</span></button>`);
       }
       if (/^https?:\/\//i.test(unescHref)) {
-        return stash(`<span class="t-link" data-open-url="${href}">${PILL_IMG_ICO}${lbl}</span>`);
+        return stash(`<span class="t-link" data-open-url="${esc(unescHref)}">${PILL_IMG_ICO}${lbl}</span>`);
       }
       return full;
     });
-    // 2. Markdown links: [label](file:///...), [label](https://...), or [label](local/path.ext)
+    // 2. Markdown links: [label](<file:///...>), [label](file:///...), [label](https://...), or [label](local/path.ext)
     //    Strictly linear O(N) non-backtracking regex (prevents exponential ReDoS on wrapped/unclosed `[label](long-path` lines!).
-    s = s.replace(/\[([^\]\n]{1,180})\]\(([^()\s\n]*(?:\([^()\s\n]*\)[^()\s\n]*)*)\)/g, (full, lbl, href) => {
+    s = s.replace(/\[([^\]\n]{1,180})\]\((?:&lt;([^<>\n]+)&gt;|([^()\s\n]*(?:\([^()\s\n]*\)[^()\s\n]*)*))\)/g, (full, lbl, angleHref, plainHref) => {
+      const href = angleHref || plainHref || '';
       if (!href) return full;
-      const unescHref = unescHtml(href);
+      const unescHref = unescHtml(href).trim();
+      const checkCand = angleHref ? `<${unescHref}>` : unescHref;
       const cleanLbl = formatLinkLabel(lbl);
-      if (/^file:\/\/\//i.test(unescHref) || isLikelyLocalFilePath(unescHref)) {
+      if (/^file:\/\/\//i.test(unescHref) || isLikelyLocalFilePath(checkCand)) {
         const { filePart, isImg } = parseLocalFileRef(unescHref);
         return stash(isImg
           ? `<button type="button" class="t-path is-clickable is-img" data-open-local-image="${esc(filePart)}" title="点击预览图片：${esc(filePart)}">${PILL_IMG_ICO}<span>${cleanLbl}</span></button>`
           : `<button type="button" class="t-path is-clickable" data-open-local-file="${esc(filePart)}" title="点击打开文件：${esc(filePart)}">${PILL_FILE_ICO}<span>${cleanLbl}</span></button>`);
       }
       if (/^https?:\/\//i.test(unescHref)) {
-        return stash(`<span class="t-link" data-open-url="${href}">${cleanLbl}</span>`);
+        return stash(`<span class="t-link" data-open-url="${esc(unescHref)}">${cleanLbl}</span>`);
       }
       return full;
     });
@@ -26180,8 +26199,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       e.stopPropagation();
       const rawPath = openLoc.dataset.openLocalFile || '';
       const tid = openLoc.dataset.fileTask || openLoc.closest('.m-pane')?.dataset?.zoom || $('#termShell')?.dataset?.termTask || ui.selectedId;
+      const hostId = openLoc.dataset.fileHost || openLoc.closest('[data-auto-run-host]')?.dataset?.autoRunHost || '';
       try {
-        const res = await callBackend('openLocalFile', { path: rawPath, taskId: tid });
+        const res = await callBackend('openLocalFile', hostId ? { path: rawPath, taskId: tid, hostId } : { path: rawPath, taskId: tid });
         toast('已打开文件：' + (res?.name || rawPath.split(/[\\/]/).pop()));
       } catch (err) {
         copyTextSafe(rawPath).catch(() => {});
@@ -39720,14 +39740,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const rawPath = el.dataset.openLocalFile || el.dataset.openLocalImage || '';
     if (!rawPath) return;
     const tid = el.dataset.fileTask || el.closest('.m-pane')?.dataset?.zoom || $('#termShell')?.dataset?.termTask || ui.selectedId || '';
+    const hostId = el.dataset.fileHost || el.closest('[data-auto-run-host]')?.dataset?.autoRunHost || '';
     clearTimeout(pathActState.hideTimer);
     pathActState.targetEl = el;
     pathActState.rawPath = rawPath;
     pathActState.taskId = tid;
+    pathActState.hostId = hostId;
     const shortName = rawPath.split(/[\\/]/).pop() || rawPath;
     const canDragOut = getHostOS() === 'windows';
     pop.innerHTML = `
-      <span class="path-act-name${canDragOut ? ' is-draggable' : ''}" data-open-local-file="${esc(rawPath)}" data-file-task="${esc(tid)}" title="${canDragOut ? '按住可直接拖拽到钉钉/桌面发送文件：' : ''}${esc(rawPath)}">${canDragOut ? '⋮⋮ ' : ''}${esc(shortName)}</span>
+      <span class="path-act-name${canDragOut ? ' is-draggable' : ''}" data-open-local-file="${esc(rawPath)}" data-file-task="${esc(tid)}"${hostId ? ` data-file-host="${esc(hostId)}"` : ''} title="${canDragOut ? '按住可直接拖拽到钉钉/桌面发送文件：' : ''}${esc(rawPath)}">${canDragOut ? '⋮⋮ ' : ''}${esc(shortName)}</span>
       <button type="button" class="path-act-btn is-primary" data-path-act="open" title="用系统默认应用打开">打开</button>
       <button type="button" class="path-act-btn" data-path-act="reveal" title="在${osFileMgrName()}中定位">定位</button>
       <button type="button" class="path-act-btn" data-path-act="copy" title="复制完整路径">复制</button>`;
@@ -39983,11 +40005,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const act = btn.dataset.pathAct;
     const rawPath = pathActState.rawPath;
     const tid = pathActState.taskId;
+    const hostId = pathActState.hostId || '';
     hidePathActPop();
     if (!rawPath) return;
     if (act === 'open') {
       try {
-        const res = await callBackend('openLocalFile', { path: rawPath, taskId: tid });
+        const res = await callBackend('openLocalFile', hostId ? { path: rawPath, taskId: tid, hostId } : { path: rawPath, taskId: tid });
         toast('已打开文件：' + (res?.name || rawPath.split(/[\\/]/).pop()));
       } catch (err) {
         copyTextSafe(rawPath).catch(() => {});
@@ -39995,7 +40018,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
     } else if (act === 'reveal') {
       try {
-        const res = await callBackend('revealLocalFile', { path: rawPath, taskId: tid });
+        const res = await callBackend('revealLocalFile', hostId ? { path: rawPath, taskId: tid, hostId } : { path: rawPath, taskId: tid });
         toast(`已在${osFileMgrName()}中定位：` + (res?.name || rawPath.split(/[\\/]/).pop()));
       } catch (err) {
         toast('定位文件失败：' + (err?.message || err), 'warn');
@@ -42163,7 +42186,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           : run.durationSec;
         const durTxt = formatAutoDuration(durSec);
         return `
-          <div class="auto-run-card${run.status === 'running' ? ' is-running' : (run.status === 'failed' ? ' is-failed' : '')}" data-auto-run-id="${esc(run.id)}">
+          <div class="auto-run-card${run.status === 'running' ? ' is-running' : (run.status === 'failed' ? ' is-failed' : '')}" data-auto-run-id="${esc(run.id)}"${run.hostId ? ` data-auto-run-host="${esc(run.hostId)}"` : ''}>
             <div class="auto-run-hd">
               <div style="display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap">
                 <i class="s-dot ${stDot}"></i>
@@ -42183,7 +42206,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             </div>
             ${sumText ? `<div class="auto-run-sum md-prose${isExpanded ? '' : ' is-collapsed'}">${renderMarkdown(sumText, run.taskId || '')}</div>` : ''}
             ${isLongSum && !isExpanded ? `<button type="button" class="auto-run-expand-bar" data-auto-toggle-run="${esc(run.id)}">展开完整执行报告 ▾</button>` : ''}
-            ${run.error ? `<div style="font-size:11.5px;color:var(--danger)">错误：${esc(run.error)}</div>` : ''}
+            ${run.error ? `<div class="auto-run-err">错误：${esc(run.error)}</div>` : ''}
             ${cbPills ? `<div class="auto-cb-pills">${cbPills}</div>` : ''}
           </div>`;
       }).join('') : `<div class="smart-rec-empty" style="padding:36px 16px;display:flex;flex-direction:column;align-items:center;gap:10px">

@@ -761,6 +761,28 @@ func TestOrcaSSOTStripsANSIFromUnflushedDeltaAndFastLaneSkipsStalePTYBody(t *tes
 	}
 }
 
+func TestSplitOrcaScreenFooterStripsPressEscAgainRewindPromptBox(t *testing.T) {
+	rule := strings.Repeat("─", 72)
+	lines := []string{
+		"最终复查清单全部核对无误。",
+		rule,
+		">",
+		"",
+		"press esc again to browse or rewind",
+		rule,
+		"? for shortcuts                                     auto · Gemini Neon · high",
+	}
+	mainLines, footerLines := splitOrcaScreenFooter(lines)
+	joinedMain := strings.Join(mainLines, "\n")
+	if strings.Contains(joinedMain, "press esc again") || strings.Contains(joinedMain, "\n>") || strings.TrimSpace(joinedMain) != "最终复查清单全部核对无误。" {
+		t.Fatalf("expected idle '>' box + 'press esc again to browse or rewind' stripped from mainLines, got:\n%s", joinedMain)
+	}
+	if len(footerLines) == 0 {
+		t.Fatalf("expected footerLines to retain bottom chrome")
+	}
+}
+
+
 
 
 

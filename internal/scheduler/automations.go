@@ -10,11 +10,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -1185,6 +1189,11 @@ func (s *Scheduler) onTaskTerminalForAutomation(ctx context.Context, taskID, fin
 			run.Error = strings.TrimSpace(errMsg)
 			// Persist terminal status immediately so slow callbacks can never leave a run stuck as "running"
 			_ = s.store.SaveAutomationRun(bgCtx, *run)
+			// Sync safe non-executable output files referenced in the run report via Sync Space encrypted blobs
+			// so other desktop hosts and mobile devices can open them seamlessly even when this host goes offline.
+			if run.Summary != "" {
+				s.syncSummaryReferencedOutputFiles(bgCtx, taskID, run.Summary)
+			}
 
 			if rule, rErr := s.store.GetAutomation(bgCtx, run.AutomationID); rErr == nil && rule != nil {
 				run.CallbackResults = s.executeAutomationCallbacks(bgCtx, *rule, *run)
@@ -1690,4 +1699,176 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+var (
+	autoSummaryMdLinkRe    = regexp.MustCompile(`\[[^\]]{1,240}\]\((?:<([^<>\r\n]+)>|([^()\s\r\n]+))\)`)
+	autoSummaryBacktickRe  = regexp.MustCompile("`([^`\r\n]{3,320})`")
+	autoSummaryFileLineRe  = regexp.MustCompile(`(?:#L?\d+(?:-L?\d+)?|:\d+(?::\d+|-\d+)?)$`)
+	autoSummaryBlockedExts = map[string]bool{
+		".exe": true, ".bat": true, ".cmd": true, ".com": true, ".msi": true,
+		".ps1": true, ".vbs": true, ".vbe": true, ".jse": true, ".wsf": true,
+		".wsh": true, ".scr": true, ".pif": true, ".cpl": true, ".hta": true,
+		".dll": true, ".sys": true, ".drv": true, ".app": true, ".dmg": true,
+		".pkg": true, ".sh": true, ".command": true, ".so": true, ".dylib": true,
+	}
+)
+
+func cleanSummaryOutputFilePath(raw string) string {
+	p := strings.Trim(strings.TrimSpace(raw), "<>`'\" ")
+	if p == "" {
+		return ""
+	}
+	lower := strings.ToLower(p)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "mailto:") {
+		return ""
+	}
+	p = autoSummaryFileLineRe.ReplaceAllString(p, "")
+	if strings.HasPrefix(strings.ToLower(p), "file://") {
+		rest := p[len("file://"):]
+		if strings.HasPrefix(rest, "//") {
+			return ""
+		}
+		if strings.HasPrefix(rest, "/") {
+			rest = strings.TrimPrefix(rest, "/")
+			if runtime.GOOS != "windows" {
+				rest = "/" + rest
+			}
+		} else if strings.HasPrefix(strings.ToLower(rest), "localhost/") {
+			rest = rest[len("localhost/"):]
+			if runtime.GOOS != "windows" {
+				rest = "/" + rest
+			}
+		}
+		if dec, err := url.PathUnescape(rest); err == nil {
+			p = dec
+		} else {
+			p = rest
+		}
+	}
+	p = autoSummaryFileLineRe.ReplaceAllString(p, "")
+	p = strings.Trim(strings.TrimSpace(p), "<>`'\" ")
+	if p == "" || strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, "//") {
+		return ""
+	}
+	p = filepath.FromSlash(p)
+	if !filepath.IsAbs(p) {
+		return ""
+	}
+	return p
+}
+
+// extractSummaryOutputFilePaths collects deduplicated absolute local file paths referenced in
+// Markdown links ([label](<file:///...>), [label](file:///...), [label](D:/...)) or backticks.
+func extractSummaryOutputFilePaths(summary string) []string {
+	if strings.TrimSpace(summary) == "" {
+		return nil
+	}
+	var out []string
+	seen := make(map[string]bool)
+	add := func(raw string) {
+		p := cleanSummaryOutputFilePath(raw)
+		if p == "" {
+			return
+		}
+		ext := strings.ToLower(filepath.Ext(p))
+		if ext == "" || autoSummaryBlockedExts[ext] {
+			return
+		}
+		key := strings.ToLower(filepath.ToSlash(filepath.Clean(p)))
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, p)
+	}
+	for _, m := range autoSummaryMdLinkRe.FindAllStringSubmatch(summary, -1) {
+		if len(m) >= 3 {
+			if m[1] != "" {
+				add(m[1])
+			} else if m[2] != "" {
+				add(m[2])
+			}
+		}
+	}
+	for _, m := range autoSummaryBacktickRe.FindAllStringSubmatch(summary, -1) {
+		if len(m) >= 2 {
+			add(m[1])
+		}
+	}
+	return out
+}
+
+// syncSummaryReferencedOutputFiles uploads safe non-executable output files referenced in an automation
+// run summary to Sync Space encrypted blob storage and records CRDT-synced TaskAttachment rows on taskID
+// so every paired desktop/mobile client can open them even when the executing host later goes offline.
+func (s *Scheduler) syncSummaryReferencedOutputFiles(ctx context.Context, taskID, summary string) int {
+	taskID = strings.TrimSpace(taskID)
+	if s == nil || s.store == nil || taskID == "" || strings.TrimSpace(summary) == "" {
+		return 0
+	}
+	paths := extractSummaryOutputFilePaths(summary)
+	if len(paths) == 0 {
+		return 0
+	}
+	const (
+		maxFilesPerRun  = 8
+		maxBytesPerFile = 10 * 1024 * 1024
+	)
+	uploadFn := s.getBlobUploadFn()
+	synced := 0
+	for _, rawPath := range paths {
+		if synced >= maxFilesPerRun || ctx.Err() != nil {
+			break
+		}
+		absPath, err := filepath.Abs(rawPath)
+		if err != nil || strings.HasPrefix(absPath, `\\`) {
+			continue
+		}
+		fi, err := os.Stat(absPath)
+		if err != nil || fi.IsDir() || !fi.Mode().IsRegular() || fi.Size() <= 0 || fi.Size() > maxBytesPerFile {
+			continue
+		}
+		data, err := os.ReadFile(absPath)
+		if err != nil || len(data) == 0 || int64(len(data)) > maxBytesPerFile {
+			continue
+		}
+		sum := sha256.Sum256(data)
+		blobSHA := hex.EncodeToString(sum[:])
+		if uploadFn != nil {
+			uCtx, uCancel := context.WithTimeout(ctx, 12*time.Second)
+			_ = uploadFn(uCtx, blobSHA, data)
+			uCancel()
+		}
+		pathKey := strings.ToLower(filepath.ToSlash(filepath.Clean(absPath)))
+		idSum := sha256.Sum256([]byte(taskID + "|" + pathKey))
+		attID := "out_" + hex.EncodeToString(idSum[:6])
+		ext := strings.ToLower(filepath.Ext(absPath))
+		mt := mime.TypeByExtension(ext)
+		if mt == "" {
+			switch ext {
+			case ".html", ".htm":
+				mt = "text/html"
+			case ".md", ".markdown":
+				mt = "text/markdown"
+			default:
+				mt = "application/octet-stream"
+			}
+		}
+		att := domain.Attachment{
+			ID:         attID,
+			TaskID:     taskID,
+			Name:       filepath.Base(absPath),
+			StoredPath: absPath,
+			SizeBytes:  int64(len(data)),
+			MimeType:   mt,
+			Delivered:  true,
+			BlobSHA256: blobSHA,
+			CreatedAt:  time.Now().UTC(),
+		}
+		if err := s.store.SaveAttachment(ctx, att); err == nil {
+			synced++
+		}
+	}
+	return synced
 }

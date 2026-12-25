@@ -699,7 +699,7 @@ export function parseInlineTokens(raw: string, depth = 0): InlineToken[] {
         const rp = matchBalancedParens(text, rb + 1);
         if (rp > rb + 1) {
           const rawLabel = text.slice(i + 1, rb);
-          const rawTarget = text.slice(rb + 2, rp).trim();
+          const rawTarget = cleanMarkdownImageTarget(text.slice(rb + 2, rp));
           if (rawTarget) {
             flushText();
             // DingTalk inline mediaId=/fileId=
@@ -1105,7 +1105,7 @@ export type TerminalSegment =
 const TERM_SPINNER_RE = /^[●○◯◌◐◑◒◓⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷✶✻✽✢✳]\s+(?:Thought|Ran|Called|Used|Edited|Read|Wrote|Searched|Explored|Created|Updated|Deleted|Running|Thinking|Waiting|Tool|MCP|Fetching|Checking|Building|Testing|Installing)\b/i;
 const TERM_BARE_ACTIVITY_RE = /^(?:Called\s+\d+\s+(?:MCP\s+)?tools?|Thought\s+for\s+\d|Ran\s+\(|Explored\s+\d+\s+file|Edited\s+\S|Read\s+\d+\s+file|Wrote\s+\S|Searched\s+\S|…\s*\d+\s+more\s+actions?)/i;
 const TERM_SUB_TREE_RE = /^[└├│╰∟]\s+/;
-const TERM_STATUS_CHROME_RE = /^(?:[─━═▀▄█▌▐░▒▓]{3,}|[╭╮╰╯┌┐└┘├┤┬┴┼─│┃\s]+$|[❯›>$#\s│┃]+$|(?:\?\s+for\s+shortcuts|esc\s+to\s+cancel|ctrl\+\w+\s+to\s+|shift\+tab\s+to\s+))/i;
+const TERM_STATUS_CHROME_RE = /^(?:[─━═▀▄█▌▐░▒▓]{3,}|[╭╮╰╯┌┐└┘├┤┬┴┼─│┃\s]+$|[❯›>$#\s│┃]+$|(?:\?\s+for\s+shortcuts|esc\s+to\s+cancel|ctrl\+\w+\s+to\s+|shift\+tab\s+to\s+|press\s+(?:esc|ctrl\+c)\s+again|double-tap\s+esc))/i;
 const TERM_CLI_HINT_SUFFIX_RE = /\s*\((?:ctrl\+\w+\s+to\s+expand|esc\s+to\s+cancel|shift\+tab[^)]*)\)\s*/gi;
 const TERM_SECRET_ASSIGN_RE = /(\b[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|AUTH)[A-Z0-9_]*\s*=\s*['"]?)([^'"\s;,)]{6,})(['"]?)/gi;
 const TERM_CHECKLIST_HDR_RE = /^(?:[⋮⡇⣿⠿░▒▓:•●○\s]*?)(\d+\s*\/\s*\d+\s+(?:steps?|tasks?|items?)\b.*)$/i;

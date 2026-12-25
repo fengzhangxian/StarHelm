@@ -2097,6 +2097,74 @@ func TestEmitSerializedFullTermScreenAndReadOnlySeqSafety(t *testing.T) {
 	}
 }
 
+func TestSyncSummaryReferencedOutputFilesUploadsBlobsAndSavesAttachments(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	outDir := t.TempDir()
+	htmlPath := filepath.Join(outDir, "周报_2026-12-21_至_2026-12-27.html")
+	htmlBody := "<html><body>周报正文</body></html>"
+	if err := os.WriteFile(htmlPath, []byte(htmlBody), 0o644); err != nil {
+		t.Fatalf("write html: %v", err)
+	}
+	blockedExe := filepath.Join(outDir, "bad.exe")
+	_ = os.WriteFile(blockedExe, []byte("MZ"), 0o644)
+
+	var uploadMu sync.Mutex
+	uploaded := map[string][]byte{}
+	sched := New(st, probe.New(), sources.NewSyncer(st), agents.NewRegistry(), nil, nil)
+	sched.SetBlobTransfer(
+		func(_ context.Context, shaHex string, plain []byte) error {
+			uploadMu.Lock()
+			uploaded[shaHex] = append([]byte(nil), plain...)
+			uploadMu.Unlock()
+			return nil
+		},
+		func(_ context.Context, shaHex string) ([]byte, error) {
+			uploadMu.Lock()
+			defer uploadMu.Unlock()
+			if b, ok := uploaded[shaHex]; ok {
+				return b, nil
+			}
+			return nil, os.ErrNotExist
+		},
+	)
+
+	if err := st.SaveTask(ctx, domain.Task{
+		ID:         "auto_tsk_weekly_1",
+		Source:     domain.SourceLocal,
+		ExternalID: "ext_auto_weekly_1",
+		Title:      "每周五自动填写周报",
+		Status:     domain.StatusReview,
+	}); err != nil {
+		t.Fatalf("save task: %v", err)
+	}
+	fileURI := "file:///" + filepath.ToSlash(htmlPath)
+	summary := "周报文件\n- [钉钉日志版](<" + fileURI + ">)\n- [忽略程序](<file:///" + filepath.ToSlash(blockedExe) + ">)"
+	count := sched.syncSummaryReferencedOutputFiles(ctx, "auto_tsk_weekly_1", summary)
+	if count != 1 {
+		t.Fatalf("expected 1 safe output file synced, got %d", count)
+	}
+	atts, err := st.ListAttachments(ctx, "auto_tsk_weekly_1")
+	if err != nil || len(atts) != 1 {
+		t.Fatalf("expected 1 synced attachment row, got %+v err=%v", atts, err)
+	}
+	if atts[0].Name != "周报_2026-12-21_至_2026-12-27.html" || atts[0].BlobSHA256 == "" {
+		t.Fatalf("unexpected attachment metadata: %+v", atts[0])
+	}
+	uploadMu.Lock()
+	gotBytes := uploaded[atts[0].BlobSHA256]
+	uploadMu.Unlock()
+	if string(gotBytes) != htmlBody {
+		t.Fatalf("expected uploaded blob %q, got %q", htmlBody, string(gotBytes))
+	}
+}
+
+
 
 
 

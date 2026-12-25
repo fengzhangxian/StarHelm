@@ -10372,7 +10372,7 @@ func isOrcaHintOrModeLine(tr string) bool {
 	if isClaudeCustomStatusBarLine(compactLow) {
 		return true
 	}
-	for _, kw := range []string{"? for shortcuts", "esc to cancel", "esc to interrupt", "shift+tab", "bypass permissions", "ctrl+c to", "press up to edit"} {
+	for _, kw := range []string{"? for shortcuts", "esc to cancel", "esc to interrupt", "shift+tab", "bypass permissions", "ctrl+c to", "press up to edit", "press esc again", "press ctrl+c again", "double-tap esc"} {
 		if strings.Contains(compactLow, kw) && !strings.ContainsAny(tr, "。，！？") {
 			return true
 		}
@@ -13405,7 +13405,7 @@ func isOrcaFooterOrChrome(s string) bool {
 	}
 	if len([]rune(compactLow)) <= 220 {
 		for _, kw := range []string{
-			"press up to edit", "? for shortcuts", "剩余 │", "重置:", "subagent(s)", "working ·", "timer running",
+			"press up to edit", "press esc again", "press ctrl+c again", "double-tap esc", "? for shortcuts", "剩余 │", "重置:", "subagent(s)", "working ·", "timer running",
 		} {
 			if strings.Contains(compactLow, kw) {
 				return true
