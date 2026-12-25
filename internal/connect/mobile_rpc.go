@@ -2644,6 +2644,17 @@ func (m *Manager) handlePeerHandoffPrepare(ctx context.Context, raw json.RawMess
 		handoffCtx = strings.Join(parts, "\n")
 	}
 
+	repoName := strings.TrimSpace(task.RepoLabel)
+	if (repoName == "" || repoName == "独立非代码目录") && repoDir != "" {
+		cleanDir := filepath.Clean(repoDir)
+		parentBase := filepath.Base(filepath.Dir(cleanDir))
+		if !strings.EqualFold(filepath.Base(cleanDir), "workspace") || !strings.EqualFold(filepath.Base(filepath.Dir(filepath.Dir(cleanDir))), "tasks") {
+			if base := strings.TrimSpace(filepath.Base(cleanDir)); base != "" && base != "." && base != string(filepath.Separator) && !strings.EqualFold(parentBase, "tasks") {
+				repoName = base
+			}
+		}
+	}
+
 	if syncKey != "" && (blobSHA != "" || handoffCtx != "") {
 		runID := strings.TrimSpace(task.ActiveRunID)
 		if runID == "" {
@@ -2658,7 +2669,7 @@ func (m *Manager) handlePeerHandoffPrepare(ctx context.Context, raw json.RawMess
 			Phase:           task.Phase,
 			StationID:       task.StationID,
 			RepoCanonicalID: canonicalRepoID,
-			RepoName:        task.RepoLabel,
+			RepoName:        repoName,
 			BranchName:      task.BranchName,
 			BaseCommitSHA:   baseCommit,
 			DeltaBlobSHA256: blobSHA,

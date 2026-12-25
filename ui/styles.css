@@ -9274,7 +9274,7 @@ body.is-pointer-dragging.is-drag-has-append.is-drag-has-dock:not(.is-drag-dock-z
 }
 .exec-sub-item.is-clickable { cursor: pointer; }
 .exec-sub-item.is-clickable:hover { border-color: var(--line-hi); background: var(--hover-rgba); }
-.exec-sub-item.is-clickable:hover:not(:has(.exec-sub-rm:hover)) .exec-sub-title { color: var(--accent-text, var(--accent)); text-decoration: underline; }
+.exec-sub-item.is-clickable:hover:not(:has(.exec-sub-rm:hover, .exec-sub-link:hover)) .exec-sub-title { color: var(--accent-text, var(--accent)); text-decoration: underline; }
 .exec-sub-item.is-done { opacity: 0.72; }
 .exec-sub-item.is-sub-enter {
   animation: dynSubEnter 0.26s cubic-bezier(0.22, 1, 0.36, 1) both;
@@ -9316,6 +9316,21 @@ body.is-pointer-dragging.is-drag-has-append.is-drag-has-dock:not(.is-drag-dock-z
 }
 .exec-sub-tag.is-done {
   background: rgba(var(--ok-rgb), 0.14); border-color: rgba(var(--ok-rgb), 0.32); color: var(--ok);
+}
+.exec-sub-acts {
+  display: inline-flex; align-items: center; gap: 2px; flex-shrink: 0;
+}
+.exec-sub-link {
+  border: 1px solid transparent; background: transparent;
+  color: var(--text-3); font-size: 11px; padding: 2px 5px; border-radius: 5px;
+  cursor: pointer; flex-shrink: 0; opacity: 0.78;
+  transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+.exec-sub-item:hover .exec-sub-link { opacity: 1; }
+.exec-sub-link:hover {
+  color: var(--accent-text, var(--accent));
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
 }
 .exec-sub-rm {
   border: 1px solid transparent; background: transparent;

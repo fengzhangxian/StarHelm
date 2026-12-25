@@ -7254,6 +7254,72 @@ func (e *Engine) HandoffTaskToLocal(ctx context.Context, taskID string) (string,
 		}
 	}
 
+	// For non-Git / folder-workspace tasks (or when peer had no Git delta), resolve the task's
+	// local workspace by RepoLabel/RepoName match against local settings.Repos, falling back to
+	// this machine's configured DefaultWorkspace so handed-off tasks never land in an unrelated workspace.
+	var restoredRepoLabel string
+	if restoredRepoPath == "" {
+		if existingRP := strings.TrimSpace(t.RepoPath); existingRP != "" && existingRP != "__noncode__" {
+			if fi, stErr := os.Stat(existingRP); stErr == nil && fi.IsDir() {
+				restoredRepoPath = existingRP
+			}
+		}
+		if restoredRepoPath == "" {
+			if cfg, cErr := e.store.LoadSettings(ctx); cErr == nil {
+				rawName := ""
+				if latestRun != nil {
+					rawName = strings.TrimSpace(latestRun.RepoName)
+				}
+				if rawName == "" {
+					rawName = strings.TrimSpace(t.RepoLabel)
+				}
+				cleanName := strings.TrimSpace(strings.TrimSuffix(rawName, " / worktree"))
+				if cleanName != "" && cleanName != "独立非代码目录" {
+					for _, r := range cfg.Repos {
+						rp := strings.TrimSpace(r.Path)
+						if rp == "" {
+							continue
+						}
+						if strings.EqualFold(strings.TrimSpace(r.Name), cleanName) || strings.EqualFold(filepath.Base(filepath.Clean(rp)), cleanName) {
+							if fi, stErr := os.Stat(rp); stErr == nil && fi.IsDir() {
+								restoredRepoPath = rp
+								restoredRepoLabel = strings.TrimSpace(r.Name)
+								if restoredRepoLabel == "" {
+									restoredRepoLabel = filepath.Base(filepath.Clean(rp))
+								}
+								break
+							}
+						}
+					}
+				}
+				if restoredRepoPath == "" {
+					if dw := strings.TrimSpace(cfg.DefaultWorkspace); dw != "" && dw != "__noncode__" {
+						if fi, stErr := os.Stat(dw); stErr == nil && fi.IsDir() {
+							restoredRepoPath = dw
+							for _, r := range cfg.Repos {
+								if strings.EqualFold(filepath.Clean(strings.TrimSpace(r.Path)), filepath.Clean(dw)) && strings.TrimSpace(r.Name) != "" {
+									restoredRepoLabel = strings.TrimSpace(r.Name)
+									break
+								}
+							}
+							if restoredRepoLabel == "" {
+								restoredRepoLabel = filepath.Base(filepath.Clean(dw))
+							}
+						}
+					}
+				}
+			}
+		}
+		if restoredRepoPath != "" {
+			_ = e.store.SaveTaskLocalRuntime(ctx, domain.TaskLocalRuntime{
+				TaskID:        t.ID,
+				RepoPath:      restoredRepoPath,
+				WorkspacePath: restoredRepoPath,
+				UpdatedAt:     e.nowFn().UTC(),
+			})
+		}
+	}
+
 	// Ensure handed-off task always preserves a concise context summary even when peer prepare was skipped/non-git.
 	if strings.TrimSpace(handoffCtx) == "" {
 		var parts []string
@@ -7287,6 +7353,12 @@ func (e *Engine) HandoffTaskToLocal(ctx context.Context, taskID string) (string,
 			cur.WorkspacePath = worktreePath
 			cur.RepoPath = restoredRepoPath
 			cur.UseWorktree = true
+		} else if restoredRepoPath != "" {
+			cur.RepoPath = restoredRepoPath
+			cur.WorkspacePath = restoredRepoPath
+			if restoredRepoLabel != "" && (strings.TrimSpace(cur.RepoLabel) == "" || strings.TrimSpace(cur.RepoLabel) == "独立非代码目录") {
+				cur.RepoLabel = restoredRepoLabel
+			}
 		}
 		return true, nil
 	}); uErr != nil {

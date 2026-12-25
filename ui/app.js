@@ -15703,9 +15703,20 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const badgeEl = layer.querySelector('#taskReqModalBadge');
     const titleEl = layer.querySelector('#taskReqModalTitle');
     const bodyEl = layer.querySelector('#taskReqModalBody');
+    const openUrlBtn = layer.querySelector('#btnOpenTaskReqSourceUrl');
     const stText = (taskObj.st === 'archived' && taskObj.parentBatchId) ? '已并入当前会话' : (ST_LBL[taskObj.st] || taskObj.st);
     if (badgeEl) badgeEl.textContent = `${taskObj.srcLbl || '任务'} · ${stText}`;
     if (titleEl) titleEl.textContent = taskObj.title || '待办需求详情';
+    if (openUrlBtn) {
+      const srcUrl = String(taskObj.sourceUrl || '').trim();
+      if (/^https?:\/\//i.test(srcUrl)) {
+        openUrlBtn.dataset.openUrl = srcUrl;
+        openUrlBtn.style.display = '';
+      } else {
+        delete openUrlBtn.dataset.openUrl;
+        openUrlBtn.style.display = 'none';
+      }
+    }
     if (!bodyEl) return;
     const prevScroll = bodyEl.scrollTop;
     const isArchivedChild = Boolean(taskObj.st === 'archived' && taskObj.parentBatchId);
@@ -15782,7 +15793,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <div class="req-modal-body" id="taskReqModalBody"></div>
           <div class="modal-ft">
             <span style="font-size:11.5px;color:var(--text-3)">需求内容 · 来源属性 · 附件与评论 · 按 Esc 或点击空白区域关闭</span>
-            <button type="button" class="btn" id="btnCloseTaskReqModalFt">关闭</button>
+            <div style="display:flex;align-items:center;gap:8px">
+              <button type="button" class="btn" id="btnOpenTaskReqSourceUrl" style="display:none">${ICONS.ext}打开原单</button>
+              <button type="button" class="btn" id="btnCloseTaskReqModalFt">关闭</button>
+            </div>
           </div>
         </div>`;
       layer.addEventListener('click', ev => {
@@ -15795,6 +15809,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     layer.dataset.reqTaskId = t.id;
     const needsHydrate = taskNeedsLazyDetail(t);
+    const openUrlBtnInit = layer.querySelector('#btnOpenTaskReqSourceUrl');
+    if (openUrlBtnInit) {
+      const srcUrl = String(t.sourceUrl || '').trim();
+      if (/^https?:\/\//i.test(srcUrl)) {
+        openUrlBtnInit.dataset.openUrl = srcUrl;
+        openUrlBtnInit.style.display = '';
+      } else {
+        delete openUrlBtnInit.dataset.openUrl;
+        openUrlBtnInit.style.display = 'none';
+      }
+    }
     if (needsHydrate) {
       const badgeEl = layer.querySelector('#taskReqModalBadge');
       const titleEl = layer.querySelector('#taskReqModalTitle');
@@ -40451,6 +40476,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         const real = taskMap.get(inspectId);
         const canInspect = Boolean(inspectId && (real || isHost));
         const itemTitle = sub.title || real?.title || (isHost ? t.title : '') || inspectId;
+        const itemUrl = String(real?.sourceUrl || (isHost ? t.sourceUrl : '') || sub.sourceUrl || '').trim();
+        const hasItemUrl = /^https?:\/\//i.test(itemUrl);
         const isNew = Boolean(ui.recentAppendedSubIds.has(sid));
         const srcTag = sub.srcLbl || real?.srcLbl || (isHost ? t.srcLbl : '') || '待办';
         const statusTag = isHost
@@ -40460,6 +40487,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             : sub.addedAt
               ? '<span class="exec-sub-tag is-new">动态追加</span>'
               : '';
+        const actsHtml = (hasItemUrl || canRemove)
+          ? `<div class="exec-sub-acts">${hasItemUrl ? `<button type="button" class="exec-sub-link" data-open-url="${esc(itemUrl)}" title="在原平台打开「${esc(itemTitle)}」" aria-label="打开原单链接">↗</button>` : ''}${canRemove ? `<button type="button" class="exec-sub-rm" data-open-remove-sub="${esc(t.id)}" data-sub-id="${esc(sid)}" title="移出此子任务并退回待派发">移出</button>` : ''}</div>`
+          : '';
         return `
           <div class="exec-sub-item${isHost ? ' is-host' : ''}${sub.done ? ' is-done' : ''}${isNew ? ' is-sub-enter' : ''}${canInspect ? ' is-clickable' : ''}" data-exec-sub="${esc(inspectId)}"${canInspect ? ` data-open-req="${esc(inspectId)}" title="点击查看「${esc(itemTitle)}」完整需求详情"` : ''}>
             <span class="exec-sub-idx">${idx + 1}</span>
@@ -40467,13 +40497,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               <div class="exec-sub-title"${canInspect ? '' : ` title="${esc(itemTitle)}"`}>${esc(itemTitle)}</div>
               <div class="exec-sub-meta"><span>${esc(srcTag)}</span>${statusTag}</div>
             </div>
-            ${canRemove ? `<button type="button" class="exec-sub-rm" data-open-remove-sub="${esc(t.id)}" data-sub-id="${esc(sid)}" title="移出此子任务并退回待派发">移出</button>` : ''}
+            ${actsHtml}
           </div>`;
       }).join('')}</div>`;
     } else {
       const showSubHint = ['inbox', 'queued', 'running', 'needs_me', 'paused'].includes(t.st);
       const canInspectHost = Boolean(t.id);
       const hostTitle = t.title || t.id || '';
+      const hostUrl = String(t.sourceUrl || '').trim();
+      const hasHostUrl = /^https?:\/\//i.test(hostUrl);
       bodyHtml = `
         <div class="exec-sub-list">
           <div class="exec-sub-item is-host${canInspectHost ? ' is-clickable' : ''}" data-exec-sub="${esc(t.id || '')}"${canInspectHost ? ` data-open-req="${esc(t.id)}" title="点击查看「${esc(hostTitle)}」完整需求详情"` : ''}>
@@ -40482,6 +40514,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               <div class="exec-sub-title"${canInspectHost ? '' : ` title="${esc(hostTitle)}"`}>${esc(hostTitle)}</div>
               <div class="exec-sub-meta"><span>${esc(t.srcLbl || '任务')}</span><span class="exec-sub-tag is-host">主任务</span></div>
             </div>
+            ${hasHostUrl ? `<div class="exec-sub-acts"><button type="button" class="exec-sub-link" data-open-url="${esc(hostUrl)}" title="在原平台打开「${esc(hostTitle)}」" aria-label="打开原单链接">↗</button></div>` : ''}
           </div>
           ${showSubHint ? '<div class="exec-sub-hint">可将左侧待办直接拖到此任务卡，或点击「+ 追加待办」在同一会话中顺带处理。</div>' : ''}
         </div>`;

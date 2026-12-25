@@ -3095,25 +3095,9 @@ func resolveOrcaDesktopTarget(ctx context.Context, exePath string, spec RunSpec)
 		return orcaLaunchTarget{WorktreeSelector: bestWT.Selector, DisplayWorkspace: bestWT.DisplayName}
 	}
 
-	// 1d. For non-code tasks without a chosen repo, prefer the user's currently active non-bot workspace in Orca
-	// so the session opens RIGHT where the user is looking instead of hiding in an unfamiliar temp folder!
-	if strings.TrimSpace(spec.RepoPath) == "" {
-		var bestActive *orcaWtEntry
-		bestActScore := -1
-		for i := range wts {
-			wt := &wts[i]
-			if wt.BotHome {
-				continue
-			}
-			if sc := wtRank(*wt); sc > bestActScore {
-				bestActScore = sc
-				bestActive = wt
-			}
-		}
-		if bestActive != nil {
-			return orcaLaunchTarget{WorktreeSelector: bestActive.Selector, DisplayWorkspace: bestActive.DisplayName}
-		}
-	}
+	// 1d. For non-code tasks without a chosen repo, NEVER hijack an unrelated active project workspace
+	// (such as another code repo the user happens to be viewing in Orca). Fall through to Step 2 so the
+	// task stays cleanly isolated in its own StarHelm folder workspace.
 
 	// 2. Register a clean folder/git workspace in Orca Desktop so the session is visible in Orca's sidebar!
 	regPath := strings.TrimSpace(spec.RepoPath)

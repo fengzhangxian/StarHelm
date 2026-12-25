@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -180,5 +182,81 @@ func TestWave13HandoffTaskToLocalAllowsNonGitWorkspacePeerPrepare(t *testing.T) 
 	}
 	if tkAfter.OwnerHostID != svc.currentSelfHostID(ctx) {
 		t.Fatalf("expected ownerHostId to transfer to self %q, got %q", svc.currentSelfHostID(ctx), tkAfter.OwnerHostID)
+	}
+}
+
+func TestWave13HandoffTaskToLocalRestoresFolderWorkspaceAndDefaultWorkspace(t *testing.T) {
+	ctx := context.Background()
+	svc, st, taskID := setupWave13HandoffTestService(t, false)
+
+	wsRoot := t.TempDir()
+	namedDir := filepath.Join(wsRoot, "赢他科技")
+	defaultDir := filepath.Join(wsRoot, "默认工作区")
+	if err := os.MkdirAll(namedDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll namedDir: %v", err)
+	}
+	if err := os.MkdirAll(defaultDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll defaultDir: %v", err)
+	}
+	if _, err := st.UpdateSettings(ctx, func(cfg *domain.AppSettings) error {
+		cfg.DefaultWorkspace = defaultDir
+		cfg.Repos = []domain.RepoEntry{
+			{Name: "赢他科技", Path: namedDir, IsGit: false},
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateSettings: %v", err)
+	}
+
+	// Case A: RepoLabel matches a local non-Git folder in settings.Repos -> resolves to namedDir!
+	if _, err := st.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
+		cur.RepoLabel = "赢他科技"
+		cur.RepoPath = ""
+		cur.WorkspacePath = ""
+		cur.IsCodeTask = false
+		return true, nil
+	}); err != nil {
+		t.Fatalf("UpdateTask A: %v", err)
+	}
+	reqRaw, _ := json.Marshal(map[string]any{"taskId": taskID})
+	if _, err := svc.Call(ctx, "handoffTaskToLocal", reqRaw); err != nil {
+		t.Fatalf("handoffTaskToLocal A: %v", err)
+	}
+	tkA, err := st.GetTask(ctx, taskID)
+	if err != nil || tkA == nil {
+		t.Fatalf("GetTask A: %v", err)
+	}
+	if filepath.Clean(tkA.RepoPath) != filepath.Clean(namedDir) || filepath.Clean(tkA.WorkspacePath) != filepath.Clean(namedDir) {
+		t.Fatalf("expected named folder workspace %q, got repoPath=%q workspacePath=%q", namedDir, tkA.RepoPath, tkA.WorkspacePath)
+	}
+
+	// Case B: RepoLabel is "独立非代码目录" -> falls back to configured DefaultWorkspace!
+	taskID2 := "task-wave13-handoff-default-ws"
+	if err := st.SaveTask(ctx, domain.Task{
+		ID:            taskID2,
+		SyncKey:       "local:" + taskID2,
+		Source:        domain.SourceLocal,
+		Title:         "整理推荐引擎计划",
+		Status:        domain.StatusReview,
+		RepoLabel:     "独立非代码目录",
+		IsCodeTask:    false,
+		OwnerHostID:   "peer_b_host",
+		OwnerHostName: "Peer-B",
+	}); err != nil {
+		t.Fatalf("SaveTask B: %v", err)
+	}
+	reqRaw2, _ := json.Marshal(map[string]any{"taskId": taskID2})
+	if _, err := svc.Call(ctx, "handoffTaskToLocal", reqRaw2); err != nil {
+		t.Fatalf("handoffTaskToLocal B: %v", err)
+	}
+	tkB, err := st.GetTask(ctx, taskID2)
+	if err != nil || tkB == nil {
+		t.Fatalf("GetTask B: %v", err)
+	}
+	if filepath.Clean(tkB.RepoPath) != filepath.Clean(defaultDir) || filepath.Clean(tkB.WorkspacePath) != filepath.Clean(defaultDir) {
+		t.Fatalf("expected DefaultWorkspace %q, got repoPath=%q workspacePath=%q", defaultDir, tkB.RepoPath, tkB.WorkspacePath)
+	}
+	if tkB.RepoLabel != "默认工作区" {
+		t.Fatalf("expected RepoLabel updated to 默认工作区, got %q", tkB.RepoLabel)
 	}
 }

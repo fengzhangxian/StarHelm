@@ -9655,6 +9655,62 @@ func (s *Scheduler) startTaskRun(ctx context.Context, t domain.Task, cfg domain.
 		}
 	}
 
+	// For handed-off or cross-host tasks whose local RepoPath is empty (e.g. non-Git folder workspace
+	// stripped during sync), resolve by RepoLabel against local settings.Repos or fall back to DefaultWorkspace.
+	if t.StationID != domain.StationCloudAI {
+		rp := strings.TrimSpace(t.RepoPath)
+		needResolveLocalRepo := rp == ""
+		if !needResolveLocalRepo && rp != "__noncode__" {
+			if fi, stErr := os.Stat(rp); stErr != nil || !fi.IsDir() {
+				needResolveLocalRepo = true
+			}
+		}
+		if needResolveLocalRepo {
+			var resolvedPath, resolvedLabel string
+			cleanLbl := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(t.RepoLabel), " / worktree"))
+			if cleanLbl != "" && cleanLbl != "独立非代码目录" {
+				for _, r := range cfg.Repos {
+					cand := strings.TrimSpace(r.Path)
+					if cand == "" {
+						continue
+					}
+					if strings.EqualFold(strings.TrimSpace(r.Name), cleanLbl) || strings.EqualFold(filepath.Base(filepath.Clean(cand)), cleanLbl) {
+						if fi, stErr := os.Stat(cand); stErr == nil && fi.IsDir() {
+							resolvedPath = cand
+							resolvedLabel = strings.TrimSpace(r.Name)
+							if resolvedLabel == "" {
+								resolvedLabel = filepath.Base(filepath.Clean(cand))
+							}
+							break
+						}
+					}
+				}
+			}
+			if resolvedPath == "" && (strings.TrimSpace(t.HandoffContext) != "" || rp != "") {
+				if dw := strings.TrimSpace(cfg.DefaultWorkspace); dw != "" && dw != "__noncode__" {
+					if fi, stErr := os.Stat(dw); stErr == nil && fi.IsDir() {
+						resolvedPath = dw
+						for _, r := range cfg.Repos {
+							if strings.EqualFold(filepath.Clean(strings.TrimSpace(r.Path)), filepath.Clean(dw)) && strings.TrimSpace(r.Name) != "" {
+								resolvedLabel = strings.TrimSpace(r.Name)
+								break
+							}
+						}
+						if resolvedLabel == "" {
+							resolvedLabel = filepath.Base(filepath.Clean(dw))
+						}
+					}
+				}
+			}
+			if resolvedPath != "" {
+				t.RepoPath = resolvedPath
+				if resolvedLabel != "" && (strings.TrimSpace(t.RepoLabel) == "" || strings.TrimSpace(t.RepoLabel) == "独立非代码目录") {
+					t.RepoLabel = resolvedLabel
+				}
+			}
+		}
+	}
+
 	// Desktop-managed stations (Orca, T3 Code) manage their own worktrees/projects directly unless UseWorktree is explicitly requested:
 	createStarHelmWorktree := t.IsCodeTask && (t.UseWorktree || (t.StationID != domain.StationOrca && t.StationID != domain.StationT3Code))
 	workDir, branch, err := s.workspace.PrepareWorkspace(ctx, t.ID, t.RepoPath, createStarHelmWorktree)
@@ -9694,6 +9750,12 @@ func (s *Scheduler) startTaskRun(ctx context.Context, t domain.Task, cfg domain.
 			cur.SyncKey = store.ComputeTaskSyncKey(*cur)
 		}
 		cur.WorkspacePath = workDir
+		if strings.TrimSpace(t.RepoPath) != "" && strings.TrimSpace(cur.RepoPath) == "" {
+			cur.RepoPath = t.RepoPath
+		}
+		if strings.TrimSpace(t.RepoLabel) != "" && (strings.TrimSpace(cur.RepoLabel) == "" || strings.TrimSpace(cur.RepoLabel) == "独立非代码目录") {
+			cur.RepoLabel = t.RepoLabel
+		}
 		cur.BranchName = branch
 		if capturedBase != nil && cur.Baseline == nil {
 			cur.Baseline = capturedBase
