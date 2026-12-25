@@ -26725,10 +26725,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
       return;
     }
-    const openReqBtn = e.target.closest('[data-open-req]');
-    if (openReqBtn) {
+    const openRemoveSubBtn = e.target.closest('[data-open-remove-sub]');
+    if (openRemoveSubBtn) {
       e.stopPropagation();
-      openTaskReqModal(openReqBtn.dataset.openReq);
+      openRemoveSubtaskModal(openRemoveSubBtn.dataset.openRemoveSub, openRemoveSubBtn.dataset.subId);
       return;
     }
     const openAppendBtn = e.target.closest('[data-open-append]');
@@ -26737,11 +26737,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       openAppendSubtasksModal(openAppendBtn.dataset.openAppend, []);
       return;
     }
-    const openRemoveSubBtn = e.target.closest('[data-open-remove-sub]');
-    if (openRemoveSubBtn) {
-      e.stopPropagation();
-      openRemoveSubtaskModal(openRemoveSubBtn.dataset.openRemoveSub, openRemoveSubBtn.dataset.subId);
-      return;
+    const openReqBtn = e.target.closest('[data-open-req]');
+    if (openReqBtn) {
+      const innerCtrl = e.target.closest('button, a, input, select, textarea');
+      if (!innerCtrl || innerCtrl === openReqBtn) {
+        e.stopPropagation();
+        openTaskReqModal(openReqBtn.dataset.openReq);
+        return;
+      }
     }
     // Explicit Focus jump button ONLY (clicking anywhere else in a Matrix pane stays in Matrix for direct interaction!)
     const focusTaskBtn = e.target.closest('[data-focus-task]');
@@ -40405,11 +40408,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       bodyHtml = `<div class="exec-sub-list">${subs.map((sub, idx) => {
         const sid = String(sub.id || sub.taskId || '').trim();
         const isHost = Boolean(sub.isHost || sid === t.id);
+        const inspectId = sid || (isHost ? String(t.id || '') : '');
         const canRemove = canModify && !isHost && subs.length > 1;
-        const real = taskMap.get(sid);
-        const canInspect = Boolean(real && sid !== t.id);
+        const real = taskMap.get(inspectId);
+        const canInspect = Boolean(inspectId && (real || isHost));
+        const itemTitle = sub.title || real?.title || (isHost ? t.title : '') || inspectId;
         const isNew = Boolean(ui.recentAppendedSubIds.has(sid));
-        const srcTag = sub.srcLbl || real?.srcLbl || '待办';
+        const srcTag = sub.srcLbl || real?.srcLbl || (isHost ? t.srcLbl : '') || '待办';
         const statusTag = isHost
           ? '<span class="exec-sub-tag is-host">主任务</span>'
           : sub.done
@@ -40418,10 +40423,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               ? '<span class="exec-sub-tag is-new">动态追加</span>'
               : '';
         return `
-          <div class="exec-sub-item${isHost ? ' is-host' : ''}${sub.done ? ' is-done' : ''}${isNew ? ' is-sub-enter' : ''}" data-exec-sub="${esc(sid)}">
+          <div class="exec-sub-item${isHost ? ' is-host' : ''}${sub.done ? ' is-done' : ''}${isNew ? ' is-sub-enter' : ''}${canInspect ? ' is-clickable' : ''}" data-exec-sub="${esc(inspectId)}"${canInspect ? ` data-open-req="${esc(inspectId)}" title="点击查看「${esc(itemTitle)}」完整需求详情"` : ''}>
             <span class="exec-sub-idx">${idx + 1}</span>
             <div class="exec-sub-body">
-              <div class="exec-sub-title"${canInspect ? ` data-open-req="${esc(sid)}" title="点击查看「${esc(sub.title || sid)}」完整需求详情"` : ` title="${esc(sub.title || sid)}"`}>${esc(sub.title || sid)}</div>
+              <div class="exec-sub-title"${canInspect ? '' : ` title="${esc(itemTitle)}"`}>${esc(itemTitle)}</div>
               <div class="exec-sub-meta"><span>${esc(srcTag)}</span>${statusTag}</div>
             </div>
             ${canRemove ? `<button type="button" class="exec-sub-rm" data-open-remove-sub="${esc(t.id)}" data-sub-id="${esc(sid)}" title="移出此子任务并退回待派发">移出</button>` : ''}
@@ -40429,12 +40434,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }).join('')}</div>`;
     } else {
       const showSubHint = ['inbox', 'queued', 'running', 'needs_me', 'paused'].includes(t.st);
+      const canInspectHost = Boolean(t.id);
+      const hostTitle = t.title || t.id || '';
       bodyHtml = `
         <div class="exec-sub-list">
-          <div class="exec-sub-item is-host">
+          <div class="exec-sub-item is-host${canInspectHost ? ' is-clickable' : ''}" data-exec-sub="${esc(t.id || '')}"${canInspectHost ? ` data-open-req="${esc(t.id)}" title="点击查看「${esc(hostTitle)}」完整需求详情"` : ''}>
             <span class="exec-sub-idx">1</span>
             <div class="exec-sub-body">
-              <div class="exec-sub-title" title="${esc(t.title)}">${esc(t.title)}</div>
+              <div class="exec-sub-title"${canInspectHost ? '' : ` title="${esc(hostTitle)}"`}>${esc(hostTitle)}</div>
               <div class="exec-sub-meta"><span>${esc(t.srcLbl || '任务')}</span><span class="exec-sub-tag is-host">主任务</span></div>
             </div>
           </div>
