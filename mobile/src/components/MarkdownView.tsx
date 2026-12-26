@@ -666,6 +666,7 @@ function renderTokens(
           safeCode = safeCode.replace(/(?!^)([/._?&])(?=\S)/g, '$1\u200B');
         }
         const matchedRef = ctx.resolveCodeFileRef ? ctx.resolveCodeFileRef(tk.code) : null;
+        const codeFontSize = Math.max(12, (baseStyle.fontSize || 14) - 0.7);
         if (matchedRef && ctx.onFilePress) {
           return (
             <Text
@@ -674,9 +675,9 @@ function renderTokens(
                 baseStyle,
                 {
                   fontFamily: MONO,
-                  fontSize: Math.max(10.5, (baseStyle.fontSize || 14) - 1.5),
+                  fontSize: codeFontSize,
+                  fontWeight: '500',
                   color: theme.accent,
-                  backgroundColor: theme.accentSoft,
                   textDecorationLine: 'underline',
                 },
               ]}
@@ -684,7 +685,7 @@ function renderTokens(
                 ctx.onFilePress?.(matchedRef);
               }}
             >
-              {`\u200A${safeCode}\u200A`}
+              {safeCode}
             </Text>
           );
         }
@@ -695,20 +696,19 @@ function renderTokens(
               baseStyle,
               {
                 fontFamily: MONO,
-                fontSize: Math.max(11, (baseStyle.fontSize || 14) - 1.5),
-                letterSpacing: -0.15,
+                fontSize: codeFontSize,
+                fontWeight: '500',
                 color: theme.codeText,
-                backgroundColor: theme.codeBg,
               },
             ]}
           >
-            {`\u200A${safeCode}\u200A`}
+            {safeCode}
           </Text>
         );
       }
 
       case 'bold': {
-        const boldStyle: TextStyle = { ...baseStyle, fontWeight: '700', color: theme.text1 };
+        const boldStyle: TextStyle = { ...baseStyle, fontWeight: '600', color: theme.text1 };
         return (
           <Text key={key} style={boldStyle}>
             {renderTokens(tk.children, boldStyle, ctx, key)}
@@ -745,13 +745,12 @@ function renderTokens(
             style={[
               baseStyle,
               {
-                color: theme.mentionText,
+                color: theme.accent,
                 fontWeight: '600',
-                backgroundColor: theme.mentionBg,
               },
             ]}
           >
-            {` ${tk.text} `}
+            {tk.text}
           </Text>
         );
 
@@ -793,10 +792,9 @@ function renderTokens(
                 baseStyle,
                 {
                   fontFamily: MONO,
-                  fontSize: Math.max(11, (baseStyle.fontSize || 14) - 1.5),
-                  letterSpacing: -0.15,
+                  fontSize: Math.max(12, (baseStyle.fontSize || 14) - 0.7),
+                  fontWeight: '500',
                   color: theme.codeText,
-                  backgroundColor: theme.codeBg,
                 },
               ]}
               onPress={() => {
@@ -804,12 +802,11 @@ function renderTokens(
                 openFilePreview(tk.path, { title: tk.label, taskId, baseDir });
               }}
             >
-              {`\u200A${tk.label}\u200A`}
+              {tk.label}
             </Text>
           );
         }
         const prefix = tk.isHtml ? 'HTML · ' : tk.isImage ? '图 · ' : '↗ ';
-        const bg = tk.isHtml ? theme.okSoft : theme.codeBg;
         const fg = tk.isHtml ? theme.ok : theme.accent;
         return (
           <Text
@@ -818,8 +815,8 @@ function renderTokens(
               baseStyle,
               {
                 color: fg,
-                backgroundColor: bg,
                 fontWeight: '500',
+                textDecorationLine: 'underline',
               },
             ]}
             onPress={() => {
@@ -831,7 +828,7 @@ function renderTokens(
               }
             }}
           >
-            {`\u00A0${prefix}${tk.label}\u00A0`}
+            {`${prefix}${tk.label}`}
           </Text>
         );
       }
@@ -847,13 +844,13 @@ function renderTokens(
               baseStyle,
               {
                 color: theme.accent,
-                backgroundColor: theme.codeBg,
                 fontWeight: '500',
+                textDecorationLine: 'underline',
               },
             ]}
             onPress={() => openImagePreview(tk.target, { title: tk.alt, taskId, baseDir })}
           >
-            {` ↗ ${tk.alt || '图片'} `}
+            {`↗ ${tk.alt || '图片'}`}
           </Text>
         );
     }
@@ -937,8 +934,8 @@ function RichLineWithImages({
               style={({ pressed }) => [
                 styles.fileActionPill,
                 {
-                  backgroundColor: f.isHtml ? ctx.theme.okSoft : ctx.theme.accentSoft,
-                  borderColor: f.isHtml ? ctx.theme.okBorder : ctx.theme.accentBorder,
+                  backgroundColor: f.isHtml ? ctx.theme.okSoft : ctx.theme.sub,
+                  borderColor: f.isHtml ? ctx.theme.okBorder : ctx.theme.glassBorder,
                   opacity: pressed ? 0.78 : 1,
                 },
               ]}
@@ -951,8 +948,8 @@ function RichLineWithImages({
               <Text
                 style={{
                   color: ctx.theme.text1,
-                  fontSize: 12,
-                  fontWeight: '600',
+                  fontSize: 12.2,
+                  fontWeight: '500',
                   flexShrink: 1,
                 }}
                 numberOfLines={1}
@@ -962,8 +959,8 @@ function RichLineWithImages({
               <Text
                 style={{
                   color: f.isHtml ? ctx.theme.ok : ctx.theme.accent,
-                  fontSize: 11,
-                  fontWeight: '700',
+                  fontSize: 11.2,
+                  fontWeight: '600',
                 }}
               >
                 {f.isHtml ? '网页预览' : '预览'}
@@ -1002,28 +999,49 @@ function renderListItemRow(
   isSub = false,
 ): React.ReactNode {
   const { theme } = ctx;
+  const lh = Number(baseStyle.lineHeight) || (compact ? 22.5 : 25);
+  const fz = Number(baseStyle.fontSize) || (compact ? 13.5 : 14.5);
   const itemTextStyle: TextStyle = isSub
     ? { ...baseStyle, color: theme.text2 }
     : { ...baseStyle, color: theme.text1 };
+  const dotSize = isSub ? 1.5 : 4.5;
   return (
     <View key={idx} style={{ gap: isSub ? 5 : 6 }}>
       <View style={[styles.listRow, isSub && styles.subListRow]}>
         {typeof it.checked === 'boolean' ? (
-          <Ionicons
-            name={it.checked ? 'checkbox' : 'square-outline'}
-            size={15}
-            color={it.checked ? theme.ok : theme.text3}
-            style={{ marginTop: 3 }}
-          />
+          <View style={[styles.listMarkerSlot, { height: lh }]}>
+            <Ionicons
+              name={it.checked ? 'checkbox' : 'square-outline'}
+              size={15}
+              color={it.checked ? theme.ok : theme.text3}
+            />
+          </View>
         ) : ordered && it.num ? (
-          <Text style={[styles.listNum, { color: theme.accent }]}>{it.num}.</Text>
-        ) : (
-          <View
+          <Text
             style={[
-              isSub ? styles.subBulletDot : styles.bulletDot,
-              { backgroundColor: isSub ? theme.text3 : theme.accent },
+              styles.listNum,
+              {
+                color: theme.text3,
+                fontSize: Math.max(12, fz - 1),
+                lineHeight: lh,
+              },
             ]}
-          />
+          >
+            {it.num}.
+          </Text>
+        ) : (
+          <View style={[styles.listMarkerSlot, { height: lh }]}>
+            <View
+              style={[
+                isSub ? styles.subBulletDash : styles.bulletDot,
+                {
+                  backgroundColor: theme.text3,
+                  opacity: isSub ? 0.72 : 0.85,
+                  height: dotSize,
+                },
+              ]}
+            />
+          </View>
         )}
         <RichLineWithImages
           text={it.text}
@@ -1284,14 +1302,19 @@ function renderBlockList(
     if (b.type === 'heading') {
       const sz =
         b.level === 1
-          ? compact ? 17 : 19
+          ? compact ? 17.5 : 19.5
           : b.level === 2
-            ? compact ? 15.5 : 16.5
+            ? compact ? 16 : 17
             : b.level === 3
-              ? compact ? 14.5 : 15
-              : 14;
-      const topGap = idx === 0 ? 0 : b.level <= 2 ? (compact ? 8 : 14) : compact ? 6 : 10;
-      const headStyle: TextStyle = { color: theme.text1, fontSize: sz, fontWeight: '700', lineHeight: sz + 8 };
+              ? compact ? 15 : 15.5
+              : 14.5;
+      const topGap = idx === 0 ? 0 : b.level <= 2 ? (compact ? 10 : 18) : compact ? 8 : 14;
+      const headStyle: TextStyle = {
+        color: theme.text1,
+        fontSize: sz,
+        fontWeight: b.level <= 2 ? '700' : '600',
+        lineHeight: sz + 8,
+      };
       const showRule = !compact && b.level <= 2;
       return (
         <View
@@ -1363,21 +1386,23 @@ function renderBlockList(
     }
 
     if (b.type === 'quote') {
+      const qSize = compact ? 13 : 13.8;
+      const qLH = compact ? 21.5 : 23.5;
       return (
         <View
           key={idx}
           style={[
             styles.quoteBox,
             {
-              borderLeftColor: theme.accent,
-              backgroundColor: theme.accentSoft,
+              borderLeftColor: theme.accentBorder,
+              backgroundColor: theme.sub,
             },
           ]}
         >
-          <View style={{ gap: 6 }}>
+          <View style={{ gap: 8 }}>
             {renderBlockList(
               b.blocks,
-              { ...baseText, color: theme.text1 },
+              { ...baseText, fontSize: qSize, lineHeight: qLH, color: theme.text1 },
               ctx,
               openHtmlPreview,
               true,
@@ -1430,9 +1455,9 @@ export const MarkdownView = React.memo(function MarkdownView({
   const blocks = React.useMemo(() => (src ? parseMarkdownBlocks(src) : []), [src]);
   if (!src) return null;
 
-  const bodySize = compact ? 13 : 14;
-  const bodyLH = compact ? 22 : 24.5;
-  const baseText: TextStyle = { color: theme.text2, fontSize: bodySize, lineHeight: bodyLH };
+  const bodySize = compact ? 13.5 : 14.5;
+  const bodyLH = compact ? 22.5 : 25;
+  const baseText: TextStyle = { color: theme.text1, fontSize: bodySize, lineHeight: bodyLH };
   const ctx: InlineRenderContext = {
     theme,
     taskId: taskId || defaultTaskId,
@@ -1451,9 +1476,9 @@ export const MarkdownView = React.memo(function MarkdownView({
 });
 
 const styles = StyleSheet.create({
-  wrap: { gap: 11 },
-  hr: { height: StyleSheet.hairlineWidth, marginVertical: 6 },
-  heading: { fontWeight: '700', letterSpacing: -0.2 },
+  wrap: { gap: 12 },
+  hr: { height: StyleSheet.hairlineWidth, marginVertical: 8 },
+  heading: { fontWeight: '600', letterSpacing: -0.15 },
   codeCard: {
     borderRadius: RADIUS.md,
     borderWidth: StyleSheet.hairlineWidth,
@@ -1511,18 +1536,29 @@ const styles = StyleSheet.create({
     borderTopWidth: StyleSheet.hairlineWidth,
   },
   quoteBox: {
-    borderLeftWidth: 3,
-    borderRadius: RADIUS.sm,
-    paddingHorizontal: 12,
-    paddingVertical: 9,
+    borderLeftWidth: 2.5,
+    borderTopLeftRadius: 2,
+    borderBottomLeftRadius: 2,
+    borderTopRightRadius: RADIUS.md,
+    borderBottomRightRadius: RADIUS.md,
+    paddingHorizontal: 14,
+    paddingVertical: 11,
   },
-  listBox: { gap: 7 },
-  listRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 6 },
-  subListWrap: { paddingLeft: 8, gap: 5 },
-  subListRow: { gap: 5 },
-  bulletDot: { width: 5, height: 5, borderRadius: 2.5, marginTop: 9.5 },
-  subBulletDot: { width: 3.5, height: 3.5, borderRadius: 2, marginTop: 10 },
-  listNum: { fontSize: 12.5, fontWeight: '700', minWidth: 14, marginTop: 1, fontVariant: ['tabular-nums'] },
+  listBox: { gap: 8 },
+  listRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 7 },
+  subListWrap: { paddingLeft: 18, gap: 6 },
+  subListRow: { gap: 6 },
+  listMarkerSlot: { width: 18, alignItems: 'center', justifyContent: 'center', flexShrink: 0 },
+  bulletDot: { width: 4.5, height: 4.5, borderRadius: 2.25 },
+  subBulletDash: { width: 6, height: 1.5, borderRadius: 1 },
+  listNum: {
+    fontFamily: MONO,
+    fontWeight: '600',
+    minWidth: 18,
+    textAlign: 'left',
+    fontVariant: ['tabular-nums'],
+    flexShrink: 0,
+  },
   tableOuter: { gap: 4 },
   tableBox: {
     position: 'relative',
@@ -1589,14 +1625,16 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     flexWrap: 'wrap',
     gap: 6,
+    marginTop: 2,
   },
   fileActionPill: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
     paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: RADIUS.pill,
+    paddingVertical: 5.5,
+    borderRadius: RADIUS.md,
+    borderWidth: StyleSheet.hairlineWidth,
     maxWidth: '100%',
   },
 });
