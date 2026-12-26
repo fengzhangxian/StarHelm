@@ -33,6 +33,7 @@ export interface DispatchPayload {
   effort?: string;
   repoPath?: string;
   repoCanonicalId?: string;
+  isCodeTask?: boolean;
   useWorktree?: boolean;
   extraNotes?: string;
 }
@@ -205,10 +206,14 @@ export function DispatchSheet({
     setSubAgent(defSub?.id || '');
     setModel(defSub?.defaultModel || primaryTask?.model || stObj?.defaultModel || '');
     setEffort('');
-    setRepoPath(primaryTask?.repoPath || bootstrap?.defaultWorkspace || repos[0]?.path || '');
+    const initRepoPath = primaryTask?.repoPath || bootstrap?.defaultWorkspace || repos[0]?.path || '';
+    setRepoPath(initRepoPath);
     repoCanonicalIdRef.current = '';
     setRepoCanonicalId('');
-    setUseWorktree(true);
+    const initRepoEntry = repos.find(r => r.path === initRepoPath);
+    const initIsGit = Boolean(initRepoPath && initRepoEntry?.isGit);
+    const isDesktopManagedSt = resolvedStId === 'orca' || resolvedStId === 't3code';
+    setUseWorktree(initIsGit && !isDesktopManagedSt);
     setExtraNotes('');
     setShowAdvanced(false);
     setShowUnavailableStations(false);
@@ -257,6 +262,13 @@ export function DispatchSheet({
     () => peerRepos.find(r => r.canonicalId === repoCanonicalId) || null,
     [peerRepos, repoCanonicalId],
   );
+  const selectedLocalRepo = useMemo(
+    () => repos.find(r => r.path === repoPath) || null,
+    [repos, repoPath],
+  );
+  const isGitWorkspace = isCrossHost
+    ? Boolean(selectedPeerRepo)
+    : Boolean(repoPath && selectedLocalRepo?.isGit);
   const curStation = effectiveStations.find(s => s.id === stationId);
   const subAgents = curStation?.subAgents || [];
   const curSub = subAgents.find(a => a.id === subAgent) || subAgents.find(a => a.default);
@@ -270,6 +282,7 @@ export function DispatchSheet({
     submittingRef.current = true;
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
     try {
+      const effectiveUseWorktree = isGitWorkspace ? useWorktree : false;
       const res = onSubmit({
         taskIds: tasks.map(t => t.id),
         syncKeys: tasks.map(t => t.syncKey || ''),
@@ -281,7 +294,8 @@ export function DispatchSheet({
         effort: effort || undefined,
         repoPath: isCrossHost ? '' : repoPath || undefined,
         repoCanonicalId: isCrossHost && repoCanonicalId ? repoCanonicalId : undefined,
-        useWorktree,
+        isCodeTask: isCrossHost && !selectedPeerRepo ? undefined : isGitWorkspace,
+        useWorktree: effectiveUseWorktree,
         extraNotes: extraNotes.trim() || undefined,
       }) as unknown;
       if (res && typeof (res as PromiseLike<unknown>).then === 'function') {
@@ -746,9 +760,16 @@ export function DispatchSheet({
                               borderColor: active ? theme.accent : theme.border,
                             },
                           ]}
-                          onPress={() => setRepoPath(r.path)}
+                          onPress={() => {
+                            setRepoPath(r.path);
+                            if (!r.isGit) {
+                              setUseWorktree(false);
+                            }
+                          }}
                         >
-                          <Text style={{ color: active ? theme.accent : theme.text2, fontSize: 12 }}>{r.name}</Text>
+                          <Text style={{ color: active ? theme.accent : theme.text2, fontSize: 12 }}>
+                            {r.name}{r.isGit === false ? ' · 目录' : ''}
+                          </Text>
                         </Pressable>
                       );
                     })}
@@ -758,11 +779,25 @@ export function DispatchSheet({
             )}
 
             <View style={styles.swRow}>
-              <Text style={{ color: theme.text1, fontSize: 13 }}>启用独立 Worktree 隔离</Text>
+              <View style={{ flex: 1, paddingRight: 10 }}>
+                <Text style={{ color: isGitWorkspace ? theme.text1 : theme.text3, fontSize: 13 }}>
+                  启用独立 Worktree 隔离
+                </Text>
+                {!isGitWorkspace && (
+                  <Text style={{ color: theme.text3, fontSize: 11, marginTop: 2 }}>
+                    {isCrossHost && !selectedPeerRepo
+                      ? '未指定远端 Git 仓库，将按目标电脑默认目录直接执行'
+                      : '当前所选为非 Git 目录，将直接在该目录执行'}
+                  </Text>
+                )}
+              </View>
               <GlassSwitch
                 theme={theme}
-                value={useWorktree}
-                onValueChange={setUseWorktree}
+                value={isGitWorkspace ? useWorktree : false}
+                disabled={!isGitWorkspace}
+                onValueChange={v => {
+                  if (isGitWorkspace) setUseWorktree(v);
+                }}
               />
             </View>
           </View>

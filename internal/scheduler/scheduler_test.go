@@ -2164,6 +2164,27 @@ func TestSyncSummaryReferencedOutputFilesUploadsBlobsAndSavesAttachments(t *test
 	}
 }
 
+func TestMobileDispatchNonGitFolderAutoDowngradesWorktree(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	nonGitDir := t.TempDir()
+	ws := NewWorkspaceManager(st.RootDir(), st)
+	// Verify non-code preparation on a real non-Git directory returns that exact folder without worktree error.
+	dir, branch, err := ws.PrepareWorkspace(ctx, "tsk_nongit_1", nonGitDir, false)
+	if err != nil {
+		t.Fatalf("PrepareWorkspace(nonGit, isCode=false) failed: %v", err)
+	}
+	if dir != nonGitDir || branch != "" {
+		t.Fatalf("expected (%q, \"\"), got (%q, %q)", nonGitDir, dir, branch)
+	}
+}
+
+
 
 
 

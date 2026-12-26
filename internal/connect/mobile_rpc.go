@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -886,9 +887,22 @@ func (m *Manager) handleMobileDispatchTask(ctx context.Context, raw json.RawMess
 	if strategy == "" {
 		strategy = "single"
 	}
-	isCodeTask := (strings.TrimSpace(p.RepoPath) != "" && strings.TrimSpace(p.RepoPath) != "__noncode__") || strings.TrimSpace(p.RepoCanonicalID) != ""
+	cleanRepoPath := strings.TrimSpace(p.RepoPath)
+	isCodeTask := (cleanRepoPath != "" && cleanRepoPath != "__noncode__") || strings.TrimSpace(p.RepoCanonicalID) != ""
 	if p.IsCodeTask != nil {
 		isCodeTask = *p.IsCodeTask
+	}
+	useWorktree := p.UseWorktree
+	// When dispatching directly to an existing non-Git local folder (e.g. multi-repo root D:\赢他科技),
+	// automatically disable git worktree isolation so mobile/remote dispatches run smoothly in-place
+	// instead of failing with "所选路径不是有效的 Git 仓库".
+	if cleanRepoPath != "" && cleanRepoPath != "__noncode__" && strings.TrimSpace(p.RepoCanonicalID) == "" {
+		if fi, stErr := os.Stat(cleanRepoPath); stErr == nil && fi.IsDir() {
+			if _, gitErr := os.Stat(filepath.Join(cleanRepoPath, ".git")); gitErr != nil {
+				isCodeTask = false
+				useWorktree = false
+			}
+		}
 	}
 	resolvedDepID := strings.TrimSpace(p.DependsOnTaskID)
 	if resolvedDepID != "" || strings.TrimSpace(p.DependsOnSyncKey) != "" {
@@ -918,7 +932,7 @@ func (m *Manager) handleMobileDispatchTask(ctx context.Context, raw json.RawMess
 		TaskIDs:           ids,
 		StationID:         stID,
 		Strategy:          strategy,
-		RepoPath:          strings.TrimSpace(p.RepoPath),
+		RepoPath:          cleanRepoPath,
 		RepoCanonicalID:   strings.TrimSpace(p.RepoCanonicalID),
 		IsCodeTask:        isCodeTask,
 		PermissionMode:    p.Mode,
@@ -926,7 +940,7 @@ func (m *Manager) handleMobileDispatchTask(ctx context.Context, raw json.RawMess
 		Model:             strings.TrimSpace(p.Model),
 		Effort:            strings.TrimSpace(p.Effort),
 		Sandbox:           strings.TrimSpace(p.Sandbox),
-		UseWorktree:       p.UseWorktree,
+		UseWorktree:       useWorktree,
 		ExtraNotes:        strings.TrimSpace(p.ExtraNotes),
 		ReplaceExtraNotes: p.ReplaceExtraNotes,
 		AttachmentIDs:     p.AttachmentIDs,

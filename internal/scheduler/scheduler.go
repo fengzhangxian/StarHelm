@@ -9711,6 +9711,20 @@ func (s *Scheduler) startTaskRun(ctx context.Context, t domain.Task, cfg domain.
 		}
 	}
 
+	// Non-Git directory guard: if t.RepoPath points to an existing local directory without .git
+	// (e.g. a multi-repo parent workspace like D:\赢他科技 dispatched from mobile or cross-host),
+	// disable worktree isolation cleanly and run directly inside that folder instead of failing.
+	downgradedNonGit := false
+	if rp := strings.TrimSpace(t.RepoPath); rp != "" && (t.IsCodeTask || t.UseWorktree) {
+		if fi, stErr := os.Stat(rp); stErr == nil && fi.IsDir() {
+			if _, gitErr := os.Stat(filepath.Join(rp, ".git")); gitErr != nil {
+				t.IsCodeTask = false
+				t.UseWorktree = false
+				downgradedNonGit = true
+			}
+		}
+	}
+
 	// Desktop-managed stations (Orca, T3 Code) manage their own worktrees/projects directly unless UseWorktree is explicitly requested:
 	createStarHelmWorktree := t.IsCodeTask && (t.UseWorktree || (t.StationID != domain.StationOrca && t.StationID != domain.StationT3Code))
 	workDir, branch, err := s.workspace.PrepareWorkspace(ctx, t.ID, t.RepoPath, createStarHelmWorktree)
@@ -9755,6 +9769,10 @@ func (s *Scheduler) startTaskRun(ctx context.Context, t domain.Task, cfg domain.
 		}
 		if strings.TrimSpace(t.RepoLabel) != "" && (strings.TrimSpace(cur.RepoLabel) == "" || strings.TrimSpace(cur.RepoLabel) == "独立非代码目录") {
 			cur.RepoLabel = t.RepoLabel
+		}
+		if downgradedNonGit {
+			cur.IsCodeTask = false
+			cur.UseWorktree = false
 		}
 		cur.BranchName = branch
 		if capturedBase != nil && cur.Baseline == nil {
