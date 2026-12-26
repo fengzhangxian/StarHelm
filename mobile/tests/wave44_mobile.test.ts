@@ -283,12 +283,12 @@ describe('W44-D1: TerminalActivityGroup never hides items when shrinking to <= 3
     assert.equal(lines4Expanded.length, 4, 'clicking expand toggle should reveal all 4 items');
   });
 
-  it('keys TerminalActivityGroup by taskId and segment index so switching tasks resets expansion state', () => {
+  it('keys MemoTerminalActivityGroup by taskId and stable segment key so switching tasks resets expansion state', () => {
     const src = readMobileFile('src/components/AgentOutputView.tsx');
     assert.match(
       src,
-      /<TerminalActivityGroup\s+key=\{\`\$\{taskId \|\| ''\}_\$\{idx\}\`\}/,
-      'TerminalActivityGroup must be keyed with `${taskId || \'\'}_${idx}`',
+      /<MemoTerminalActivityGroup\s+key=\{\`\$\{taskId \|\| ''\}_\$\{segKey\}\`\}/,
+      'MemoTerminalActivityGroup must be keyed with `${taskId || \'\'}_${segKey}`',
     );
   });
 });

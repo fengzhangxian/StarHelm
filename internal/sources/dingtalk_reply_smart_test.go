@@ -464,6 +464,173 @@ func TestRound4PromptAtFileInlineRepliesAndURLSourceRef(t *testing.T) {
 	}
 }
 
+func TestExtractLatestTurnSkipsStarHelmAdoptionStripsBoxChromeAndIntermediateTools(t *testing.T) {
+	// Mirrors real production screen from tsk_9d01370a (external session adopted by StarHelm + Gemini CLI bottom box)
+	adoptedScreen := strings.Join([]string{
+		"> 为什么没有推荐算法服务的问题",
+		"● Called 110 tool(s) (read_file×35, call_mcp_tool×62)",
+		"",
+		"现已补查全部生产实证并完整更新进复盘报告，推荐算法服务当日实际暴露了 5 类问题。",
+		"",
+		"- 正式文档：[oona-1.4.0复盘报告.md](file:///D:/赢他科技/文档/工作报告/oona-1.4.0复盘报告.md)",
+		"- 笔记镜像：[oona-1.4.0复盘报告.md](file:///D:/笔记/赢他/文档/工作报告/oona-1.4.0复盘报告.md)",
+		"",
+		"> 当前会话交给星舵管理。",
+		"● Called 2 tool(s) (read_file, call_mcp_tool)",
+		"",
+		"当前会话已交由星舵纳管：",
+		"",
+		"- **任务**：`OONA 1.4.0 生产发版与性能问题复盘报告`（`tsk_9d01370a`）",
+		"- **状态**：待验收（`review`），已挂载当前 Orca 实时终端与对话记录，支持在星舵桌面端/手机端直接查看进展、继续追问或验收",
+		"      • 正式文档：文档/工作报告/oona-1.4.0复盘报告.md",
+		"      • 笔记镜像：D:/笔记/赢他/文档/工作报告/oona-1.4.0复盘报告.md",
+		"────────────────────────────────────────────────────────────────────────────────",
+		">",
+		"────────────────────────────────────────────────────────────────────────────────",
+		"? for shortcuts                                      auto · Gemini Neon · high",
+		" 🤖 Gemini Neon (High)                              💾 596.1K/1.0M (56.8%) ",
+	}, "\n")
+
+	res := ExtractLatestAgentReplyDraft(&domain.Task{
+		ID:         "tsk_9d01370a",
+		Summary:    "当前会话已交由星舵纳管：\n- 任务：OONA 1.4.0",
+		LiveScreen: adoptedScreen,
+	})
+	if strings.Contains(res.Draft, "星舵纳管") || strings.Contains(res.Draft, "────") || strings.Contains(res.Draft, "笔记镜像") || strings.Contains(res.Draft, "Gemini Neon") {
+		t.Fatalf("draft leaked housekeeping/TUI box/note mirror: %q", res.Draft)
+	}
+	if !strings.Contains(res.Draft, "推荐算法服务当日实际暴露了 5 类问题") {
+		t.Fatalf("expected substantive previous turn picked, got %q", res.Draft)
+	}
+
+	// Mirrors real multi-tool-wave screen from dt_70d1f1dfaa1d96a9
+	multiToolScreen := strings.Join([]string{
+		"> 开始发布生产",
+		"● Called 4 tool(s) (update_steps, run_command×2)",
+		"正在读取阶段 4 部署日志并发布生产 Apollo 阶段一配置，等待执行结果。",
+		"● Called 1 tool(s) (schedule)",
+		"等待阶段 5 合并回 main 完成。",
+		"● Called 5 tool(s) (call_mcp_tool, run_command×3)",
+		"",
+		"`bffoona` 生产发布与阶段一止血已全部完成，线上 4 个生产 Pod 已生效，且已完成回合 `main` 与分支清理。",
+		"- 详细配置见：[配置变更指南.md](file:///D:/赢他科技/文档/配置变更指南.md)（已同步至 [笔记副本](file:///D:/笔记/赢他/配置变更指南.md)）。",
+		"────────────────────────────────────────────────────────────────────────────────",
+		">",
+		"────────────────────────────────────────────────────────────────────────────────",
+		"? for shortcuts",
+	}, "\n")
+
+	res2 := ExtractLatestAgentReplyDraft(&domain.Task{
+		ID:         "dt_70d1f1dfaa1d96a9",
+		LiveScreen: multiToolScreen,
+	})
+	if strings.Contains(res2.Draft, "正在读取阶段 4") || strings.Contains(res2.Draft, "等待阶段 5") || strings.Contains(res2.Draft, "────") || strings.Contains(res2.Draft, "笔记副本") {
+		t.Fatalf("multi-tool screen leaked intermediate progress or TUI chrome: %q", res2.Draft)
+	}
+	if !strings.Contains(res2.Draft, "生产发布与阶段一止血已全部完成") {
+		t.Fatalf("expected post-last-tool final output, got %q", res2.Draft)
+	}
+
+	// Mirrors dt_6d656a4abd24c1d9 where last turn is auto-injected source-sync acknowledgement
+	syncAckScreen := strings.Join([]string{
+		"> 可以，你优化下",
+		"● Called 3 tool(s) (write_file, read_file, run_command)",
+		"已将第 1 页的「三个痛点」和「四个前提」合并为「核心痛点与四个前提」，避免口头汇报重复。",
+		"",
+		"> 【来源更新同步】钉钉有新进展（冯彰显）：已提醒吴旭、郭慧杰完成标注。",
+		"已收到同步进展：目前已提醒吴旭、郭慧杰完成标注。当前文档暂无需修改。",
+		"────────────────────────────────────────────────────────────────────────────────",
+		">",
+		"────────────────────────────────────────────────────────────────────────────────",
+	}, "\n")
+	res3 := ExtractLatestAgentReplyDraft(&domain.Task{
+		ID:         "dt_6d656a4abd24c1d9",
+		LiveScreen: syncAckScreen,
+	})
+	if strings.Contains(res3.Draft, "已收到同步进展") || !strings.Contains(res3.Draft, "核心痛点与四个前提") {
+		t.Fatalf("expected source-sync ack skipped in favor of substantive turn, got %q", res3.Draft)
+	}
+}
+
+func TestMarkdownTableConversionDeliveryTailStripAndAutoPolishSuggestion(t *testing.T) {
+	screen := strings.Join([]string{
+		"> 为什么没有推荐算法服务的问题",
+		"● Called 12 tool(s)",
+		"之前版本只核查了流水线，现已补查全部生产实证，推荐算法服务暴露了 2 类问题：",
+		"",
+		"| 问题 | 归属 | 核实到的核心事实 |",
+		"| --- | --- | --- |",
+		"| **1. 放量后退化** | **历史遗留**<br>（欧阳文） | 12/24 `/feed` 成功率降至 97.15% |",
+		"| **2. 触发 OOM** | **1.4.0 新引入**<br>（张新锋） | 20:35 Pod 触发 OOMKilled |",
+		"",
+		"报告已更新并完成目录锚点、时间线升序与双端 SHA-256 一致性校验（`7fada4c4`）：",
+		"- 正式文档：[oona-1.4.0复盘报告.md](file:///D:/赢他科技/文档/oona-1.4.0复盘报告.md)",
+		"- 笔记镜像：[oona-1.4.0复盘报告.md](file:///D:/笔记/赢他/oona-1.4.0复盘报告.md)",
+	}, "\n")
+
+	res := ExtractLatestAgentReplyDraft(&domain.Task{
+		ID:         "tsk_table_test",
+		Title:      "OONA 1.4.0 生产发版与性能问题复盘报告",
+		LiveScreen: screen,
+	})
+	if strings.Contains(res.Draft, "| ---") || strings.Contains(res.Draft, "<br>") {
+		t.Fatalf("Markdown table or <br> leaked into DingTalk draft: %q", res.Draft)
+	}
+	if strings.Contains(res.Draft, "SHA-256") || strings.Contains(res.Draft, "正式文档") || strings.Contains(res.Draft, "笔记镜像") {
+		t.Fatalf("internal delivery tail leaked into DingTalk draft: %q", res.Draft)
+	}
+	if !strings.Contains(res.Draft, "1. 放量后退化") || !strings.Contains(res.Draft, "欧阳文") {
+		t.Fatalf("table content lost during conversion: %q", res.Draft)
+	}
+	if !res.SuggestAutoPolish {
+		t.Fatalf("expected SuggestAutoPolish=true for table/report turn")
+	}
+
+	// Explicit reply block must NOT trigger SuggestAutoPolish
+	explicitRes := ExtractLatestAgentReplyDraft(&domain.Task{
+		ID:      "tsk_explicit_no_autopolish",
+		Summary: "### 可直接发给 @陈念鹏 的沟通草稿\n> @陈念鹏 线上问题已修复，麻烦复测确认。",
+	})
+	if explicitRes.SuggestAutoPolish {
+		t.Fatalf("explicit reply_block should NOT trigger SuggestAutoPolish")
+	}
+}
+
+func TestInferSuggestedDingTalkTargetsMatchesTitleAndMentionedPeopleExcludingSelf(t *testing.T) {
+	cfg := domain.AppSettings{DingTalkSelfAliases: []string{"冯彰显", "黄芥子"}}
+	task := &domain.Task{
+		ID:    "tsk_sugs",
+		Title: "OONA 1.4.0 生产发版与性能问题复盘报告",
+	}
+	extracted := AgentReplyDraftExtraction{
+		Draft: "复盘结论：欧阳文负责跟进 /feed 降级，张新锋负责跟进 OOM 修复，冯彰显负责汇总。",
+	}
+	dir := domain.DingTalkDirectory{
+		Groups: []domain.DingTalkGroupOption{
+			{ID: "cid_oona", Name: "OONA 开发沟通群", MemberCount: 24},
+			{ID: "cid_hr", Name: "行政通知群", MemberCount: 80},
+			{ID: "cid_sys", Name: "工作通知:OONA", MemberCount: 2},
+		},
+		People: []domain.DingTalkPersonOption{
+			{OpenDingTalkID: "oid_oyw", Name: "欧阳文", GroupName: "OONA 开发沟通群"},
+			{OpenDingTalkID: "oid_zxf", Name: "张新锋", GroupName: "OONA 开发沟通群"},
+			{OpenDingTalkID: "oid_fzx", Name: "冯彰显", GroupName: "OONA 开发沟通群"},
+		},
+	}
+	sugs := inferSuggestedDingTalkTargets(cfg, task, extracted, dir, dir.People)
+	if len(sugs) < 3 {
+		t.Fatalf("expected >=3 suggested targets, got %+v", sugs)
+	}
+	if sugs[0].Mode != "group" || sugs[0].ID != "cid_oona" {
+		t.Fatalf("expected OONA 开发沟通群 ranked first, got %+v", sugs[0])
+	}
+	for _, s := range sugs {
+		if s.Name == "冯彰显" {
+			t.Fatalf("self alias must not appear in SuggestedTargets: %+v", sugs)
+		}
+	}
+}
+
 func TestResolveDingTalkReplyContextUsesConfirmedLinkedContext(t *testing.T) {
 	now := time.Now()
 	task := &domain.Task{

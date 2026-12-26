@@ -422,6 +422,13 @@ export interface DingTalkPersonOption {
   groupName?: string;
 }
 
+export interface DingTalkTargetSuggestion {
+  mode: 'group' | 'dm' | string;
+  id?: string;
+  name: string;
+  reason?: string;
+}
+
 export interface DingTalkReplyContext {
   taskId: string;
   sourceMode: 'group' | 'dm' | 'none' | string;
@@ -438,11 +445,13 @@ export interface DingTalkReplyContext {
   defaultMention?: DingTalkMention | null;
   defaultMentions?: DingTalkMention[];
   groupMembers?: DingTalkPersonOption[];
+  suggestedTargets?: DingTalkTargetSuggestion[];
   suggestedDraft?: string;
   draftSource?: 'reply_block' | 'latest_turn' | 'summary' | string;
   draftSourceNote?: string;
   draftRevision?: string;
   latestAgentText?: string;
+  suggestAutoPolish?: boolean;
 }
 
 export interface DingTalkDirectory {

@@ -46,6 +46,10 @@ const POLISH_STYLES = [
 ] as const;
 
 function formatDraftForDingTalk(raw: string): string {
+  const rawStr = String(raw || '');
+  if (/(?:当前会话已交由星舵纳管|已交由星舵纳管|已挂载当前\s*Orca|支持在星舵桌面端\/手机端直接查看)/.test(rawStr)) {
+    return '';
+  }
   const cleanBase = (s: string) =>
     String(s || '')
       .replace(/\r\n/g, '\n')
@@ -55,6 +59,17 @@ function formatDraftForDingTalk(raw: string): string {
       .replace(/^[^\n]*按硬禁写约束[^\n]*$/gm, '')
       .replace(/^#{0,6}\s*建议评论草稿[^\n]*$/gm, '')
       .replace(/\[([^\]]+)\]\((?:<file:\/\/\/[^>\n]+>|file:\/\/\/[^)\s]+)\)/gi, '$1')
+      .replace(/[（(]\s*(?:同步副本|已同步至|笔记镜像|笔记同步副本)[：:\s][^）)\n]{1,120}[）)]/g, '')
+      .replace(/[（(]\s*(?:与正式文档\s*)?(?:SHA-256|双端\s*SHA-256|无乱码|UTF-8\s*无乱码)[^）)\n]{0,80}[）)]/g, '')
+      .replace(/^\s*(?:[-*•]\s+)?(?:\*\*)?(?:笔记镜像|笔记同步副本|镜像副本|本地镜像|同步副本|正式文档|主文档|汇报\s*PPT|演讲稿|文档路径|本地文件|文件同步)(?:\*\*)?[：:].*(?:\.(?:md|html|docx?|xlsx?|pdf|txt)\b|完全一致|校验一致).*$/gm, '')
+      .replace(/^\s*(?:[-*•]\s+)?(?:\*\*)?(?:笔记镜像|笔记同步副本|镜像副本|本地镜像|同步副本)(?:\*\*)?[：:].*$/gm, '')
+      .replace(/^\s{4,}[•*-]\s+(?:正式文档|主文档|笔记镜像|镜像副本|汇报\s*PPT|演讲稿)[：:].*$/gm, '')
+      .replace(/<br\s*\/?>/gi, ' ')
+      .replace(/^[─━═┄┅┈┉╌╍╭╮╰╯├┤┬┴┼]{4,}\s*$/gm, '')
+      .replace(/^[>❯›]\s*$/gm, '')
+      .replace(/^.*[].*$/gm, '')
+      .replace(/^\?\s*for shortcuts.*$/gim, '')
+      .replace(/^press esc again.*$/gim, '')
       .replace(/\n{3,}/g, '\n\n')
       .trim();
 
@@ -318,6 +333,9 @@ export function DingTalkReplySheet({
             setPolishBadge('');
             setActiveVer('orig');
             setBodyMode('preview');
+            if (resolvedCtx.suggestAutoPolish && online) {
+              void handlePolish({ auto: true, seedDraft: fresh, seedTarget: resolvedCtx.targetName || initTarget });
+            }
           }
         } else if (!userTouchedTargetRef.current && dir && initTarget) {
           const backfilled = matchExactTargetId(initMode, initTarget, safeDir, [], searchedGroups);
@@ -572,17 +590,20 @@ export function DingTalkReplySheet({
     }
   };
 
-  const handlePolish = async () => {
+  const handlePolish = async (opts?: { auto?: boolean; seedDraft?: string; seedTarget?: string }) => {
     if (!online || polishing) return;
+    const isAuto = Boolean(opts?.auto);
     const seq = openSeqRef.current;
     const reqStyle = style;
-    const curVal = replyText.trim();
+    const curVal = (opts?.seedDraft ?? replyText).trim();
     const sourceDraft =
-      polishedText && curVal === polishedText.trim() && originalText ? originalText : curVal;
+      !isAuto && polishedText && curVal === polishedText.trim() && originalText ? originalText : curVal;
     if (!originalText && curVal) {
       setOriginalText(curVal);
     }
-    userEditedTextRef.current = true;
+    if (!isAuto) {
+      userEditedTextRef.current = true;
+    }
     setPolishing(true);
     try {
       const res = await onPolish({
@@ -590,9 +611,10 @@ export function DingTalkReplySheet({
         draft: sourceDraft,
         style: reqStyle,
         customPrompt: reqStyle === 'custom' ? customPrompt.trim() : '',
-        target: targetName.trim(),
+        target: (opts?.seedTarget ?? targetName).trim(),
       });
       if (!mountedRef.current || openSeqRef.current !== seq) return;
+      if (isAuto && userEditedTextRef.current) return;
       if (reqStyle === 'my_voice' && onLoadVoiceProfile) {
         onLoadVoiceProfile()
           .then(vp => {
@@ -601,24 +623,30 @@ export function DingTalkReplySheet({
           .catch(() => {});
       }
       if (res?.fallback) {
-        if (!curVal && res.reply) {
+        if (!isAuto && !curVal && res.reply) {
           setReplyText(res.reply);
         }
-        Alert.alert('润色提示', res.errorDetail || 'AI 润色暂不可用，已保留当前正文');
+        if (!isAuto) {
+          Alert.alert('润色提示', res.errorDetail || 'AI 润色暂不可用，已保留当前正文');
+        }
         return;
       }
       if (res?.reply) {
         if (!originalText) setOriginalText(sourceDraft);
-        userEditedTextRef.current = true;
+        if (!isAuto) userEditedTextRef.current = true;
         setPolishedText(res.reply);
         setReplyText(res.reply);
         setActiveVer('polished');
-        setPolishBadge(res.engine ? `${res.engine}${res.styleLabel ? ` · ${res.styleLabel}` : ''}` : '已润色');
-        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+        setPolishBadge(res.engine ? `${isAuto ? '自动提炼 · ' : ''}${res.engine}${res.styleLabel ? ` · ${res.styleLabel}` : ''}` : (isAuto ? '自动提炼' : '已润色'));
+        if (!isAuto) {
+          Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+        }
       }
     } catch (e) {
       if (!mountedRef.current || openSeqRef.current !== seq) return;
-      Alert.alert('润色失败', e instanceof Error ? e.message : String(e));
+      if (!isAuto) {
+        Alert.alert('润色失败', e instanceof Error ? e.message : String(e));
+      }
     } finally {
       if (mountedRef.current && openSeqRef.current === seq) setPolishing(false);
     }
@@ -835,6 +863,48 @@ export function DingTalkReplySheet({
             />
           </Pressable>
         </View>
+
+        {!targetName.trim() && Array.isArray(ctx?.suggestedTargets) && ctx.suggestedTargets.length > 0 ? (
+          <View style={styles.sugRow}>
+            <Text style={{ color: theme.text3, fontSize: 11.5 }}>推荐：</Text>
+            {ctx.suggestedTargets.map((sug, idx) => (
+              <Pressable
+                key={`${sug.mode}_${sug.id || sug.name}_${idx}`}
+                onPress={() => {
+                  const sMode: 'group' | 'dm' = sug.mode === 'dm' ? 'dm' : 'group';
+                  userTouchedTargetRef.current = true;
+                  memberSeqRef.current++;
+                  setTargetMode(sMode);
+                  setTargetName(sug.name);
+                  const resolvedId =
+                    sug.id || matchExactTargetId(sMode, sug.name, directory, groupMembers, searchedGroups);
+                  setTargetId(resolvedId);
+                  setTargetPickerOpen(false);
+                  setMentions([]);
+                  setAtAll(false);
+                  setGroupMembers([]);
+                  if (sMode === 'group' && online && resolvedId) {
+                    const seq = openSeqRef.current;
+                    const mSeq = memberSeqRef.current;
+                    void onLoadGroupMembers(resolvedId, sug.name)
+                      .then(list => {
+                        if (!mountedRef.current || openSeqRef.current !== seq || memberSeqRef.current !== mSeq) return;
+                        if (Array.isArray(list)) setGroupMembers(list);
+                      })
+                      .catch(() => {});
+                  }
+                  Haptics.selectionAsync().catch(() => {});
+                }}
+                style={[styles.sugChip, { backgroundColor: theme.sub, borderColor: theme.border }]}
+              >
+                <Text style={{ color: theme.text3, fontSize: 10.5 }}>{sug.mode === 'dm' ? '单聊' : '群'}</Text>
+                <Text style={{ color: theme.text1, fontSize: 11.5, fontWeight: '600' }} numberOfLines={1}>
+                  {sug.name}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
+        ) : null}
 
         {targetPickerOpen && (
           <View style={[styles.pickerBox, { backgroundColor: theme.sub, borderColor: theme.border }]}>
@@ -1366,6 +1436,17 @@ const styles = StyleSheet.create({
     paddingVertical: 7,
   },
   targetRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  sugRow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6 },
+  sugChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: RADIUS.pill,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    maxWidth: 210,
+  },
   input: {
     borderWidth: StyleSheet.hairlineWidth,
     borderRadius: RADIUS.md,

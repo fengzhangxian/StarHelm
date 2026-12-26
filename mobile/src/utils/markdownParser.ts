@@ -224,9 +224,10 @@ function hasMobileNetFenceClosers(lines: string[], startIdx: number, ch: string,
   return false;
 }
 
-export function parseMarkdownBlocks(raw: string): MarkdownBlock[] {
+export function parseMarkdownBlocks(raw: string, opts?: { skipCache?: boolean }): MarkdownBlock[] {
   const cacheKey = String(raw || '');
-  if (cacheKey.length <= MAX_PARSER_CACHE_INPUT_LEN) {
+  const useCache = !opts?.skipCache && cacheKey.length <= MAX_PARSER_CACHE_INPUT_LEN;
+  if (useCache) {
     const cached = lruGet(mdBlocksCache, cacheKey);
     if (cached) return cached;
   }
@@ -377,7 +378,7 @@ export function parseMarkdownBlocks(raw: string): MarkdownBlock[] {
         qLines.push(lines[i].trim().replace(/^>\s?/, ''));
         i++;
       }
-      blocks.push({ type: 'quote', blocks: parseMarkdownBlocks(qLines.join('\n')) });
+      blocks.push({ type: 'quote', blocks: parseMarkdownBlocks(qLines.join('\n'), opts) });
       continue;
     }
 
@@ -466,7 +467,7 @@ export function parseMarkdownBlocks(raw: string): MarkdownBlock[] {
     blocks.push({ type: 'paragraph', text: pLines.join('\n') });
   }
 
-  if (cacheKey.length <= MAX_PARSER_CACHE_INPUT_LEN) {
+  if (useCache) {
     lruSet(mdBlocksCache, cacheKey, blocks, MD_BLOCKS_CACHE_CAP);
   }
   return blocks;
@@ -549,9 +550,10 @@ function hasPathSepBeforeBreak(text: string, start: number): boolean {
  * `__bold__`, `*italic*`, `~~strike~~`, inline images, DingTalk media/file tokens, bare URLs,
  * and clickable local file/HTML/image paths.
  */
-export function parseInlineTokens(raw: string, depth = 0): InlineToken[] {
+export function parseInlineTokens(raw: string, depth = 0, opts?: { skipCache?: boolean }): InlineToken[] {
   const rawStr = String(raw || '');
-  if (depth === 0 && rawStr.length <= MAX_PARSER_CACHE_INPUT_LEN) {
+  const useCache = !opts?.skipCache && depth === 0 && rawStr.length <= MAX_PARSER_CACHE_INPUT_LEN;
+  if (useCache) {
     const cached = lruGet(inlineTokensCache, rawStr);
     if (cached) return cached;
   }
@@ -907,7 +909,7 @@ export function parseInlineTokens(raw: string, depth = 0): InlineToken[] {
   }
 
   flushText();
-  if (depth === 0 && rawStr.length <= MAX_PARSER_CACHE_INPUT_LEN) {
+  if (useCache) {
     lruSet(inlineTokensCache, rawStr, tokens, INLINE_TOKENS_CACHE_CAP);
   }
   return tokens;
@@ -1102,14 +1104,27 @@ export type TerminalSegment =
   | { type: 'diff'; text: string }
   | { type: 'markdown'; text: string };
 
-const TERM_SPINNER_RE = /^[●○◯◌◐◑◒◓⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷✶✻✽✢✳]\s+(?:Thought|Ran|Called|Used|Edited|Read|Wrote|Searched|Explored|Created|Updated|Deleted|Running|Thinking|Waiting|Tool|MCP|Fetching|Checking|Building|Testing|Installing)\b/i;
-const TERM_BARE_ACTIVITY_RE = /^(?:Called\s+\d+\s+(?:MCP\s+)?tools?|Thought\s+for\s+\d|Ran\s+\(|Explored\s+\d+\s+file|Edited\s+\S|Read\s+\d+\s+file|Wrote\s+\S|Searched\s+\S|…\s*\d+\s+more\s+actions?)/i;
+const TERM_GLYPH_SPINNER_RE = /^[\u2801-\u28FF✶✻✽✢✳◐◑◒◓◌]\s+\S/;
+const TERM_BARE_ACTIVITY_RE = /^(?:(?:Called|Calling)\s+\d+\s+(?:MCP\s+)?tools?\b|(?:Calling|Using)\s+(?:MCP\s+)?tools?\b|Thought\s+for\s+\d|Ran\s+\(|Explored\s+(?:\d+\s+file|[\w./\\~-]+\/[\w./\\~-]*)|Read\s+\d+\s+file|(?:Edited|Wrote|Created|Updated|Deleted)\s+(?:[\w./\\~-]+\/[\w./\\~-]*|[^\s`'"()[\]{}]+\.[a-zA-Z0-9]{1,8}(?=[\s,;:]|$))|Searched\s+(?:\d+\s+|for\s+(?:["'`]|\d+\s+patterns?\b)|[\w./\\~-]+\/)|(?:Searching|Reading|Editing|Writing|Exploring|Executing)\s+(?:\d+\s+(?:files?|matches?|tools?|commands?)|[\w./\\~-]+\/[\w./\\~-]*|\(|`[^`]+`|\S+(?:\.{2,}|…))|…\s*\d+\s+more\s+actions?)/;
+const TERM_BULLET_TOOL_CALL_RE = /^[●○◯]\s+(?:[A-Z][A-Za-z0-9_.-]*(?:\s*-\s*[A-Za-z0-9_.-]+)?(?:\s*\(MCP\))?\(|[a-z][A-Za-z0-9_.-]*\s*-\s*[A-Za-z0-9_.-]+(?:\s*\(MCP\))?\(|[a-z][A-Za-z0-9_.-]*\s*\(MCP\)\(|mcp__[A-Za-z0-9_.-]+\(|(?:Thought\s+for\s+\d|(?:Called|Calling)\s+\d+\s+(?:MCP\s+)?tools?\b|(?:Calling|Using)\s+(?:MCP\s+)?tools?\b|Ran\s+\(|Explored\s+(?:\d+\s+file|[\w./\\~-]+\/[\w./\\~-]*)|Read\s+\d+\s+file|(?:Edited|Wrote|Created|Updated|Deleted)\s+(?:[\w./\\~-]+\/[\w./\\~-]*|[^\s`'"()[\]{}]+\.[a-zA-Z0-9]{1,8}(?=[\s,;:]|$))|Searched\s+(?:\d+\s+|for\s+(?:["'`]|\d+\s+patterns?\b)|[\w./\\~-]+\/)|(?:Searching|Reading|Editing|Writing|Exploring|Executing|Running|Thinking|Waiting|Fetching|Checking|Building|Testing|Installing)\s*(?:\.{2,}|…|\(|\d+\s+|\s+(?:[\w./\\~-]+\/[\w./\\~-]*|`[^`]+`|\S+(?:\.{2,}|…)))))/;
 const TERM_SUB_TREE_RE = /^[└├│╰∟]\s+/;
-const TERM_STATUS_CHROME_RE = /^(?:[─━═▀▄█▌▐░▒▓]{3,}|[╭╮╰╯┌┐└┘├┤┬┴┼─│┃\s]+$|[❯›>$#\s│┃]+$|(?:\?\s+for\s+shortcuts|esc\s+to\s+cancel|ctrl\+\w+\s+to\s+|shift\+tab\s+to\s+|press\s+(?:esc|ctrl\+c)\s+again|double-tap\s+esc))/i;
-const TERM_CLI_HINT_SUFFIX_RE = /\s*\((?:ctrl\+\w+\s+to\s+expand|esc\s+to\s+cancel|shift\+tab[^)]*)\)\s*/gi;
+const TERM_STATUS_CHROME_RE = /^(?:[─━═▀▄█▌▐░▒▓\s]{3,}$|[╭╮╰╯┌┐└┘├┤┬┴┼─│┃\s]+$|[❯›>$#\s│┃]+$|[⏵▸]{1,2}\s+.*\(shift\+tab\b|\(?(?:\?\s+for\s+shortcuts|esc\s+to\s+(?:cancel|interrupt)|ctrl\+\w+\s+to\s+|shift\+tab\s+to\s+|press\s+(?:esc|ctrl\+c)\s+again|double-tap\s+esc))/i;
+const TERM_CLI_HINT_SUFFIX_RE = /\s*\((?:ctrl\+\w+\s+to\s+expand|esc\s+to\s+(?:cancel|interrupt)[^)]*|shift\+tab[^)]*)\)\s*/gi;
 const TERM_SECRET_ASSIGN_RE = /(\b[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|AUTH)[A-Z0-9_]*\s*=\s*['"]?)([^'"\s;,)]{6,})(['"]?)/gi;
-const TERM_CHECKLIST_HDR_RE = /^(?:[⋮⡇⣿⠿░▒▓:•●○\s]*?)(\d+\s*\/\s*\d+\s+(?:steps?|tasks?|items?)\b.*)$/i;
-const TERM_CHECKLIST_ITEM_RE = /^(?:[└├│╰∟]\s*)?([✓✔☑●◉○◯□☐])\s+(.+)$/;
+const TERM_CHECKLIST_HDR_RE = /^(?:[⋮⋯\u2800-\u28FF░▒▓:•●○\s]*?)(\d+\s*\/\s*\d+\s+(?:steps?|tasks?|items?)\b.*)$/i;
+const TERM_CHECKLIST_ITEM_RE = /^(?:[└├│╰∟]\s*)*([✓✔☑●◉○◯□☐\u2801-\u28FF✶✻✽✢✳◐◑◒◓◌✗✘×])\s+(.+)$/;
+
+function isTerminalActivityStart(tr: string): boolean {
+  return (
+    TERM_GLYPH_SPINNER_RE.test(tr) ||
+    TERM_BULLET_TOOL_CALL_RE.test(tr) ||
+    TERM_BARE_ACTIVITY_RE.test(tr)
+  );
+}
+
+export function redactTerminalSecrets(raw: string): string {
+  return String(raw || '').replace(TERM_SECRET_ASSIGN_RE, '$1***$3');
+}
 
 /**
  * Detects CLI bottom status-bar / powerline quota-meter / garbled glyph footer rows
@@ -1140,33 +1155,210 @@ function isTerminalStatusFooterLine(tr: string): boolean {
  * (headings, lists, tables, code blocks, checklists, links, file paths, images) renders cleanly
  * on mobile with CLI box chrome and status-bar clutter stripped out.
  */
-export function segmentTerminalOutput(cleanText: string): TerminalSegment[] {
+export function segmentTerminalOutput(
+  cleanText: string,
+  opts?: { skipCache?: boolean },
+): TerminalSegment[] {
   const input = String(cleanText || '');
-  if (input.length <= MAX_PARSER_CACHE_INPUT_LEN) {
+  const useCache = !opts?.skipCache && input.length <= MAX_PARSER_CACHE_INPUT_LEN;
+  if (useCache) {
     const cached = lruGet(termSegmentsCache, input);
     if (cached) return cached;
   }
   const rawLines = input.replace(/\r\n/g, '\n').split('\n');
-  const lines = rawLines.slice(-260);
+  const startIdx = Math.max(0, rawLines.length - 260);
+  const lines = startIdx > 0 ? rawLines.slice(startIdx) : rawLines;
   const segs: TerminalSegment[] = [];
   let mdBuf: string[] = [];
   let diffBuf: string[] = [];
+  let diffHasHunk = false;
   let inFence = false;
   let fenceChar = '';
   let fenceLen = 0;
   let fenceIndent = 0;
+  let fenceLang = '';
   let fenceIsDoc = false;
-  const fenceNested: { ch: string; len: number; indent: number }[] = [];
+  const fenceNested: { ch: string; len: number; indent: number; lang: string }[] = [];
+
+  const isDiffMetaLine = (tr: string): boolean =>
+    tr.startsWith('index ') ||
+    tr.startsWith('new file mode ') ||
+    tr.startsWith('deleted file mode ') ||
+    tr.startsWith('old mode ') ||
+    tr.startsWith('new mode ') ||
+    tr.startsWith('old file mode ') ||
+    tr.startsWith('similarity index ') ||
+    tr.startsWith('dissimilarity index ') ||
+    tr.startsWith('rename from ') ||
+    tr.startsWith('rename to ') ||
+    tr.startsWith('copy from ') ||
+    tr.startsWith('copy to ') ||
+    tr.startsWith('Binary files ') ||
+    tr.startsWith('--- ') ||
+    tr.startsWith('+++ ');
+
+  const isStrongDiffFollowLine = (nextLn: string): boolean => {
+    const nextTr = nextLn.trim();
+    if (!nextTr) return false;
+    if (
+      isTerminalStatusFooterLine(nextTr) ||
+      /^[❯›]\s+\S/.test(nextTr) ||
+      /^●\s+/.test(nextTr) ||
+      isTerminalActivityStart(nextTr) ||
+      TERM_CHECKLIST_HDR_RE.test(nextTr)
+    ) {
+      return false;
+    }
+    // Reject bare Markdown horizontal rules (`---`) and single-space Markdown bullets (`- item`)
+    // while keeping `-code`, `-  indented`, `-\tindented`, `-- bullet`, `- * jsdoc`, and `--- a/file`.
+    if (/^---[ \t]*$/.test(nextLn) || (/^-[ ][^ \t]/.test(nextLn) && !nextLn.startsWith('- *'))) {
+      return false;
+    }
+    return (
+      nextLn.startsWith('+') ||
+      nextLn.startsWith('-') ||
+      nextLn.startsWith('@@') ||
+      nextLn.startsWith('\\ No newline') ||
+      nextTr.startsWith('diff --git ') ||
+      nextTr.startsWith('=== FILE:')
+    );
+  };
+
+  const evalDiffContinuation = (
+    ln: string,
+    tr: string,
+    hasHunk: boolean,
+    nextLn: string | undefined,
+  ): { ok: boolean; nextHasHunk: boolean } => {
+    const isDiffStarter = tr.startsWith('diff --git ') || tr.startsWith('=== FILE:');
+    if (isDiffStarter) return { ok: true, nextHasHunk: false };
+    // Blank context line inside an active unified diff hunk: single space `' '` (standard git diff)
+    // or PTY-trimmed blank line immediately followed by a strong diff continuation line (`+`/`-`/`@@`).
+    if (!tr) {
+      if (hasHunk && (ln === ' ' || (nextLn !== undefined && isStrongDiffFollowLine(nextLn)))) {
+        return { ok: true, nextHasHunk: true };
+      }
+      return { ok: false, nextHasHunk: hasHunk };
+    }
+    const isNonDiffLine =
+      isTerminalStatusFooterLine(tr) ||
+      /^[❯›]\s+\S/.test(tr) ||
+      /^●\s+/.test(tr) ||
+      isTerminalActivityStart(tr) ||
+      TERM_CHECKLIST_HDR_RE.test(tr) ||
+      (!hasHunk && ln.startsWith('- ') && !ln.startsWith('--- '));
+    if (isNonDiffLine) return { ok: false, nextHasHunk: hasHunk };
+    const ok =
+      ln.startsWith('+') ||
+      ln.startsWith('-') ||
+      ln.startsWith('@@') ||
+      ln.startsWith(' ') ||
+      ln.startsWith('\\ No newline') ||
+      isDiffMetaLine(tr);
+    return { ok, nextHasHunk: ln.startsWith('@@') ? true : hasHunk };
+  };
+
+  // Pre-scan lines dropped before the 260-line window so fence and diff parity stay exact
+  // even when a fenced code block or unified diff spans across the top of the window.
+  let preInDiff = false;
+  let preDiffHasHunk = false;
+  let preDiffHeader = '';
+  for (let p = 0; p < startIdx; p++) {
+    const pln = rawLines[p];
+    const ptr = pln.trim();
+    if (inFence) {
+      const cm = parseMobileFenceClose(pln);
+      if (cm && cm.ch === fenceChar && cm.len >= fenceLen) {
+        if (fenceNested.length > 0) {
+          const top = fenceNested[fenceNested.length - 1];
+          if (cm.ch === top.ch && cm.len >= top.len && hasMobileNetFenceClosers(rawLines, p + 1, fenceChar, fenceLen, fenceNested.length)) {
+            fenceNested.pop();
+          } else {
+            inFence = false;
+            fenceNested.length = 0;
+          }
+        } else if (cm.indent > fenceIndent && hasMobileNetFenceClosers(rawLines, p + 1, fenceChar, fenceLen, 2)) {
+          fenceNested.push({ ch: cm.ch, len: cm.len, indent: cm.indent, lang: '' });
+        } else {
+          inFence = false;
+        }
+      } else {
+        const om = parseMobileFenceOpen(pln);
+        if (om && om.lang && om.ch === fenceChar && om.len >= fenceLen && (fenceIsDoc || om.indent > fenceIndent)) {
+          if (hasMobileNetFenceClosers(rawLines, p + 1, fenceChar, fenceLen, fenceNested.length + 2)) {
+            fenceNested.push({ ch: om.ch, len: om.len, indent: om.indent, lang: om.lang });
+          }
+        }
+      }
+      continue;
+    }
+    if (preInDiff) {
+      const d = evalDiffContinuation(pln, ptr, preDiffHasHunk, rawLines[p + 1]);
+      if (d.ok) {
+        if (ptr.startsWith('diff --git ') || ptr.startsWith('=== FILE:')) {
+          preDiffHeader = pln;
+        }
+        preDiffHasHunk = d.nextHasHunk;
+        continue;
+      }
+      preInDiff = false;
+      preDiffHasHunk = false;
+      preDiffHeader = '';
+    }
+    if (ptr.startsWith('diff --git ') || ptr.startsWith('=== FILE:')) {
+      preInDiff = true;
+      preDiffHasHunk = false;
+      preDiffHeader = pln;
+      continue;
+    }
+    const om = parseMobileFenceOpen(pln);
+    if (om && (om.lang || hasMobileNetFenceClosers(rawLines, p + 1, om.ch, om.len, 1))) {
+      inFence = true;
+      fenceChar = om.ch;
+      fenceLen = om.len;
+      fenceIndent = om.indent;
+      fenceLang = om.lang;
+      fenceIsDoc = MOBILE_DOC_FENCE_LANGS.has(om.lang.toLowerCase());
+      fenceNested.length = 0;
+    }
+  }
+  if (inFence) {
+    mdBuf.push(`${' '.repeat(fenceIndent)}${fenceChar.repeat(fenceLen)}${fenceLang}`);
+    for (const nf of fenceNested) {
+      mdBuf.push(`${' '.repeat(nf.indent)}${nf.ch.repeat(nf.len)}${nf.lang}`);
+    }
+  } else if (
+    preInDiff &&
+    lines.length > 0 &&
+    evalDiffContinuation(lines[0], lines[0].trim(), preDiffHasHunk, lines[1]).ok
+  ) {
+    const firstTr = lines[0].trim();
+    if (preDiffHeader && !firstTr.startsWith('diff --git ') && !firstTr.startsWith('=== FILE:')) {
+      diffBuf.push(preDiffHeader);
+    }
+    diffHasHunk = preDiffHasHunk;
+  }
 
   const flushMd = () => {
-    const joined = mdBuf.join('\n').trim();
-    if (joined) segs.push({ type: 'markdown', text: joined });
+    const joined = mdBuf.join('\n').replace(/^(?:[ \t]*\n)+/, '').trimEnd();
+    if (joined.trim()) segs.push({ type: 'markdown', text: joined });
     mdBuf = [];
   };
   const flushDiff = () => {
     const joined = diffBuf.join('\n').trimEnd();
     if (joined) segs.push({ type: 'diff', text: joined });
     diffBuf = [];
+    diffHasHunk = false;
+  };
+
+  const countParenBalance = (s: string): number => {
+    let bal = 0;
+    for (let k = 0; k < s.length; k++) {
+      const ch = s.charCodeAt(k);
+      if (ch === 40) bal++;
+      else if (ch === 41) bal--;
+    }
+    return bal;
   };
 
   for (let i = 0; i < lines.length; i++) {
@@ -1186,7 +1378,7 @@ export function segmentTerminalOutput(cleanText: string): TerminalSegment[] {
             fenceNested.length = 0;
           }
         } else if (cm.indent > fenceIndent && hasMobileNetFenceClosers(lines, i + 1, fenceChar, fenceLen, 2)) {
-          fenceNested.push({ ch: cm.ch, len: cm.len, indent: cm.indent });
+          fenceNested.push({ ch: cm.ch, len: cm.len, indent: cm.indent, lang: '' });
         } else {
           inFence = false;
         }
@@ -1195,20 +1387,36 @@ export function segmentTerminalOutput(cleanText: string): TerminalSegment[] {
       const om = parseMobileFenceOpen(ln);
       if (om && om.lang && om.ch === fenceChar && om.len >= fenceLen && (fenceIsDoc || om.indent > fenceIndent)) {
         if (hasMobileNetFenceClosers(lines, i + 1, fenceChar, fenceLen, fenceNested.length + 2)) {
-          fenceNested.push({ ch: om.ch, len: om.len, indent: om.indent });
+          fenceNested.push({ ch: om.ch, len: om.len, indent: om.indent, lang: om.lang });
         }
       }
       continue;
     }
 
-    // Fenced code block opening -> stays inside markdown segment
+    // Active unified diff continuation MUST be evaluated before fenced code detection so
+    // `.md` diff context lines like ` ```ts ` never break the diff or invert fence parity.
+    if (diffBuf.length > 0) {
+      const d = evalDiffContinuation(ln, tr, diffHasHunk, lines[i + 1]);
+      if (d.ok) {
+        diffHasHunk = d.nextHasHunk;
+        diffBuf.push(ln);
+        continue;
+      }
+      flushDiff();
+    }
+
+    // Fenced code block opening -> stays inside markdown segment.
+    // Guard against orphaned bare closers (` ``` ` from a 32 KB cut) with no matching closer ahead.
     const fm = parseMobileFenceOpen(ln);
     if (fm) {
-      flushDiff();
+      if (!fm.lang && !hasMobileNetFenceClosers(lines, i + 1, fm.ch, fm.len, 1)) {
+        continue;
+      }
       inFence = true;
       fenceChar = fm.ch;
       fenceLen = fm.len;
       fenceIndent = fm.indent;
+      fenceLang = fm.lang;
       fenceIsDoc = MOBILE_DOC_FENCE_LANGS.has(fm.lang.toLowerCase());
       fenceNested.length = 0;
       mdBuf.push(ln);
@@ -1220,66 +1428,155 @@ export function segmentTerminalOutput(cleanText: string): TerminalSegment[] {
       continue;
     }
 
-    // Unified diff lines
-    if (
-      tr.startsWith('diff --git ') ||
-      tr.startsWith('=== FILE:') ||
-      (diffBuf.length > 0 &&
-        (ln.startsWith('+') ||
-          ln.startsWith('-') ||
-          ln.startsWith('@@') ||
-          ln.startsWith(' ') ||
-          tr.startsWith('index ')))
-    ) {
+    // Start of a new unified diff block
+    if (tr.startsWith('diff --git ') || tr.startsWith('=== FILE:')) {
       flushMd();
       diffBuf.push(ln);
+      diffHasHunk = false;
       continue;
-    } else if (diffBuf.length > 0) {
-      flushDiff();
     }
 
     // Native execution step checklist block (`::: 0/5 steps · ...` + `└ ● ...` / `○ ...` / `✓ ...`)
     const chkHdr = tr.match(TERM_CHECKLIST_HDR_RE);
     if (chkHdr) {
-      flushMd();
-      const titleParts = [chkHdr[1].trim()];
+      const ratioM = chkHdr[1].match(/^(\d+)\s*\/\s*(\d+)/);
+      const expectedTotal = ratioM ? parseInt(ratioM[2], 10) : 0;
+      const titleParts = [chkHdr[1].replace(TERM_CLI_HINT_SUFFIX_RE, ' ').trim()];
       const chkItems: TerminalChecklistItem[] = [];
       let j = i + 1;
-      // Optional wrapped continuation line(s) of checklist header before first bullet
+      let headerEndIdx = i;
       while (j < lines.length) {
-        const nextTr = lines[j].trim();
+        const nextRaw = lines[j];
+        const nextTr = nextRaw.trim();
         if (!nextTr) {
-          j++;
-          continue;
+          // Stop on blank line so normal agent prose (`● ...`) after a collapsed or partial
+          // checklist is never swallowed into the checklist card.
+          break;
         }
         if (isTerminalStatusFooterLine(nextTr)) {
-          j++;
-          continue;
+          // Stop on horizontal dividers / CLI status chrome so post-divider prose is never bridged into the checklist.
+          break;
         }
         const im = nextTr.match(TERM_CHECKLIST_ITEM_RE);
         if (im) {
+          // Do not swallow top-level tool calls, standalone CLI spinners, or bare `● ` prose
+          // when there is no tree prefix (`└`/`│`).
+          const itemBody = im[2].trim();
+          const hasNextChecklistSibling =
+            j + 1 < lines.length && /^[└├│╰∟\s]*[✓✔☑○◯□☐]/.test(lines[j + 1].trim());
+          if (
+            !TERM_SUB_TREE_RE.test(nextTr) &&
+            (TERM_BULLET_TOOL_CALL_RE.test(nextTr) ||
+              (expectedTotal > 0 && chkItems.length >= expectedTotal) ||
+              (TERM_GLYPH_SPINNER_RE.test(nextTr) &&
+                (/\((?:esc\s+to\s+(?:cancel|interrupt)|ctrl\+\w+\s+to\s+expand)/i.test(nextTr) ||
+                  TERM_BARE_ACTIVITY_RE.test(itemBody))) ||
+              (chkItems.length === 0 && im[1] === '●' && !hasNextChecklistSibling))
+          ) {
+            break;
+          }
           const glyph = im[1];
           const state: 'done' | 'active' | 'pending' =
             glyph === '✓' || glyph === '✔' || glyph === '☑'
               ? 'done'
-              : glyph === '●' || glyph === '◉'
+              : glyph === '●' || glyph === '◉' || /[\u2801-\u28FF✶✻✽✢✳◐◑◒◓◌]/.test(glyph)
                 ? 'active'
                 : 'pending';
-          chkItems.push({ state, text: im[2].trim() });
+          chkItems.push({ state, text: redactTerminalSecrets(itemBody) });
           j++;
           continue;
         }
-        // Wrapped subtitle right after header before items begin
-        if (chkItems.length === 0 && !TERM_SPINNER_RE.test(nextTr) && !TERM_BARE_ACTIVITY_RE.test(nextTr) && titleParts.length < 3) {
+        // Indented continuation line of the previous checklist item (e.g. 80-col PTY wrap)
+        if (
+          chkItems.length > 0 &&
+          /^\s{2,}/.test(nextRaw) &&
+          !/^[└├│╰∟]/.test(nextTr) &&
+          !/^(?:#{1,6}\s|```|~~~|❯|›|diff --git |=== FILE:|>\s|\||[-*+]\s|\d+[.)]\s|[-*_─━═]{3,}$)/.test(nextTr) &&
+          !isTerminalActivityStart(nextTr) &&
+          !TERM_CHECKLIST_HDR_RE.test(nextTr)
+        ) {
+          const lastItem = chkItems[chkItems.length - 1];
+          const sep = /[(/\\._:-]$/.test(lastItem.text) ? '' : ' ';
+          lastItem.text = redactTerminalSecrets(`${lastItem.text}${sep}${nextTr}`);
+          j++;
+          continue;
+        }
+        // Remaining active/pending checklist item whose leading spinner/bullet glyph was stripped by PTY
+        if (
+          chkItems.length > 0 &&
+          expectedTotal > 0 &&
+          chkItems.length < expectedTotal &&
+          nextTr.length <= 140 &&
+          !/^(?:#{1,6}\s|```|~~~|❯|›|diff --git |=== FILE:|>\s|\||[-*+]\s|\d+[.)]\s|[-*_─━═]{3,}$)/.test(nextTr) &&
+          !isTerminalActivityStart(nextTr) &&
+          !TERM_CHECKLIST_HDR_RE.test(nextTr)
+        ) {
+          const hasActive = chkItems.some(it => it.state === 'active');
+          chkItems.push({ state: hasActive ? 'pending' : 'active', text: redactTerminalSecrets(nextTr) });
+          j++;
+          continue;
+        }
+        // Wrapped subtitle right after header before items begin (only while header is still open)
+        const curTitleJoined = titleParts.join(' ');
+        const headerLooksOpen =
+          countParenBalance(curTitleJoined) > 0 ||
+          /[(,]$/.test(curTitleJoined) ||
+          /^\(?ctrl\+\w+\s+to\s+expand|^expand\)/i.test(nextTr);
+        const lookaheadTr = j + 1 < lines.length ? lines[j + 1].trim() : '';
+        const lookaheadIm = lookaheadTr ? lookaheadTr.match(TERM_CHECKLIST_ITEM_RE) : null;
+        const lookaheadIsRealItem = Boolean(
+          lookaheadIm &&
+            (TERM_SUB_TREE_RE.test(lookaheadTr) ||
+              (!TERM_BULLET_TOOL_CALL_RE.test(lookaheadTr) &&
+                !(TERM_GLYPH_SPINNER_RE.test(lookaheadTr) && TERM_BARE_ACTIVITY_RE.test(lookaheadIm[2].trim())) &&
+                lookaheadIm[1] !== '●')),
+        );
+        if (
+          chkItems.length === 0 &&
+          !isTerminalActivityStart(nextTr) &&
+          !TERM_CHECKLIST_HDR_RE.test(nextTr) &&
+          !/^(?:#{1,6}\s|```|~~~|❯|›|●\s+|>\s|\||[-*+]\s|\d+[.)]\s)/.test(nextTr) &&
+          titleParts.length < 3 &&
+          (headerLooksOpen || lookaheadIsRealItem)
+        ) {
           titleParts.push(nextTr);
+          headerEndIdx = j;
           j++;
           continue;
         }
         break;
       }
       if (chkItems.length > 0) {
-        segs.push({ type: 'checklist', title: titleParts.join(' '), items: chkItems });
+        flushMd();
+        const cleanedTitle = redactTerminalSecrets(
+          titleParts
+            .join(' ')
+            .replace(TERM_CLI_HINT_SUFFIX_RE, ' ')
+            .replace(/\s{2,}/g, ' ')
+            .trim(),
+        );
+        segs.push({ type: 'checklist', title: cleanedTitle, items: chkItems });
         i = j - 1;
+        continue;
+      }
+      // Collapsed checklist status line (`4/5 steps · Calling MCP tool... 3s` without expanded item lines):
+      // join any wrapped continuation lines and render cleanly as a compact tool activity row.
+      const collapsedCombined = titleParts.reduce((acc, part) => {
+        if (!acc) return part;
+        const noSpace =
+          /[(/\\_:-]$/.test(acc) ||
+          (/(?<!\.)\.$/.test(acc) && /^[A-Za-z0-9_]/.test(part));
+        return `${acc}${noSpace ? '' : ' '}${part}`;
+      }, '');
+      const collapsedTitle = collapsedCombined
+        .replace(TERM_CLI_HINT_SUFFIX_RE, ' ')
+        .replace(TERM_SECRET_ASSIGN_RE, '$1***$3')
+        .replace(/\s{2,}/g, ' ')
+        .trim();
+      if (collapsedTitle) {
+        flushMd();
+        segs.push({ type: 'activity', kind: 'tool', text: collapsedTitle });
+        i = headerEndIdx;
         continue;
       }
     }
@@ -1294,15 +1591,42 @@ export function segmentTerminalOutput(cleanText: string): TerminalSegment[] {
       continue;
     }
 
-    // Agent tool/thought activity line (with or without leading spinner glyph)
-    if (TERM_SPINNER_RE.test(tr) || TERM_BARE_ACTIVITY_RE.test(tr)) {
+    // Agent tool/thought activity line (spinner glyph, bullet tool call, or bare activity).
+    // Join PTY-wrapped continuation lines when parentheses remain unbalanced (e.g.
+    // `Calling 1 MCP tool (magpie/\nyunxiao__...) (ctrl+o to\nexpand)`).
+    if (isTerminalActivityStart(tr)) {
       flushMd();
-      const body = tr
-        .replace(/^[●○◯◌◐◑◒◓⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷✶✻✽✢✳]\s+/, '')
+      let combined = tr;
+      let consumedCont = 0;
+      while (
+        consumedCont < 3 &&
+        i + 1 < lines.length &&
+        (countParenBalance(combined) > 0 || /[(,]$/.test(combined))
+      ) {
+        const nextTr = lines[i + 1].trim();
+        if (
+          !nextTr ||
+          isTerminalStatusFooterLine(nextTr) ||
+          isTerminalActivityStart(nextTr) ||
+          TERM_CHECKLIST_HDR_RE.test(nextTr) ||
+          TERM_CHECKLIST_ITEM_RE.test(nextTr) ||
+          TERM_SUB_TREE_RE.test(nextTr) ||
+          /^(?:#{1,6}\s|`{3,}|~{3,}|diff --git |=== FILE:|●\s+|[❯›]\s+\S|[-*+]\s|\d+[.)]\s|>\s|\|)/.test(nextTr)
+        ) {
+          break;
+        }
+        const sep = /[(/\\._:-]$/.test(combined) ? '' : ' ';
+        combined = `${combined}${sep}${nextTr}`;
+        i++;
+        consumedCont++;
+      }
+      const body = combined
+        .replace(/^[●○◯◌◐◑◒◓\u2801-\u28FF✶✻✽✢✳]\s+/, '')
         .replace(TERM_CLI_HINT_SUFFIX_RE, ' ')
         .replace(TERM_SECRET_ASSIGN_RE, '$1***$3')
+        .replace(/\s{2,}/g, ' ')
         .trim();
-      const kind: 'thought' | 'tool' | 'error' | 'ok' = /^Thought|^Thinking/i.test(body)
+      const kind: 'thought' | 'tool' | 'error' | 'ok' = /^Thought|^Thinking|^正在思考/i.test(body)
         ? 'thought'
         : /\b(error|failed|fatal|panic)\b/i.test(body)
           ? 'error'
@@ -1315,7 +1639,10 @@ export function segmentTerminalOutput(cleanText: string): TerminalSegment[] {
     if (TERM_SUB_TREE_RE.test(tr) && segs.length > 0 && segs[segs.length - 1].type === 'activity' && mdBuf.length === 0) {
       const prev = segs[segs.length - 1];
       if (prev.type === 'activity') {
-        const subClean = tr.replace(TERM_CLI_HINT_SUFFIX_RE, ' ').trim();
+        const subClean = tr
+          .replace(TERM_CLI_HINT_SUFFIX_RE, ' ')
+          .replace(TERM_SECRET_ASSIGN_RE, '$1***$3')
+          .trim();
         prev.text = `${prev.text}\n${subClean}`;
         continue;
       }
@@ -1332,7 +1659,7 @@ export function segmentTerminalOutput(cleanText: string): TerminalSegment[] {
 
   flushDiff();
   flushMd();
-  if (input.length <= MAX_PARSER_CACHE_INPUT_LEN) {
+  if (useCache) {
     lruSet(termSegmentsCache, input, segs, TERM_SEGMENTS_CACHE_CAP);
   }
   return segs;

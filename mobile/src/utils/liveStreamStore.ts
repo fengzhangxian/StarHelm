@@ -95,6 +95,13 @@ function flushTaskScreenInternal(now = Date.now()): void {
     screenPendingFullText !== null ? screenPendingFullText : screenLines.join('\n');
   screenDirty = false;
   screenLastFlushAt = now;
+  if (
+    screenSnapshot.taskId === screenBufferTaskId &&
+    screenSnapshot.text === nextText &&
+    screenSnapshot.updatedAt !== undefined
+  ) {
+    return;
+  }
   screenSnapshot = {
     taskId: screenBufferTaskId,
     text: nextText,
@@ -173,7 +180,7 @@ export function setTaskScreenIfEmpty(
     screenBufferTaskId === taskId &&
     (screenPendingFullText !== null
       ? screenPendingFullText.length > 0
-      : screenLines.length > 0 || screenSnapshot.text.length > 0);
+      : screenLines.length > 0 || (screenSnapshot.taskId === taskId && screenSnapshot.text.length > 0));
   if (hasExistingForTask) return;
   setTaskScreenFull(taskId, text, updatedAt ?? Date.now());
 }
@@ -269,7 +276,12 @@ export function pushTaskScreenPacket(
     return false;
   }
 
-  if (now - screenLastFlushAt >= throttleMs) {
+  const hasBufferedContent =
+    screenPendingFullText !== null ? screenPendingFullText.length > 0 : screenLines.length > 0;
+  const isFirstContentForTask =
+    hasBufferedContent && (screenSnapshot.taskId !== taskId || screenSnapshot.text.length === 0);
+
+  if (isFirstContentForTask || now - screenLastFlushAt >= throttleMs) {
     cancelTaskScreenFlush();
     flushTaskScreenInternal(now);
   } else if (!screenFlushTimer) {

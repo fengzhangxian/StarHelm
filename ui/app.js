@@ -26031,6 +26031,30 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       renderDtReplyMeta();
       return;
     }
+    const pickSug = e.target.closest('[data-pick-dt-sug]');
+    if (pickSug) {
+      const sMode = pickSug.dataset.sugMode === 'dm' ? 'dm' : 'group';
+      const sId = pickSug.dataset.sugId || '';
+      const sName = pickSug.dataset.sugName || '';
+      const prevMode = ui.dtReplyMode;
+      const prevId = ui.dtReplyTargetId || '';
+      ui.dtReplyMode = sMode;
+      $('#dtTargetInput').value = sName;
+      ui.dtReplyTargetId = sId || (sMode === 'dm' ? findDtPersonIdByName(sName) : findDtGroupIdByName(sName)) || '';
+      hideDtTargetPicker();
+      if (sMode === 'dm' || prevMode !== sMode || (sId && sId !== prevId)) {
+        ui.dtReplyMentions = [];
+        ui.dtReplyAtAll = false;
+        ui.dtReplyGroupMembers = [];
+        ui.dtMemberSeq++;
+      }
+      renderDtReplyControls();
+      if (sMode === 'group' && (ui.dtReplyTargetId || sName)) {
+        loadDtGroupMembers(ui.dtReplyTargetId, sName);
+      }
+      saveDtReplyDraftState({ touchedTarget: true, touchedMentions: true });
+      return;
+    }
     if (id === 'btnDtAtAll') {
       ui.dtReplyAtAll = !ui.dtReplyAtAll;
       renderDtReplyControls();
@@ -30402,30 +30426,57 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       charEl.classList.toggle('is-long', n > 1200);
     }
     const ctx = ui.dtReplyCtx;
-    const saved = ui.dtReplyDrafts[dtDraftKey(ui.dtReplyTaskId)];
+    const key = dtDraftKey(ui.dtReplyTaskId);
+    const saved = ui.dtReplyDrafts[key];
     const hintEl = $('#dtTargetHint');
+    const targetVal = ($('#dtTargetInput')?.value || '').trim();
     if (hintEl) {
-      const targetVal = ($('#dtTargetInput')?.value || '').trim();
       const showReason = Boolean(ctx?.targetReason && !saved?.userTouchedTarget && targetVal);
       hintEl.style.display = showReason ? 'flex' : 'none';
       if (showReason) {
         hintEl.textContent = `✦ ${ctx.targetReason}`;
       }
     }
+    const sugsEl = $('#dtTargetSugs');
+    if (sugsEl) {
+      const sugs = (!targetVal && Array.isArray(ctx?.suggestedTargets)) ? ctx.suggestedTargets : [];
+      if (sugs.length > 0) {
+        const sig = JSON.stringify(sugs);
+        if (sugsEl.dataset.sugsSig !== sig) {
+          sugsEl.dataset.sugsSig = sig;
+          sugsEl.innerHTML = `<span class="dt-target-sug-lbl">推荐：</span>` + sugs.map(s =>
+            `<button type="button" class="dt-target-sug-chip" data-pick-dt-sug="1" data-sug-mode="${esc(s.mode || 'group')}" data-sug-id="${esc(s.id || '')}" data-sug-name="${esc(s.name || '')}" title="${esc(s.reason || '')}"><span class="dt-target-sug-kind">${s.mode === 'dm' ? '单聊' : '群'}</span><span>${esc(s.name)}</span></button>`
+          ).join('');
+        }
+        sugsEl.style.display = 'flex';
+      } else {
+        sugsEl.style.display = 'none';
+      }
+    }
     const bar = $('#dtSmartDraftBar');
     const barText = $('#dtSmartDraftText');
     const refreshBtn = $('#btnDtUseLatestDraft');
     if (bar && barText && refreshBtn) {
+      const isAutoPolishing = Boolean(ui.dtPolishInFlight[key] && ui.dtPolishAutoTask?.[key]);
       const suggested = String(ctx?.suggestedDraft || '').trim();
       const note = String(ctx?.draftSourceNote || '').trim();
-      const differs = Boolean(suggested && suggested !== trimmed);
-      const showBar = Boolean(note || differs);
+      const isViewingPolished = Boolean(saved?.polishedText && trimmed === saved.polishedText.trim());
+      const differs = Boolean(suggested && suggested !== trimmed && !isViewingPolished);
+      const showBar = Boolean(isAutoPolishing || note || differs);
       bar.style.display = showBar ? 'flex' : 'none';
       if (showBar) {
-        barText.textContent = differs
-          ? (note ? `✦ ${note}（当前正文已修改）` : '✦ 检测到智能体最新一轮回复草稿')
-          : `✦ ${note}`;
-        refreshBtn.style.display = differs ? 'inline-flex' : 'none';
+        if (isAutoPolishing) {
+          barText.textContent = '✦ 检测到长篇汇报，正在按当前风格自动提炼为钉钉回复…';
+          refreshBtn.style.display = 'none';
+        } else if (isViewingPolished && ctx?.suggestAutoPolish) {
+          barText.textContent = '✦ 已自动提炼为钉钉回复（右上角可切换「原文」查看完整汇报）';
+          refreshBtn.style.display = 'none';
+        } else {
+          barText.textContent = differs
+            ? (note ? `✦ ${note}（当前正文已修改）` : '✦ 检测到智能体最新一轮回复草稿')
+            : `✦ ${note}`;
+          refreshBtn.style.display = differs ? 'inline-flex' : 'none';
+        }
       }
     }
     const quotePlain = $('#dtQuotePlainHint');
@@ -30799,6 +30850,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }
 
   function formatDingTalkPlainDraft(raw) {
+    const rawStr = String(raw || '');
+    if (/(?:当前会话已交由星舵纳管|已交由星舵纳管|已挂载当前\s*Orca|支持在星舵桌面端\/手机端直接查看)/.test(rawStr)) {
+      return '';
+    }
     const cleanBase = s =>
       String(s || '')
         .replace(/\r\n/g, '\n')
@@ -30808,6 +30863,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         .replace(/^[^\n]*按硬禁写约束[^\n]*$/gm, '')
         .replace(/^#{0,6}\s*建议评论草稿[^\n]*$/gm, '')
         .replace(/\[([^\]]+)\]\((?:<file:\/\/\/[^>\n]+>|file:\/\/\/[^)\s]+)\)/gi, '$1')
+        .replace(/[（(]\s*(?:同步副本|已同步至|笔记镜像|笔记同步副本)[：:\s][^）)\n]{1,120}[）)]/g, '')
+        .replace(/[（(]\s*(?:与正式文档\s*)?(?:SHA-256|双端\s*SHA-256|无乱码|UTF-8\s*无乱码)[^）)\n]{0,80}[）)]/g, '')
+        .replace(/^\s*(?:[-*•]\s+)?(?:\*\*)?(?:笔记镜像|笔记同步副本|镜像副本|本地镜像|同步副本|正式文档|主文档|汇报\s*PPT|演讲稿|文档路径|本地文件|文件同步)(?:\*\*)?[：:].*(?:\.(?:md|html|docx?|xlsx?|pdf|txt)\b|完全一致|校验一致).*$/gm, '')
+        .replace(/^\s*(?:[-*•]\s+)?(?:\*\*)?(?:笔记镜像|笔记同步副本|镜像副本|本地镜像|同步副本)(?:\*\*)?[：:].*$/gm, '')
+        .replace(/^\s{4,}[•*-]\s+(?:正式文档|主文档|笔记镜像|镜像副本|汇报\s*PPT|演讲稿)[：:].*$/gm, '')
+        .replace(/<br\s*\/?>/gi, ' ')
+        .replace(/^[─━═┄┅┈┉╌╍╭╮╰╯├┤┬┴┼]{4,}\s*$/gm, '')
+        .replace(/^[>❯›]\s*$/gm, '')
+        .replace(/^.*[].*$/gm, '')
+        .replace(/^\?\s*for shortcuts.*$/gim, '')
+        .replace(/^press esc again.*$/gim, '')
         .replace(/\n{3,}/g, '\n\n')
         .trim();
 
@@ -31216,6 +31282,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           if (document.activeElement !== $('#dtReplyText')) {
             setDtReplyBodyMode('preview', false);
           }
+          if (ctx.suggestAutoPolish && curSaved.autoPolishedRev !== (ctx.draftRevision || '')) {
+            nextDraftObj.autoPolishedRev = ctx.draftRevision || '';
+            ui.dtReplyDrafts[key] = nextDraftObj;
+            persistDtReplyDraftsToSession();
+            runDingTalkPolish({ auto: true });
+          }
         } else if (ctx.draftRevision && !curSaved.draftRevision) {
           curSaved.draftRevision = ctx.draftRevision;
           ui.dtReplyDrafts[key] = curSaved;
@@ -31237,15 +31309,22 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }, 40);
   }
 
-  async function runDingTalkPolish() {
+  async function runDingTalkPolish(opts = {}) {
     loadDtReplyDraftsFromSession();
+    const isAuto = Boolean(opts?.auto);
     const reqTaskId = ui.dtReplyTaskId;
     const key = dtDraftKey(reqTaskId);
     if (ui.dtPolishInFlight[key]) return;
     const seq = ++ui.polishSeq;
     ui.dtPolishInFlight[key] = seq;
+    if (!ui.dtPolishAutoTask) ui.dtPolishAutoTask = {};
+    ui.dtPolishAutoTask[key] = isAuto;
 
-    saveDtReplyDraftState({ editedText: true });
+    if (!isAuto) {
+      saveDtReplyDraftState({ editedText: true });
+    } else {
+      renderDtReplyMeta();
+    }
     const curDraftObj = ui.dtReplyDrafts[key] || {};
     const curBoxVal = ($('#dtReplyText')?.value || '').trim();
     // Preserve original draft before AI polish; if user switched style and re-polishes unchanged AI output, polish from originalText to avoid degradation.
@@ -31265,8 +31344,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
     const btn = $('#btnDtPolish');
     const engEl = $('#dtPolishEngine');
-    const stopLoading = beginButtonLoading(btn, '润色中…');
-    if (engEl) engEl.textContent = 'AI 正在润色...';
+    const stopLoading = beginButtonLoading(btn, isAuto ? '提炼中…' : '润色中…');
+    if (engEl) engEl.textContent = isAuto ? 'AI 正在自动提炼为钉钉回复...' : 'AI 正在润色...';
 
     try {
       const res = await callBackend('polishDingTalkReply', {
@@ -31279,11 +31358,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       });
       if (ui.dtPolishInFlight[key] !== seq) return;
       delete ui.dtPolishInFlight[key];
+      delete ui.dtPolishAutoTask[key];
 
       const isSameModalOpen = ui.dtReplyTaskId === reqTaskId && $('#dingTalkReplyModal')?.classList.contains('open');
+      // If user started manually editing while auto-polish was in flight, never overwrite their text.
+      if (isAuto && ui.dtReplyDrafts[key]?.userEditedText) {
+        if (isSameModalOpen && engEl) engEl.textContent = '';
+        if (isSameModalOpen) renderDtReplyMeta();
+        return;
+      }
       if (res?.fallback) {
         const detail = res.errorDetail ? `（${res.errorDetail}）` : '';
-        if (!curBoxVal && res.reply) {
+        if (!isAuto && !curBoxVal && res.reply) {
           const d = ui.dtReplyDrafts[key] || {};
           d.currentText = res.reply;
           d.userEditedText = true;
@@ -31298,21 +31384,22 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           }
         }
         if (isSameModalOpen && engEl) {
-          engEl.textContent = `AI 润色暂不可用${detail}，已保留当前正文`;
+          engEl.textContent = isAuto ? '自动提炼暂不可用，可手动点润色' : `AI 润色暂不可用${detail}，已保留当前正文`;
         }
-        toast(`AI 润色失败或超时${detail}，已保留原文，可重试`, 'warn');
+        if (isSameModalOpen) renderDtReplyMeta();
+        if (!isAuto) toast(`AI 润色失败或超时${detail}，已保留原文，可重试`, 'warn');
         return;
       }
 
       if (res?.reply) {
-        const badge = res?.engine ? `已润色 · ${res.engine}（${res.styleLabel || ''}）` : '润色完成';
+        const badge = res?.engine ? `${isAuto ? '自动提炼' : '已润色'} · ${res.engine}（${res.styleLabel || ''}）` : (isAuto ? '自动提炼完成' : '润色完成');
         const d = ui.dtReplyDrafts[key] || {};
         if (d.originalText === undefined) d.originalText = sourceDraft;
         d.polishedText = res.reply;
         d.polishedEngine = badge;
         d.activeVersion = 'polished';
         d.currentText = res.reply;
-        d.userEditedText = true;
+        if (!isAuto) d.userEditedText = true;
         d.style = reqStyle;
         d.updatedAt = Date.now();
         ui.dtReplyDrafts[key] = d;
@@ -31330,16 +31417,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               if (ui.snap && vp) { ui.snap.dingTalkVoiceProfile = vp; renderDtMyVoiceBar(); }
             }).catch(() => {});
           }
-        } else {
+        } else if (!isAuto) {
           toast('钉钉回复 AI 润色已完成，重新打开即可查看');
         }
       }
     } catch (err) {
       if (ui.dtPolishInFlight[key] !== seq) return;
       delete ui.dtPolishInFlight[key];
+      delete ui.dtPolishAutoTask[key];
       const isSameModalOpen = ui.dtReplyTaskId === reqTaskId && $('#dingTalkReplyModal')?.classList.contains('open');
       if (isSameModalOpen && engEl) engEl.textContent = '';
-      toast('润色失败：' + (err?.message || err), 'warn');
+      if (isSameModalOpen) renderDtReplyMeta();
+      if (!isAuto) toast('润色失败：' + (err?.message || err), 'warn');
     } finally {
       const modalOpen = Boolean($('#dingTalkReplyModal')?.classList.contains('open'));
       const activePolishing = Boolean(ui.dtPolishInFlight[dtDraftKey(ui.dtReplyTaskId)]);

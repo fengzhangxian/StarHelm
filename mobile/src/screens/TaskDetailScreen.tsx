@@ -158,6 +158,98 @@ const TASK_STATUS_LABEL: Record<string, string> = {
   archived: '已归档',
 };
 
+export interface ActionBarScrollDecisionInput {
+  isCollapsed: boolean;
+  isUserDragging: boolean;
+  inAnimCooldown: boolean;
+  reworkOpen: boolean;
+  keyboardOpen: boolean;
+  isUserMomentum?: boolean;
+  y: number;
+  lastY: number;
+  dragAnchorY: number;
+  contentHeight: number;
+  viewportHeight: number;
+}
+
+export interface ActionBarScrollDecision {
+  nextCollapsed: boolean;
+  nextDragAnchorY: number;
+}
+
+/**
+ * Pure scroll-hysteresis controller for the pinned task action bar.
+ * Prevents layout-height oscillation (maxHeight 54 -> 0 shrinking ScrollView offset),
+ * live terminal spinner/checklist reflow jitter, programmatic scrollToEnd flicker,
+ * short-content ping-pong, and stuck-hidden bar after momentum flings to top.
+ */
+export function decidePinnedActionBarCollapse(input: ActionBarScrollDecisionInput): ActionBarScrollDecision {
+  const {
+    isCollapsed,
+    isUserDragging,
+    isUserMomentum = false,
+    inAnimCooldown,
+    reworkOpen,
+    keyboardOpen,
+    y,
+    lastY,
+    contentHeight,
+    viewportHeight,
+  } = input;
+
+  if (reworkOpen) {
+    return { nextCollapsed: false, nextDragAnchorY: y };
+  }
+  if (keyboardOpen) {
+    return { nextCollapsed: true, nextDragAnchorY: y };
+  }
+  // Ignore scroll events emitted while the bar's own height animation is resizing the ScrollView viewport.
+  if (inAnimCooldown) {
+    return { nextCollapsed: isCollapsed, nextDragAnchorY: y };
+  }
+
+  // Always recover the pinned action bar when scroll reaches the top (including momentum flings
+  // after the user lifts their finger) or when content shrinks to fit within the viewport.
+  if (y <= 12) {
+    return { nextCollapsed: false, nextDragAnchorY: y };
+  }
+  const overflow = contentHeight > 0 && viewportHeight > 0 ? contentHeight - viewportHeight : 0;
+  if (isCollapsed && contentHeight > 0 && viewportHeight > 0 && overflow <= 20) {
+    return { nextCollapsed: false, nextDragAnchorY: y };
+  }
+
+  let anchorY = input.dragAnchorY;
+  // Reset directional anchor whenever travel direction reverses so we measure continuous travel.
+  const movingDown = y > lastY;
+  const movingUp = y < lastY;
+  if ((movingDown && lastY < anchorY) || (movingUp && lastY > anchorY)) {
+    anchorY = lastY;
+  }
+
+  // When not actively dragging, never collapse (prevents live terminal reflow / scrollToEnd jitter),
+  // but still allow an upward momentum fling to reveal a hidden bar smoothly.
+  if (!isUserDragging) {
+    if (isUserMomentum && isCollapsed && anchorY - y >= 40) {
+      return { nextCollapsed: false, nextDragAnchorY: y };
+    }
+    return { nextCollapsed: isCollapsed, nextDragAnchorY: isUserMomentum ? anchorY : y };
+  }
+
+  if (!isCollapsed) {
+    // Require meaningful downward drag (>= 40px) AND enough scrollable headroom (>= 140px)
+    // so collapsing the ~63px action bar cannot clamp y back to <= 12 and ping-pong.
+    if (y > 48 && y - anchorY >= 40 && overflow >= 140) {
+      return { nextCollapsed: true, nextDragAnchorY: y };
+    }
+    return { nextCollapsed: false, nextDragAnchorY: anchorY };
+  }
+
+  if (anchorY - y >= 40) {
+    return { nextCollapsed: false, nextDragAnchorY: y };
+  }
+  return { nextCollapsed: true, nextDragAnchorY: anchorY };
+}
+
 export function openSafeExternalUrl(raw?: string): boolean {
   const url = typeof raw === 'string' ? raw.trim() : '';
   if (!/^https?:\/\//i.test(url)) return false;
@@ -442,64 +534,333 @@ export function TaskDetailScreen({
   }, [task.st, stepsCount, hasSummaryTab]);
 
   const [activeTab, setActiveTab] = useState<DetailTabKey>(pickDefaultTab);
+  const [workbenchTab, setWorkbenchTab] = useState<'clean' | 'all' | 'term'>('clean');
+  const [termMode, setTermMode] = useState<'rich' | 'raw'>('rich');
+  const [isNearBottom, setIsNearBottom] = useState(true);
+  const [hasUnreadLiveOutput, setHasUnreadLiveOutput] = useState(false);
   const scrollRef = useRef<ScrollView | null>(null);
   const composerInputRef = useRef<TextInput | null>(null);
 
-  // Immersive reading mode: collapse pinned action bar & auto-tuck floating rail while scrolling down
+  // Immersive reading mode: collapse pinned action bar only on deliberate user drags
+  // (never on live terminal streaming reflow, programmatic scrollToEnd, or own height animation clamping).
   const [actionsHidden, setActionsHidden] = useState(false);
   const actionsHiddenRef = useRef(false);
   const lastScrollYRef = useRef(0);
+  const dragAnchorYRef = useRef(0);
+  const isUserDraggingRef = useRef(false);
+  const isUserMomentumRef = useRef(false);
+  const keyboardOpenRef = useRef(false);
+  const wasCollapsedBeforeKbRef = useRef(false);
+  const actionsAnimLockUntilRef = useRef(0);
+  const programmaticScrollUntilRef = useRef(0);
+  const scrollingToBottomRef = useRef(false);
+  const loadingScreenRef = useRef(loadingScreen);
+  loadingScreenRef.current = loadingScreen;
+  const prevContentHRef = useRef(0);
+  const viewportHRef = useRef(0);
+  const pendingTermTailScrollRef = useRef(false);
+  const prevTaskStatusRef = useRef(task.st);
+  const prevHasCPRef = useRef(hasCP);
   const actionsVisAnim = useRef(new Animated.Value(1)).current;
 
   const setActionsCollapsed = useCallback(
     (hide: boolean) => {
       if (actionsHiddenRef.current === hide) return;
       actionsHiddenRef.current = hide;
+      actionsAnimLockUntilRef.current = Date.now() + 300;
       setActionsHidden(hide);
       Animated.timing(actionsVisAnim, {
         toValue: hide ? 0 : 1,
         duration: 180,
         easing: Easing.out(Easing.cubic),
         useNativeDriver: false,
-      }).start();
+      }).start(({ finished }) => {
+        // Recover if user flicked back to top (y <= 12) while animation cooldown was active.
+        if (
+          finished &&
+          hide &&
+          actionsHiddenRef.current &&
+          lastScrollYRef.current <= 12 &&
+          !keyboardOpenRef.current &&
+          !reworkOpen
+        ) {
+          actionsHiddenRef.current = false;
+          actionsAnimLockUntilRef.current = Date.now() + 300;
+          setActionsHidden(false);
+          Animated.timing(actionsVisAnim, {
+            toValue: 1,
+            duration: 160,
+            easing: Easing.out(Easing.cubic),
+            useNativeDriver: false,
+          }).start();
+        }
+      });
     },
-    [actionsVisAnim],
+    [actionsVisAnim, reworkOpen],
   );
 
   useEffect(() => {
     if (reworkOpen) setActionsCollapsed(false);
   }, [reworkOpen, setActionsCollapsed]);
 
+  // Expand pinned action bar automatically when an actionable status or checkpoint arrives
+  // so critical buttons (审批回复 / 验收通过 / 重新执行) are never left hidden off-screen.
+  useEffect(() => {
+    const cpJustAppeared = !prevHasCPRef.current && hasCP;
+    const statusJustBecameActionable =
+      prevTaskStatusRef.current !== task.st &&
+      (task.st === 'needs_me' || task.st === 'review' || task.st === 'failed');
+    prevHasCPRef.current = hasCP;
+    prevTaskStatusRef.current = task.st;
+    if (cpJustAppeared || statusJustBecameActionable) {
+      setActionsCollapsed(false);
+    }
+  }, [hasCP, task.st, setActionsCollapsed]);
+
+  const reconcileViewportFit = useCallback(
+    (contentH: number, viewportH: number) => {
+      if (contentH <= 0 || viewportH <= 0) return;
+      if (actionsHiddenRef.current && contentH - viewportH <= 20 && !keyboardOpenRef.current) {
+        setActionsCollapsed(false);
+      }
+      if (
+        activeTab === 'agent' &&
+        !nearBottomRef.current &&
+        viewportH + lastScrollYRef.current >= contentH - 80
+      ) {
+        nearBottomRef.current = true;
+        setIsNearBottom(true);
+        setHasUnreadLiveOutput(false);
+      }
+    },
+    [activeTab, setActionsCollapsed],
+  );
+
   // Collapse pinned action buttons while soft keyboard is open so reading area stays spacious,
-  // and blur composer when keyboard dismisses so no stray caret remains on screen.
+  // and restore previous bar state when keyboard dismisses.
   useEffect(() => {
     const showSub = Keyboard.addListener('keyboardDidShow', () => {
+      // Only snapshot pre-keyboard state on the initial open; Android IME height changes
+      // can emit duplicate keyboardDidShow events after we already collapsed the bar.
+      if (!keyboardOpenRef.current) {
+        wasCollapsedBeforeKbRef.current = actionsHiddenRef.current;
+      }
+      keyboardOpenRef.current = true;
       if (!reworkOpen) setActionsCollapsed(true);
     });
     const hideSub = Keyboard.addListener('keyboardDidHide', () => {
+      keyboardOpenRef.current = false;
       composerInputRef.current?.blur();
       commentInputRef.current?.blur();
-      if (lastScrollYRef.current <= 24) setActionsCollapsed(false);
+      if (lastScrollYRef.current <= 24 || !wasCollapsedBeforeKbRef.current) {
+        setActionsCollapsed(false);
+      }
+      reconcileViewportFit(prevContentHRef.current, viewportHRef.current);
     });
     return () => {
       showSub.remove();
       hideSub.remove();
     };
-  }, [reworkOpen, setActionsCollapsed]);
+  }, [reworkOpen, setActionsCollapsed, reconcileViewportFit]);
 
-  const handleContentScroll = useCallback(
+  const scrollToBottomSafely = useCallback((animated = false) => {
+    scrollingToBottomRef.current = true;
+    programmaticScrollUntilRef.current = Date.now() + (animated ? 1200 : 320);
+    isUserMomentumRef.current = false;
+    nearBottomRef.current = true;
+    setIsNearBottom(true);
+    setHasUnreadLiveOutput(false);
+    scrollRef.current?.scrollToEnd({ animated });
+  }, []);
+
+  const handleResumeLive = useCallback(() => {
+    scrollToBottomSafely(true);
+  }, [scrollToBottomSafely]);
+
+  const handleScrollBeginDrag = useCallback(
     (e: { nativeEvent: { contentOffset: { y: number } } }) => {
       const y = e.nativeEvent.contentOffset.y;
-      const dy = y - lastScrollYRef.current;
+      isUserDraggingRef.current = true;
+      isUserMomentumRef.current = false;
+      scrollingToBottomRef.current = false;
+      programmaticScrollUntilRef.current = 0;
+      pendingTermTailScrollRef.current = false;
       lastScrollYRef.current = y;
-      if (y <= 12) {
-        setActionsCollapsed(false);
+      dragAnchorYRef.current = y;
+    },
+    [],
+  );
+
+  const handleScrollEndDrag = useCallback(() => {
+    isUserDraggingRef.current = false;
+    if (
+      actionsHiddenRef.current &&
+      lastScrollYRef.current <= 12 &&
+      !keyboardOpenRef.current &&
+      !reworkOpen
+    ) {
+      setActionsCollapsed(false);
+    }
+  }, [reworkOpen, setActionsCollapsed]);
+
+  const handleMomentumScrollBegin = useCallback(() => {
+    if (Date.now() >= programmaticScrollUntilRef.current) {
+      isUserMomentumRef.current = true;
+    }
+  }, []);
+
+  const handleMomentumScrollEnd = useCallback(() => {
+    isUserDraggingRef.current = false;
+    isUserMomentumRef.current = false;
+    if (
+      actionsHiddenRef.current &&
+      lastScrollYRef.current <= 12 &&
+      !keyboardOpenRef.current &&
+      !reworkOpen
+    ) {
+      setActionsCollapsed(false);
+    }
+  }, [reworkOpen, setActionsCollapsed]);
+
+  const handleContentSizeChange = useCallback(
+    (_w: number, nextH: number) => {
+      const prevH = prevContentHRef.current;
+      prevContentHRef.current = nextH;
+      if (nextH <= 0) return;
+
+      const vpH = viewportHRef.current;
+      reconcileViewportFit(nextH, vpH);
+
+      if (activeTab !== 'agent') return;
+
+      if (pendingTermTailScrollRef.current) {
+        if (vpH > 0 && nextH > vpH + 40) {
+          pendingTermTailScrollRef.current = false;
+          scrollToBottomSafely(false);
+        } else if (vpH > 0 && nextH > 0 && !loadingScreen) {
+          pendingTermTailScrollRef.current = false;
+        }
         return;
       }
-      if (!reworkOpen && y > 24 && dy >= 0) {
-        setActionsCollapsed(true);
-      } else if (dy < -16) {
-        setActionsCollapsed(false);
+
+      if (stickBottomAfterSendRef.current) {
+        stickBottomAfterSendRef.current = false;
+        scrollToBottomSafely(false);
+        return;
+      }
+
+      // If user tapped "回到底部" while terminal was frozen, re-scroll once unfrozen Markdown
+      // commits its taller height so we always land at the true bottom.
+      if (scrollingToBottomRef.current && Date.now() >= programmaticScrollUntilRef.current) {
+        scrollingToBottomRef.current = false;
+      }
+      if (scrollingToBottomRef.current && nextH > prevH && !isUserDraggingRef.current) {
+        scrollToBottomSafely(false);
+        return;
+      }
+
+      if (
+        isRunning &&
+        nextH > prevH &&
+        nearBottomRef.current &&
+        !isUserDraggingRef.current &&
+        !isUserMomentumRef.current
+      ) {
+        scrollToBottomSafely(false);
+      }
+    },
+    [activeTab, isRunning, loadingScreen, reconcileViewportFit, scrollToBottomSafely],
+  );
+
+  const handlePausedTerminalUpdate = useCallback(() => {
+    if (!nearBottomRef.current) {
+      setHasUnreadLiveOutput(true);
+    }
+  }, []);
+
+  const handleWorkbenchTabChange = useCallback(
+    (next: 'clean' | 'all' | 'term') => {
+      if (next === workbenchTab) {
+        if (next === 'term') {
+          scrollToBottomSafely(true);
+        }
+        return;
+      }
+      setWorkbenchTab(next);
+      scrollingToBottomRef.current = false;
+      stickBottomAfterSendRef.current = false;
+      prevContentHRef.current = 0;
+      if (next === 'term') {
+        nearBottomRef.current = true;
+        setIsNearBottom(true);
+        setHasUnreadLiveOutput(false);
+        // Arm tail-scroll for async layout/fetch AND add a fallback timer in case the new tab
+        // happens to have the exact same content height (so onContentSizeChange does not fire).
+        pendingTermTailScrollRef.current = true;
+        scheduleUiTimer(() => {
+          if (pendingTermTailScrollRef.current && !loadingScreenRef.current && !isUserDraggingRef.current) {
+            pendingTermTailScrollRef.current = false;
+            scrollToBottomSafely(false);
+          }
+        }, 120);
+      } else {
+        pendingTermTailScrollRef.current = false;
+      }
+    },
+    [workbenchTab, scheduleUiTimer, scrollToBottomSafely],
+  );
+
+  const handleContentScroll = useCallback(
+    (e: {
+      nativeEvent: {
+        contentOffset: { y: number };
+        contentSize?: { height: number };
+        layoutMeasurement?: { height: number };
+      };
+    }) => {
+      const y = e.nativeEvent.contentOffset.y;
+      const contentH = e.nativeEvent.contentSize?.height ?? 0;
+      const viewportH = e.nativeEvent.layoutMeasurement?.height ?? 0;
+      if (viewportH > 0) viewportHRef.current = viewportH;
+      const now = Date.now();
+      if (scrollingToBottomRef.current && now >= programmaticScrollUntilRef.current) {
+        scrollingToBottomRef.current = false;
+      }
+      const inProgrammaticScroll =
+        !isUserDraggingRef.current &&
+        (now < programmaticScrollUntilRef.current || scrollingToBottomRef.current);
+      if (contentH > 0 && viewportH > 0) {
+        const nextNear = viewportH + y >= contentH - 80;
+        if (nextNear) {
+          scrollingToBottomRef.current = false;
+        }
+        // During animated scrollToEnd(), intermediate frames still have y far above the bottom;
+        // never let them flip nearBottom back to false and re-pause live terminal mid-animation.
+        if (nextNear !== nearBottomRef.current && (!inProgrammaticScroll || nextNear)) {
+          nearBottomRef.current = nextNear;
+          setIsNearBottom(nextNear);
+          if (nextNear) setHasUnreadLiveOutput(false);
+        }
+      }
+      const prevY = lastScrollYRef.current;
+      lastScrollYRef.current = y;
+
+      const decision = decidePinnedActionBarCollapse({
+        isCollapsed: actionsHiddenRef.current,
+        isUserDragging: isUserDraggingRef.current,
+        isUserMomentum: isUserMomentumRef.current,
+        inAnimCooldown: Date.now() < actionsAnimLockUntilRef.current,
+        reworkOpen,
+        keyboardOpen: keyboardOpenRef.current,
+        y,
+        lastY: prevY,
+        dragAnchorY: dragAnchorYRef.current,
+        contentHeight: contentH,
+        viewportHeight: viewportH,
+      });
+      dragAnchorYRef.current = decision.nextDragAnchorY;
+      if (decision.nextCollapsed !== actionsHiddenRef.current) {
+        setActionsCollapsed(decision.nextCollapsed);
       }
     },
     [reworkOpen, setActionsCollapsed],
@@ -545,6 +906,13 @@ export function TaskDetailScreen({
       if (!userSwitchedTabRef.current && targetTab !== activeTab) {
         setActiveTab(targetTab);
       }
+      if (targetTab === 'agent' && isRunning) {
+        prevContentHRef.current = 0;
+        nearBottomRef.current = true;
+        setIsNearBottom(true);
+        setHasUnreadLiveOutput(false);
+        pendingTermTailScrollRef.current = true;
+      }
       slideAnim.setValue(8);
       fadeAnim.setValue(targetTab === 'summary' ? 1 : 0.01);
       Animated.parallel([
@@ -562,7 +930,7 @@ export function TaskDetailScreen({
         }),
       ]).start();
     }
-  }, [loadingDetail, pickDefaultTab, fadeAnim, slideAnim]);
+  }, [loadingDetail, activeTab, isRunning, pickDefaultTab, fadeAnim, slideAnim]);
 
   const stickBottomAfterSendRef = useRef(false);
   const nearBottomRef = useRef(true);
@@ -601,9 +969,24 @@ export function TaskDetailScreen({
       setEditingCommentText('');
       setSavingCommentEdit(false);
       setActiveTab(pickDefaultTab());
+      setWorkbenchTab('clean');
+      setTermMode('rich');
+      setIsNearBottom(true);
+      setHasUnreadLiveOutput(false);
       userSwitchedTabRef.current = false;
       setActionsCollapsed(false);
       lastScrollYRef.current = 0;
+      dragAnchorYRef.current = 0;
+      isUserDraggingRef.current = false;
+      isUserMomentumRef.current = false;
+      wasCollapsedBeforeKbRef.current = false;
+      actionsAnimLockUntilRef.current = 0;
+      programmaticScrollUntilRef.current = 0;
+      scrollingToBottomRef.current = false;
+      prevContentHRef.current = 0;
+      pendingTermTailScrollRef.current = false;
+      prevTaskStatusRef.current = task.st;
+      prevHasCPRef.current = hasCP;
       stickBottomAfterSendRef.current = false;
       nearBottomRef.current = true;
       prevStepsLenRef.current = (task.steps || []).length;
@@ -653,15 +1036,36 @@ export function TaskDetailScreen({
       Keyboard.dismiss();
       setActionsCollapsed(false);
       lastScrollYRef.current = 0;
+      dragAnchorYRef.current = 0;
+      isUserDraggingRef.current = false;
+      isUserMomentumRef.current = false;
+      scrollingToBottomRef.current = false;
+      stickBottomAfterSendRef.current = false;
+      programmaticScrollUntilRef.current = Date.now() + 260;
       if (next === activeTab) {
         scrollRef.current?.scrollTo({ y: 0, animated: true });
         return;
       }
       Haptics.selectionAsync().catch(() => {});
       setActiveTab(next);
-      scrollRef.current?.scrollTo({ y: 0, animated: false });
+      prevContentHRef.current = 0;
+      if (next === 'agent' && workbenchTab === 'term') {
+        nearBottomRef.current = true;
+        setIsNearBottom(true);
+        setHasUnreadLiveOutput(false);
+        pendingTermTailScrollRef.current = true;
+        scheduleUiTimer(() => {
+          if (pendingTermTailScrollRef.current && !loadingScreenRef.current && !isUserDraggingRef.current) {
+            pendingTermTailScrollRef.current = false;
+            scrollToBottomSafely(false);
+          }
+        }, 120);
+      } else {
+        pendingTermTailScrollRef.current = false;
+        scrollRef.current?.scrollTo({ y: 0, animated: false });
+      }
     },
-    [activeTab, setActionsCollapsed],
+    [activeTab, workbenchTab, scheduleUiTimer, scrollToBottomSafely, setActionsCollapsed],
   );
 
   useEffect(() => {
@@ -731,12 +1135,14 @@ export function TaskDetailScreen({
       if (shouldScroll) {
         stickBottomAfterSendRef.current = false;
         requestAnimationFrame(() => {
-          scrollRef.current?.scrollToEnd({ animated: true });
+          scrollToBottomSafely(true);
         });
+      } else if (isRunning && !nearBottomRef.current) {
+        setHasUnreadLiveOutput(true);
       }
     }
     prevStepsLenRef.current = curLen;
-  }, [task.steps?.length, activeTab, isRunning]);
+  }, [task.steps?.length, activeTab, isRunning, scrollToBottomSafely]);
 
   const handleSend = async () => {
     const lock = typeof sendingRef !== 'undefined' ? sendingRef : null;
@@ -760,12 +1166,32 @@ export function TaskDetailScreen({
     // Switch directly to the Agent Output tab and scroll to bottom so the user sees their sent message immediately
     stickBottomAfterSendRef.current = true;
     nearBottomRef.current = true;
+    if (typeof setIsNearBottom === 'function') setIsNearBottom(true);
+    if (typeof setHasUnreadLiveOutput === 'function') setHasUnreadLiveOutput(false);
+    if (typeof scrollingToBottomRef !== 'undefined') scrollingToBottomRef.current = true;
+    if (typeof programmaticScrollUntilRef !== 'undefined') programmaticScrollUntilRef.current = Date.now() + 1200;
+    const scrollBottom = () => {
+      if (typeof scrollToBottomSafely === 'function') {
+        scrollToBottomSafely(true);
+      } else {
+        nearBottomRef.current = true;
+        scrollRef.current?.scrollToEnd({ animated: true });
+      }
+    };
     if (activeTab !== 'agent') {
+      if (typeof userSwitchedTabRef !== 'undefined') userSwitchedTabRef.current = true;
+      if (typeof lastScrollYRef !== 'undefined') lastScrollYRef.current = 0;
+      if (typeof dragAnchorYRef !== 'undefined') dragAnchorYRef.current = 0;
+      if (typeof wasCollapsedBeforeKbRef !== 'undefined') wasCollapsedBeforeKbRef.current = false;
+      if (typeof prevContentHRef !== 'undefined') prevContentHRef.current = 0;
+      if (typeof pendingTermTailScrollRef !== 'undefined' && typeof workbenchTab !== 'undefined') {
+        pendingTermTailScrollRef.current = workbenchTab === 'term';
+      }
       setActiveTab('agent');
     }
     scheduleUiTimer(() => {
       if (lastTaskIdRef.current !== startedTaskId) return;
-      scrollRef.current?.scrollToEnd({ animated: true });
+      scrollBottom();
     }, 90);
     try {
       const ok = await onSendMessage(text, isRunning ? sendMode : 'steer', img);
@@ -776,7 +1202,7 @@ export function TaskDetailScreen({
       }
       scheduleUiTimer(() => {
         if (lastTaskIdRef.current !== startedTaskId) return;
-        scrollRef.current?.scrollToEnd({ animated: true });
+        scrollBottom();
       }, 120);
     } catch (err) {
       if (lastTaskIdRef.current !== startedTaskId) return;
@@ -1351,12 +1777,77 @@ export function TaskDetailScreen({
             </Animated.View>
           </View>
         ) : (
+        <>
+        {hasCP && task.activeCheckpoint && activeTab !== 'overview' && (
+          <View
+            style={[
+              styles.stickyCpStrip,
+              {
+                backgroundColor:
+                  task.activeCheckpoint.highRisk || task.activeCheckpoint.kind === 'high_risk'
+                    ? theme.errSoft
+                    : theme.warnSoft,
+                borderColor:
+                  task.activeCheckpoint.highRisk || task.activeCheckpoint.kind === 'high_risk'
+                    ? theme.errBorder
+                    : theme.warnBorder,
+              },
+            ]}
+          >
+            <Ionicons
+              name={task.activeCheckpoint.highRisk ? 'warning-outline' : 'help-circle-outline'}
+              size={15}
+              color={task.activeCheckpoint.highRisk ? theme.err : theme.warn}
+            />
+            <Text
+              style={{
+                flex: 1,
+                color: task.activeCheckpoint.highRisk ? theme.err : theme.warn,
+                fontSize: 12.5,
+                fontWeight: '700',
+              }}
+              numberOfLines={1}
+            >
+              {task.activeCheckpoint.title || '智能体等待你的审批回复'}
+            </Text>
+            <Pressable
+              disabled={!online || busy}
+              hitSlop={6}
+              onPress={onOpenCheckpoint}
+              style={[
+                styles.splitMiniBtn,
+                { backgroundColor: theme.card, borderColor: theme.accentBorder },
+              ]}
+            >
+              <Ionicons name="sparkles-outline" size={11.5} color={theme.accent} />
+              <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }}>审批回复</Text>
+            </Pressable>
+          </View>
+        )}
         <ScrollView
           ref={scrollRef}
           contentContainerStyle={styles.body}
           keyboardShouldPersistTaps={activeTab === 'comments' ? 'always' : 'handled'}
           keyboardDismissMode="on-drag"
           showsVerticalScrollIndicator={false}
+          onLayout={e => {
+            const vpH = e.nativeEvent.layout.height;
+            viewportHRef.current = vpH;
+            reconcileViewportFit(prevContentHRef.current, vpH);
+            if (activeTab === 'agent' && pendingTermTailScrollRef.current && prevContentHRef.current > 0 && vpH > 0) {
+              if (prevContentHRef.current > vpH + 40) {
+                pendingTermTailScrollRef.current = false;
+                scrollToBottomSafely(false);
+              } else if (!loadingScreenRef.current) {
+                pendingTermTailScrollRef.current = false;
+              }
+            }
+          }}
+          onContentSizeChange={handleContentSizeChange}
+          onScrollBeginDrag={handleScrollBeginDrag}
+          onScrollEndDrag={handleScrollEndDrag}
+          onMomentumScrollBegin={handleMomentumScrollBegin}
+          onMomentumScrollEnd={handleMomentumScrollEnd}
           onScroll={handleContentScroll}
           scrollEventThrottle={16}
         >
@@ -2868,11 +3359,51 @@ export function TaskDetailScreen({
                   )}
                   remoteScreenError={remoteScreenError}
                   onRequestTerminal={onLoadScreen}
+                  tab={workbenchTab}
+                  onTabChange={handleWorkbenchTabChange}
+                  termMode={termMode}
+                  onTermModeChange={setTermMode}
+                  paused={Boolean(isRunning && workbenchTab === 'term' && !isNearBottom)}
+                  onPausedUpdate={handlePausedTerminalUpdate}
+                  onResumeLive={handleResumeLive}
                 />
               </View>
             )}
           </Animated.View>
         </ScrollView>
+        {activeTab === 'agent' && !isNearBottom && (
+          <Pressable
+            accessibilityLabel="回到底部"
+            onPress={() => {
+              Haptics.selectionAsync().catch(() => {});
+              scrollToBottomSafely(true);
+            }}
+            style={({ pressed }) => [
+              styles.jumpBottomPill,
+              {
+                backgroundColor: hasUnreadLiveOutput ? theme.accent : theme.glassBgStrong,
+                borderColor: hasUnreadLiveOutput ? theme.accent : theme.glassBorder,
+                opacity: pressed ? 0.8 : 0.96,
+              },
+            ]}
+          >
+            <Ionicons
+              name="arrow-down"
+              size={13}
+              color={hasUnreadLiveOutput ? '#fff' : theme.accent}
+            />
+            <Text
+              style={{
+                color: hasUnreadLiveOutput ? '#fff' : theme.text1,
+                fontSize: 11.5,
+                fontWeight: '700',
+              }}
+            >
+              {hasUnreadLiveOutput ? '有新输出 · 回到底部' : '回到底部'}
+            </Text>
+          </Pressable>
+        )}
+        </>
         )}
       </View>
 
@@ -3494,6 +4025,36 @@ const styles = StyleSheet.create({
     position: 'relative',
   },
   body: { paddingHorizontal: 14, paddingTop: 8, paddingBottom: 64, gap: 12 },
+  stickyCpStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginHorizontal: 14,
+    marginTop: 6,
+    marginBottom: 2,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: RADIUS.md,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  jumpBottomPill: {
+    position: 'absolute',
+    right: 14,
+    bottom: 12,
+    zIndex: 20,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.22,
+    shadowRadius: 6,
+    elevation: 4,
+  },
   readingCanvas: { paddingHorizontal: 2, paddingTop: 2, gap: 10 },
   canvasBodyDivider: {
     marginTop: 4,

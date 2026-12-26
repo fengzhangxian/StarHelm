@@ -345,9 +345,9 @@ describe('Wave-32 M1: sliceTerminalTailForParse newline alignment within 32 KB',
     const src = readMobileFile('src/components/AgentOutputView.tsx');
     const termIdx = src.indexOf('export const AgentTerminalView = React.memo(');
     assert.ok(termIdx > 0, 'AgentTerminalView must exist');
-    const termSlice = src.slice(termIdx, termIdx + 1200);
+    const termSlice = src.slice(termIdx, termIdx + 4800);
     assert.ok(
-      termSlice.includes('stripAnsi(sliceTerminalTailForParse(text))'),
+      /stripAnsi\(sliceTerminalTailForParse\((?:text|effectiveText)\)\)/.test(termSlice),
       'AgentTerminalView must slice terminal text via sliceTerminalTailForParse before stripAnsi/segmentTerminalOutput',
     );
   });

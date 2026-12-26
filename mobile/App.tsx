@@ -121,6 +121,7 @@ import {
   cancelTaskScreenFlush,
   clearChatStream,
   clearTaskScreen,
+  getTaskScreenSnapshot,
   pushChatStreamFrame,
   pushTaskScreenPacket,
   setTaskScreenFull,
@@ -842,6 +843,7 @@ export default function App() {
   const selectedTaskOwnerHostIdRef = useRef('');
   selectedTaskOwnerHostIdRef.current = selectedTask?.ownerHostId || '';
   const lastWsScreenAtRef = useRef(0);
+  const lastWsScreenContentAtRef = useRef(0);
   const detailRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const refreshInFlightRef = useRef<Promise<void> | null>(null);
   const refreshPendingRef = useRef(false);
@@ -1282,10 +1284,21 @@ export default function App() {
           }
         | null
         | undefined,
-      options?: { allowEmptyScreen?: boolean },
+      options?: { allowEmptyScreen?: boolean; reqStartedAt?: number },
     ) => {
       if (!tid || selectedTaskIdRef.current !== tid || !res) return;
-      if (typeof res.screen === 'string' && (options?.allowEmptyScreen || res.screen.length > 0)) {
+      const snap = typeof getTaskScreenSnapshot === 'function' ? getTaskScreenSnapshot() : null;
+      const staleAgainstWs =
+        Boolean(options?.reqStartedAt) &&
+        typeof lastWsScreenContentAtRef !== 'undefined' &&
+        lastWsScreenContentAtRef.current > (options?.reqStartedAt || 0) &&
+        snap?.taskId === tid &&
+        (snap?.text?.length || 0) > 0;
+      if (
+        !staleAgainstWs &&
+        typeof res.screen === 'string' &&
+        (options?.allowEmptyScreen || res.screen.length > 0)
+      ) {
         setTaskScreenFull(tid, res.screen, Date.now());
       }
       if (res.remoteReachable === false || Boolean(res.remoteError)) {
@@ -2252,9 +2265,18 @@ export default function App() {
           const now = Date.now();
           const accepted = pushTaskScreenPacket(curTid, p, { now });
           if (accepted) {
-            lastWsScreenAtRef.current = now;
-            if (!p?.dockOnly && taskScreenRemoteNoticeRef.current !== null) {
-              setTaskScreenRemoteNotice(null);
+            const snap = getTaskScreenSnapshot();
+            const hasContentForTask = snap.taskId === curTid && snap.text.length > 0;
+            if (!p?.dockOnly) {
+              lastWsScreenAtRef.current = now;
+              lastWsScreenContentAtRef.current = now;
+              if (taskScreenRemoteNoticeRef.current !== null) {
+                setTaskScreenRemoteNotice(null);
+              }
+            } else if (hasContentForTask) {
+              // Only let dockOnly heartbeats defer the 2.5s fallback when we already have
+              // non-empty screen text for this task; never silence fallback on an empty screen.
+              lastWsScreenAtRef.current = now;
             }
           }
         }
@@ -2772,6 +2794,7 @@ export default function App() {
       const sinceWs = Date.now() - lastWsScreenAtRef.current;
       if (sinceWs > 2200) {
         const curSel = selectedTaskRef.current;
+        const reqStartedAt = Date.now();
         void callSpaceRouted<{
           screen?: string;
           remoteReachable?: boolean;
@@ -2788,7 +2811,7 @@ export default function App() {
         )
           .then(res => {
             if (!alive || selectedTaskIdRef.current !== tid) return;
-            applyTaskScreenResponse(tid, res, { allowEmptyScreen: true });
+            applyTaskScreenResponse(tid, res, { allowEmptyScreen: true, reqStartedAt });
           })
           .catch(() => {});
       }
@@ -3102,7 +3125,9 @@ export default function App() {
       }
       if (taskScreenRemoteNoticeRef.current !== null) setTaskScreenRemoteNotice(null);
       lastWsScreenAtRef.current = 0;
+      lastWsScreenContentAtRef.current = 0;
       if (det.st === 'running' || det.st === 'needs_me' || det.st === 'queued') {
+        const reqStartedAt = Date.now();
         void callSpaceRouted<{
           screen?: string;
           remoteReachable?: boolean;
@@ -3116,7 +3141,7 @@ export default function App() {
         )
           .then(sr => {
             if (detailReqSeqRef.current !== reqSeq || selectedTaskIdRef.current !== reqTaskId) return;
-            applyTaskScreenResponse(reqTaskId, sr);
+            applyTaskScreenResponse(reqTaskId, sr, { reqStartedAt });
           })
           .catch(() => {});
       }
@@ -3235,6 +3260,7 @@ export default function App() {
       }
       if (taskScreenRemoteNoticeRef.current !== null) setTaskScreenRemoteNotice(null);
       lastWsScreenAtRef.current = 0;
+      lastWsScreenContentAtRef.current = 0;
       if (!isOnlineConnected) {
         if (needsOfflineHydration && identity) {
           try {
@@ -3284,6 +3310,7 @@ export default function App() {
         return;
       }
       try {
+        const detailReqStartedAt = Date.now();
         const res = await callSpaceRouted<{ task?: MobileTaskDetail } | MobileTaskDetail>(
           'mobile.getTaskDetail',
           { taskId: reqTaskId },
@@ -3296,9 +3323,17 @@ export default function App() {
           rememberTaskDetail(aligned);
           setSelectedTask(aligned);
           if (aligned.liveScreen) {
-            setTaskScreenFull(aligned.id, aligned.liveScreen, Date.now());
+            const snap = getTaskScreenSnapshot();
+            const wsFresher =
+              lastWsScreenContentAtRef.current > detailReqStartedAt &&
+              snap.taskId === aligned.id &&
+              snap.text.length > 0;
+            if (!wsFresher) {
+              setTaskScreenFull(aligned.id, aligned.liveScreen, Date.now());
+            }
           }
           if (aligned.st === 'running' || aligned.st === 'needs_me' || aligned.st === 'queued') {
+            const reqStartedAt = Date.now();
             void callSpaceRouted<{
               screen?: string;
               remoteReachable?: boolean;
@@ -3312,7 +3347,7 @@ export default function App() {
             )
               .then(sr => {
                 if (detailReqSeqRef.current !== reqSeq || selectedTaskIdRef.current !== reqTaskId) return;
-                applyTaskScreenResponse(aligned.id, sr);
+                applyTaskScreenResponse(aligned.id, sr, { reqStartedAt });
               })
               .catch(() => {});
           }
@@ -4905,7 +4940,9 @@ export default function App() {
       clearTaskScreen();
       if (taskScreenRemoteNoticeRef.current !== null) setTaskScreenRemoteNotice(null);
       lastWsScreenAtRef.current = 0;
+      lastWsScreenContentAtRef.current = 0;
       try {
+        const detailReqStartedAt = Date.now();
         const res = await clientRef.current.call<{ task?: MobileTaskDetail } | MobileTaskDetail>(
           'mobile.getTaskDetail',
           { taskId },
@@ -4915,9 +4952,17 @@ export default function App() {
         if (det?.id) {
           setSelectedTask(det);
           if (det.liveScreen) {
-            setTaskScreenFull(det.id, det.liveScreen, Date.now());
+            const snap = getTaskScreenSnapshot();
+            const wsFresher =
+              lastWsScreenContentAtRef.current > detailReqStartedAt &&
+              snap.taskId === det.id &&
+              snap.text.length > 0;
+            if (!wsFresher) {
+              setTaskScreenFull(det.id, det.liveScreen, Date.now());
+            }
           }
           if (det.st === 'running' || det.st === 'needs_me' || det.st === 'queued') {
+            const reqStartedAt = Date.now();
             void callSpaceRouted<{
               screen?: string;
               remoteReachable?: boolean;
@@ -4931,7 +4976,7 @@ export default function App() {
             )
               .then(sr => {
                 if (detailReqSeqRef.current !== reqSeq || selectedTaskIdRef.current !== reqTaskId) return;
-                applyTaskScreenResponse(det.id, sr);
+                applyTaskScreenResponse(det.id, sr, { reqStartedAt });
               })
               .catch(() => {});
           }
@@ -4954,6 +4999,7 @@ export default function App() {
       const isNavigate = Boolean(opts?.navigate);
       if (!isNavigate && selectedTaskIdRef.current !== taskId) return;
       const reqSeq = ++detailReqSeqRef.current;
+      const detailReqStartedAt = Date.now();
       if (isNavigate) {
         selectedTaskIdRef.current = taskId;
       }
@@ -4975,13 +5021,47 @@ export default function App() {
           selectedTaskIdRef.current = aligned.id;
           setSelectedTask(aligned);
           if (isNavigate) {
-            if (aligned.liveScreen) {
-              setTaskScreenFull(aligned.id, aligned.liveScreen, Date.now());
-            } else {
-              clearTaskScreen();
+            const snap = typeof getTaskScreenSnapshot === 'function' ? getTaskScreenSnapshot() : null;
+            const wsFresher =
+              typeof lastWsScreenContentAtRef !== 'undefined' &&
+              lastWsScreenContentAtRef.current > detailReqStartedAt &&
+              snap?.taskId === aligned.id &&
+              (snap?.text?.length || 0) > 0;
+            if (!wsFresher) {
+              if (aligned.liveScreen) {
+                setTaskScreenFull(aligned.id, aligned.liveScreen, Date.now());
+              } else if (!snap || snap.taskId !== aligned.id) {
+                clearTaskScreen();
+              }
+              lastWsScreenAtRef.current = 0;
+              if (typeof lastWsScreenContentAtRef !== 'undefined') {
+                lastWsScreenContentAtRef.current = 0;
+              }
             }
             if (taskScreenRemoteNoticeRef.current !== null) setTaskScreenRemoteNotice(null);
-            lastWsScreenAtRef.current = 0;
+            if (
+              (aligned.st === 'running' || aligned.st === 'needs_me' || aligned.st === 'queued') &&
+              typeof callSpaceRouted === 'function' &&
+              typeof applyTaskScreenResponse === 'function'
+            ) {
+              const reqStartedAt = Date.now();
+              void callSpaceRouted<{
+                screen?: string;
+                remoteReachable?: boolean;
+                remoteError?: string;
+                remoteHostName?: string;
+              }>(
+                'mobile.getTaskScreen',
+                { taskId: aligned.id },
+                { task: aligned },
+                { timeoutMs: 8000 },
+              )
+                .then(sr => {
+                  if (detailReqSeqRef.current !== reqSeq || selectedTaskIdRef.current !== aligned.id) return;
+                  applyTaskScreenResponse(aligned.id, sr, { reqStartedAt });
+                })
+                .catch(() => {});
+            }
           }
         } else if (isNavigate) {
           selectedTaskIdRef.current = selectedTaskRef.current?.id || '';
@@ -4992,7 +5072,7 @@ export default function App() {
         }
       }
     },
-    [],
+    [callSpaceRouted, applyTaskScreenResponse],
   );
 
   // Derive handoffAvailable reactively from bootstrap.syncSpace + selectedTask state
@@ -5304,6 +5384,7 @@ export default function App() {
               }
               setLoadingScreen(true);
               try {
+                const reqStartedAt = Date.now();
                 const res = await callSpaceRouted<{
                   screen?: string;
                   remoteReachable?: boolean;
@@ -5315,7 +5396,7 @@ export default function App() {
                   { task: selectedTask },
                 );
                 if (selectedTaskIdRef.current !== taskId) return;
-                applyTaskScreenResponse(taskId, res, { allowEmptyScreen: true });
+                applyTaskScreenResponse(taskId, res, { allowEmptyScreen: true, reqStartedAt });
               } catch (e) {
                 if (selectedTaskIdRef.current === taskId) {
                   applyTaskScreenResponse(taskId, {

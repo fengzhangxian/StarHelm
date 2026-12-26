@@ -1260,6 +1260,14 @@ type DingTalkPersonOption struct {
 	GroupName      string `json:"groupName,omitempty"`
 }
 
+// DingTalkTargetSuggestion is a non-intrusive 1-click candidate target chip when no explicit chat was resolved.
+type DingTalkTargetSuggestion struct {
+	Mode   string `json:"mode"` // group | dm
+	ID     string `json:"id,omitempty"`
+	Name   string `json:"name"`
+	Reason string `json:"reason,omitempty"`
+}
+
 // DingTalkReplyContext provides auto-resolved defaults (group/dm, quote message, default @mentions, latest draft) for a task.
 type DingTalkReplyContext struct {
 	TaskID          string                 `json:"taskId"`
@@ -1276,12 +1284,14 @@ type DingTalkReplyContext struct {
 	RefText         string                 `json:"refText,omitempty"`
 	DefaultMention  *DingTalkMention       `json:"defaultMention,omitempty"`
 	DefaultMentions []DingTalkMention      `json:"defaultMentions,omitempty"`
-	GroupMembers    []DingTalkPersonOption `json:"groupMembers,omitempty"`
-	SuggestedDraft  string                 `json:"suggestedDraft,omitempty"`
-	DraftSource     string                 `json:"draftSource,omitempty"`     // reply_block | latest_turn | summary
-	DraftSourceNote string                 `json:"draftSourceNote,omitempty"` // human-readable hint
-	DraftRevision   string                 `json:"draftRevision,omitempty"`   // deterministic hash for stale-draft detection
-	LatestAgentText string                 `json:"latestAgentText,omitempty"`
+	GroupMembers      []DingTalkPersonOption     `json:"groupMembers,omitempty"`
+	SuggestedTargets  []DingTalkTargetSuggestion `json:"suggestedTargets,omitempty"`
+	SuggestedDraft    string                     `json:"suggestedDraft,omitempty"`
+	DraftSource       string                     `json:"draftSource,omitempty"`     // reply_block | latest_turn | summary
+	DraftSourceNote   string                     `json:"draftSourceNote,omitempty"` // human-readable hint
+	DraftRevision     string                     `json:"draftRevision,omitempty"`   // deterministic hash for stale-draft detection
+	LatestAgentText   string                     `json:"latestAgentText,omitempty"`
+	SuggestAutoPolish bool                       `json:"suggestAutoPolish,omitempty"`
 }
 
 // DingTalkDirectory caches selectable DingTalk groups and colleagues for the reply modal.

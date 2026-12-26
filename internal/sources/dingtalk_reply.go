@@ -1011,24 +1011,41 @@ func matchPersonByName(people []domain.DingTalkPersonOption, rawName string) *do
 
 // AgentReplyDraftExtraction captures the agent's latest reply draft and inferred recipient hints.
 type AgentReplyDraftExtraction struct {
-	Draft       string
-	Source      string // reply_block | latest_turn | summary
-	SourceNote  string
-	Heading     string
-	LatestTurn  string
-	WantMode    string   // dm | group | ""
-	PersonHints []string // candidate colleague names (e.g. from "发给 @陈念鹏" or "@陈念鹏")
-	GroupHints  []string // candidate group names (e.g. from "发到「OONA群」")
-	Revision    string
+	Draft             string
+	Source            string // reply_block | latest_turn | summary
+	SourceNote        string
+	Heading           string
+	LatestTurn        string
+	WantMode          string   // dm | group | ""
+	PersonHints       []string // candidate colleague names (e.g. from "发给 @陈念鹏" or "@陈念鹏")
+	GroupHints        []string // candidate group names (e.g. from "发到「OONA群」")
+	Revision          string
+	HadMarkdownTable  bool
+	SuggestAutoPolish bool
 }
 
 var (
-	reDTAnsiSeq       = regexp.MustCompile(`\x1b(?:\[[0-9;?=:]*[A-Za-z]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])`)
-	reDTPromptLine    = regexp.MustCompile(`^[>❯]\s+\S`)
-	reDTToolCallLine  = regexp.MustCompile(`^[●○◯◌◐◑◒◓✓✔✗✘▸▾▶▼└╰⎿]\s+(?:Called|Used|Ran|Read|Edited|Wrote|Searched|Explored|Thought|Listed|Checked|Created|Updated|Deleted|Agent)\b`)
-	reDTDurationLine  = regexp.MustCompile(`^(?:Worked|Churned|Baked|Brewed|Cooked)\s+for\s+\d+`)
-	reDTFooterChrome  = regexp.MustCompile(`(?i)^(?:how's the cli experience so far|\[1\]\s*good\s*\[2\]\s*fine|\?\s*for shortcuts|press esc again|press ctrl\+c again|double-tap esc|auto\s*·\s*gemini|plan\s*·\s*gemini|gemini\s+\w+\s*\()`)
-	reDTTransientTUI  = regexp.MustCompile(`(?i)^(?:shift\+tab|esc to cancel)\b`)
+	reDTAnsiSeq             = regexp.MustCompile(`\x1b(?:\[[0-9;?=:]*[A-Za-z]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])`)
+	reDTPromptLine          = regexp.MustCompile(`^[>❯]\s+\S`)
+	reDTToolCallLine        = regexp.MustCompile(`^[●○◯◌◐◑◒◓✓✔✗✘▸▾▶▼└╰⎿]\s+(?:Called|Used|Ran|Read|Edited|Wrote|Searched|Explored|Thought|Listed|Checked|Created|Updated|Deleted|Agent)\b`)
+	reDTDurationLine        = regexp.MustCompile(`^(?:Worked|Churned|Baked|Brewed|Cooked)\s+for\s+\d+`)
+	reDTFooterChrome        = regexp.MustCompile(`(?i)^(?:how's the cli experience so far|\[1\]\s*good\s*\[2\]\s*fine|\?\s*for shortcuts|press esc again|press ctrl\+c again|double-tap esc|auto\s*·\s*gemini|plan\s*·\s*gemini|gemini\s+\w+\s*\()`)
+	reDTTransientTUI        = regexp.MustCompile(`(?i)^(?:shift\+tab|esc to cancel)\b`)
+	reDTBoxRuleLine         = regexp.MustCompile(`^[─━═┄┅┈┉╌╍╭╮╰╯├┤┬┴┼]{4,}\s*$`)
+	reDTBarePromptLine      = regexp.MustCompile(`^[>❯›│┃|]\s*$`)
+	reDTPowerlineBar        = regexp.MustCompile(`[]|(?:\b\d+(?:\.\d+)?[KM]\s*/\s*\d+(?:\.\d+)?[KM]\b.*%\))|(?:剩余\s*[│|]\s*.*重置[:：])`)
+	reDTLocalMirrorLine     = regexp.MustCompile(`^\s*(?:[-*•]\s+)?(?:\*\*)?(?:笔记镜像|笔记同步副本|镜像副本|本地镜像|同步副本)(?:\*\*)?[：:]`)
+	reDTIndentedDupFileLine = regexp.MustCompile(`^\s{4,}[•*-]\s+(?:正式文档|主文档|笔记镜像|镜像副本|汇报\s*PPT|演讲稿)[：:]`)
+	reDTInlineMirrorParen   = regexp.MustCompile(`[（(]\s*(?:同步副本|已同步至|笔记镜像|笔记同步副本)[：:\s][^）)\n]{1,120}[）)]`)
+	reDTInlineChecksumParen = regexp.MustCompile(`[（(]\s*(?:与正式文档\s*)?(?:SHA-256|双端\s*SHA-256|无乱码|UTF-8\s*无乱码)[^）)\n]{0,80}[）)]`)
+	reDTLocalDocBullet      = regexp.MustCompile(`^\s*(?:[-*•]\s+)?(?:\*\*)?(?:正式文档|主文档|汇报\s*PPT|演讲稿|文档路径|本地文件|文件同步)(?:\*\*)?[：:]\s*[^\n]*(?:\.(?:md|html|docx?|xlsx?|pdf|txt)\b|完全一致|校验一致)`)
+	reDTLocalGuideBullet    = regexp.MustCompile(`^\s*(?:[-*•]\s+)?详细配置与回滚步骤见[：:]\s*[^\n]*\.md\b`)
+	reDTDeliveryLeadLine    = regexp.MustCompile(`(?:SHA-256|双端.*一致性校验|目录锚点|两侧副本已同步|双侧文件同步完成|两份文件完全一致)`)
+	reDTHTMLBr              = regexp.MustCompile(`(?i)<br\s*/?>`)
+	reDTTableSepLine        = regexp.MustCompile(`^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$`)
+	reDTAgentReportCue      = regexp.MustCompile(`(?:之前版本(?:只|漏)|现已补查|已逐行通读|随时告诉我即可|随时发我即可|本轮(?:深度)?(?:审查|复查|核实)|最终复查清单|###\s*1\.)`)
+	reDTHousekeepingPrompt  = regexp.MustCompile(`(?:交给星舵|交由星舵|星舵纳管|星舵管理|adopt_session|sync_desktop_session)`)
+	reDTHousekeepingBody    = regexp.MustCompile(`(?:当前会话已交由星舵纳管|已交由星舵纳管|已挂载当前\s*Orca|支持在星舵桌面端/手机端直接查看)`)
 	reDTReplyHeaderKw = regexp.MustCompile(`(?:可直接(?:复制)?(?:发群|发钉钉|发给|发送|回复)|建议(?:钉钉)?回复|钉钉回复(?:草稿|正文)?|群内回复|群里回复|私聊回复|单聊回复|沟通草稿|复测通知|群通知|直接发给)`)
 	reDTInlineReply   = regexp.MustCompile(`^(?:[-*•]\s+)?(?:\*\*)?(?:可直接(?:复制)?(?:发群里?|发钉钉|发给[^\n：:]{1,24}|发送|回复)|建议(?:钉钉)?回复|钉钉回复(?:草稿|正文)?|群内回复|私聊回复|单聊回复|沟通草稿)(?:\*\*)?[：:]\s*(\S.*)$`)
 	reDTStandaloneBld = regexp.MustCompile(`^\*\*([^*\n]{2,64})\*\*[：:]?\s*$`)
@@ -1144,6 +1161,177 @@ func tailUTF8Bytes(s string, maxBytes int) string {
 	return s[cut:]
 }
 
+func isTUIFooterBoundary(lines []string, idx int) bool {
+	tr := strings.TrimSpace(lines[idx])
+	if reDTFooterChrome.MatchString(tr) || reDTPowerlineBar.MatchString(tr) {
+		return true
+	}
+	// A long box-drawing separator (e.g. Gemini CLI / Claude Code bottom input box `────...────`)
+	// followed within 3 lines by a bare prompt (`>`), another box rule, footer chrome, or Powerline status bar.
+	if reDTBoxRuleLine.MatchString(tr) {
+		for f := idx + 1; f < len(lines) && f <= idx+4; f++ {
+			ftr := strings.TrimSpace(lines[f])
+			if ftr == "" {
+				continue
+			}
+			if reDTBarePromptLine.MatchString(ftr) || reDTBoxRuleLine.MatchString(ftr) ||
+				reDTFooterChrome.MatchString(ftr) || reDTPowerlineBar.MatchString(ftr) {
+				return true
+			}
+			break
+		}
+	}
+	return false
+}
+
+func isStarHelmHousekeepingText(text string) bool {
+	return reDTHousekeepingBody.MatchString(text)
+}
+
+func isStarHelmHousekeepingTurn(prompt, body string) bool {
+	p := strings.TrimSpace(prompt)
+	b := strings.TrimSpace(body)
+	if utf8.RuneCountInString(b) < 8 {
+		return true
+	}
+	if reDTHousekeepingPrompt.MatchString(p) || reDTHousekeepingBody.MatchString(b) {
+		return true
+	}
+	// Auto-injected source sync notifications acknowledged back to the user ("已收到同步进展…暂无需修改")
+	if strings.Contains(p, "【来源更新同步】") &&
+		(strings.HasPrefix(b, "已收到同步进展") || strings.HasPrefix(b, "已收到更新") || strings.Contains(b, "暂无需修改")) {
+		return true
+	}
+	return false
+}
+
+func splitMarkdownTableRow(ln string) []string {
+	tr := strings.TrimSpace(ln)
+	if !strings.Contains(tr, "|") {
+		return nil
+	}
+	tr = strings.TrimPrefix(tr, "|")
+	tr = strings.TrimSuffix(tr, "|")
+	parts := strings.Split(tr, "|")
+	cells := make([]string, len(parts))
+	for i, p := range parts {
+		c := reDTHTMLBr.ReplaceAllString(strings.TrimSpace(p), " ")
+		c = strings.Join(strings.Fields(c), " ")
+		cells[i] = c
+	}
+	return cells
+}
+
+func stripMarkdownBoldWrap(s string) string {
+	s = strings.TrimSpace(s)
+	s = strings.ReplaceAll(s, "**", "")
+	s = strings.ReplaceAll(s, "__", "")
+	return strings.TrimSpace(s)
+}
+
+// convertMarkdownTablesForDingTalk converts GFM tables (which DingTalk Markdown messages cannot render)
+// into clean, scannable DingTalk bullet items and normalizes HTML `<br>` tags.
+func convertMarkdownTablesForDingTalk(raw string) (string, bool) {
+	if !strings.Contains(raw, "|") && !strings.Contains(strings.ToLower(raw), "<br") {
+		return raw, false
+	}
+	lines := strings.Split(raw, "\n")
+	out := make([]string, 0, len(lines))
+	hadTable := false
+	inFence := false
+
+	for i := 0; i < len(lines); i++ {
+		tr := strings.TrimSpace(lines[i])
+		if reDTCodeFenceLine.MatchString(tr) {
+			inFence = !inFence
+			out = append(out, lines[i])
+			continue
+		}
+		if inFence {
+			out = append(out, lines[i])
+			continue
+		}
+		if i+2 < len(lines) && strings.Contains(tr, "|") && reDTTableSepLine.MatchString(strings.TrimSpace(lines[i+1])) {
+			headers := splitMarkdownTableRow(lines[i])
+			if len(headers) >= 2 {
+				var rows [][]string
+				k := i + 2
+				for ; k < len(lines); k++ {
+					rk := strings.TrimSpace(lines[k])
+					if rk == "" || !strings.Contains(rk, "|") || reDTTableSepLine.MatchString(rk) {
+						break
+					}
+					cells := splitMarkdownTableRow(lines[k])
+					if len(cells) < 2 {
+						break
+					}
+					rows = append(rows, cells)
+				}
+				if len(rows) > 0 {
+					hadTable = true
+					for _, cells := range rows {
+						c0 := stripMarkdownBoldWrap(cells[0])
+						if c0 == "" {
+							continue
+						}
+						switch len(cells) {
+						case 2:
+							out = append(out, fmt.Sprintf("- **%s**：%s", c0, cells[1]))
+						case 3:
+							c1Plain := stripMarkdownBoldWrap(cells[1])
+							if c1Plain != "" && utf8.RuneCountInString(c1Plain) <= 36 {
+								out = append(out, fmt.Sprintf("- **%s**（%s）：%s", c0, c1Plain, cells[2]))
+							} else {
+								var parts []string
+								for ci := 1; ci < len(cells); ci++ {
+									if cells[ci] == "" {
+										continue
+									}
+									lbl := ""
+									if ci < len(headers) {
+										lbl = stripMarkdownBoldWrap(headers[ci])
+									}
+									if lbl != "" {
+										parts = append(parts, lbl+"："+cells[ci])
+									} else {
+										parts = append(parts, cells[ci])
+									}
+								}
+								out = append(out, fmt.Sprintf("- **%s**：%s", c0, strings.Join(parts, "；")))
+							}
+						default:
+							var parts []string
+							for ci := 1; ci < len(cells); ci++ {
+								if cells[ci] == "" {
+									continue
+								}
+								lbl := ""
+								if ci < len(headers) {
+									lbl = stripMarkdownBoldWrap(headers[ci])
+								}
+								if lbl != "" {
+									parts = append(parts, lbl+"："+cells[ci])
+								} else {
+									parts = append(parts, cells[ci])
+								}
+							}
+							out = append(out, fmt.Sprintf("- **%s**：%s", c0, strings.Join(parts, "；")))
+						}
+					}
+					i = k - 1
+					continue
+				}
+			}
+		}
+		out = append(out, reDTHTMLBr.ReplaceAllString(lines[i], "\n"))
+	}
+	return strings.Join(out, "\n"), hadTable
+}
+
+func looksLikeAgentReportToUser(draft string) bool {
+	return reDTAgentReportCue.MatchString(draft)
+}
+
 func cleanDingTalkDraftContent(raw string) string {
 	s := strings.ReplaceAll(strings.TrimSpace(raw), "\r\n", "\n")
 	if s == "" {
@@ -1157,17 +1345,46 @@ func cleanDingTalkDraftContent(raw string) string {
 	s = reDTHardNoWrite.ReplaceAllString(s, "")
 	s = reDTSuggestCmtHd.ReplaceAllString(s, "")
 	s = reDTFileMdLink.ReplaceAllString(s, "$1")
+	s = reDTInlineMirrorParen.ReplaceAllString(s, "")
+	s = reDTInlineChecksumParen.ReplaceAllString(s, "")
+	s, _ = convertMarkdownTablesForDingTalk(s)
 	lines := strings.Split(s, "\n")
 	out := make([]string, 0, len(lines))
-	for _, ln := range lines {
+	inFence := false
+	for i, ln := range lines {
 		tr := strings.TrimSpace(ln)
-		if reDTFooterChrome.MatchString(tr) {
-			break
-		}
-		if reDTTransientTUI.MatchString(tr) {
+		if reDTCodeFenceLine.MatchString(tr) {
+			inFence = !inFence
+			out = append(out, strings.TrimRight(ln, " \t"))
 			continue
 		}
+		if !inFence {
+			if isTUIFooterBoundary(lines, i) {
+				break
+			}
+			if reDTTransientTUI.MatchString(tr) || reDTBoxRuleLine.MatchString(tr) ||
+				reDTLocalMirrorLine.MatchString(ln) || reDTIndentedDupFileLine.MatchString(ln) ||
+				reDTLocalDocBullet.MatchString(ln) || reDTLocalGuideBullet.MatchString(ln) {
+				continue
+			}
+		}
 		out = append(out, strings.TrimRight(ln, " \t"))
+	}
+	// Trim trailing blank lines, bare empty prompts (`>`), orphaned box rules, and trailing internal delivery lead-ins
+	// (e.g. "报告已更新并完成目录锚点…双端 SHA-256 一致性校验：" whose local doc bullets were just stripped).
+	for len(out) > 0 {
+		lastTr := strings.TrimSpace(out[len(out)-1])
+		if lastTr == "" || reDTBoxRuleLine.MatchString(lastTr) || reDTBarePromptLine.MatchString(lastTr) {
+			out = out[:len(out)-1]
+			continue
+		}
+		if reDTDeliveryLeadLine.MatchString(lastTr) &&
+			(strings.HasSuffix(lastTr, "：") || strings.HasSuffix(lastTr, ":") || strings.HasSuffix(lastTr, "。")) &&
+			utf8.RuneCountInString(lastTr) <= 100 {
+			out = out[:len(out)-1]
+			continue
+		}
+		break
 	}
 	joined := strings.Join(out, "\n")
 	joined = dtMdBlankRunRe.ReplaceAllString(joined, "\n\n")
@@ -1239,9 +1456,56 @@ func isLikelyMarkdownBlockquote(lines []string, idx int) bool {
 	return false
 }
 
-func extractLatestTurnFromLiveScreen(liveScreen string) string {
+func cleanTurnLines(turnLines []string) string {
+	kept := make([]string, 0, len(turnLines))
+	for i, ln := range turnLines {
+		tr := strings.TrimSpace(ln)
+		if isTUIFooterBoundary(turnLines, i) {
+			break
+		}
+		if reDTToolCallLine.MatchString(tr) || reDTDurationLine.MatchString(tr) || reDTTransientTUI.MatchString(tr) {
+			continue
+		}
+		kept = append(kept, strings.TrimRight(ln, " \t"))
+	}
+	return cleanDingTalkDraftContent(strings.Join(kept, "\n"))
+}
+
+// extractTurnFinalOutput strips intermediate tool-progress narrations ("正在读取…", "等待阶段 5 完成…")
+// by preferring the substantive final response after the last tool-call line within the turn.
+func extractTurnFinalOutput(turnLines []string) string {
+	end := len(turnLines)
+	for i := 0; i < len(turnLines); i++ {
+		if isTUIFooterBoundary(turnLines, i) {
+			end = i
+			break
+		}
+	}
+	trimmed := turnLines[:end]
+	lastToolIdx := -1
+	inFence := false
+	for i, ln := range trimmed {
+		tr := strings.TrimSpace(ln)
+		if reDTCodeFenceLine.MatchString(tr) {
+			inFence = !inFence
+			continue
+		}
+		if !inFence && reDTToolCallLine.MatchString(tr) {
+			lastToolIdx = i
+		}
+	}
+	if lastToolIdx >= 0 && lastToolIdx+1 < len(trimmed) {
+		postTool := cleanTurnLines(trimmed[lastToolIdx+1:])
+		if utf8.RuneCountInString(postTool) >= 24 {
+			return postTool
+		}
+	}
+	return cleanTurnLines(trimmed)
+}
+
+func extractLatestTurnFromLiveScreenWithMeta(liveScreen string) (body string, skippedHousekeeping bool) {
 	if strings.TrimSpace(liveScreen) == "" {
-		return ""
+		return "", false
 	}
 	// Bound regex work to the last 96 KB of a potentially 2 MiB live terminal buffer.
 	window := tailUTF8Bytes(liveScreen, 96*1024)
@@ -1250,10 +1514,15 @@ func extractLatestTurnFromLiveScreen(liveScreen string) string {
 		raw = reDTAnsiSeq.ReplaceAllString(raw, "")
 	}
 	if strings.TrimSpace(raw) == "" {
-		return ""
+		return "", false
 	}
 	lines := strings.Split(raw, "\n")
-	lastPromptIdx := -1
+
+	type screenTurn struct {
+		prompt string
+		lines  []string
+	}
+	var promptIdxs []int
 	inFence := false
 	for i, ln := range lines {
 		tr := strings.TrimSpace(ln)
@@ -1268,47 +1537,68 @@ func extractLatestTurnFromLiveScreen(liveScreen string) string {
 			if isLikelyMarkdownBlockquote(lines, i) {
 				continue
 			}
-			lastPromptIdx = i
+			promptIdxs = append(promptIdxs, i)
 		}
 	}
-	startIdx := 0
-	if lastPromptIdx >= 0 {
-		startIdx = lastPromptIdx + 1
-		for startIdx < len(lines) {
-			tr := strings.TrimSpace(lines[startIdx])
-			if tr == "" {
-				startIdx++
+
+	var turns []screenTurn
+	if len(promptIdxs) == 0 {
+		turns = append(turns, screenTurn{prompt: "", lines: lines})
+	} else {
+		for idxPos, pIdx := range promptIdxs {
+			endIdx := len(lines)
+			if idxPos+1 < len(promptIdxs) {
+				endIdx = promptIdxs[idxPos+1]
+			}
+			promptText := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(lines[pIdx]), ">❯ "))
+			startIdx := pIdx + 1
+			for startIdx < endIdx {
+				tr := strings.TrimSpace(lines[startIdx])
+				if tr == "" {
+					startIdx++
+					break
+				}
+				if reDTToolCallLine.MatchString(tr) || reDTDurationLine.MatchString(tr) || strings.HasPrefix(tr, "#") || strings.HasPrefix(tr, "│") {
+					break
+				}
+				if strings.HasPrefix(lines[startIdx], "  ") {
+					promptText += " " + tr
+					startIdx++
+					continue
+				}
 				break
 			}
-			if reDTToolCallLine.MatchString(tr) || reDTDurationLine.MatchString(tr) || strings.HasPrefix(tr, "#") || strings.HasPrefix(tr, "│") {
-				break
+			if startIdx < endIdx {
+				turns = append(turns, screenTurn{prompt: promptText, lines: lines[startIdx:endIdx]})
 			}
-			if strings.HasPrefix(lines[startIdx], "  ") {
-				startIdx++
-				continue
-			}
-			break
 		}
 	}
-	kept := make([]string, 0, len(lines)-startIdx)
-	for i := startIdx; i < len(lines); i++ {
-		tr := strings.TrimSpace(lines[i])
-		if reDTFooterChrome.MatchString(tr) {
-			break
-		}
-		if reDTToolCallLine.MatchString(tr) || reDTDurationLine.MatchString(tr) || reDTTransientTUI.MatchString(tr) {
+
+	var fallbackBody string
+	for i := len(turns) - 1; i >= 0; i-- {
+		cand := extractTurnFinalOutput(turns[i].lines)
+		if cand == "" {
 			continue
 		}
-		kept = append(kept, strings.TrimRight(lines[i], " \t"))
+		if fallbackBody == "" {
+			fallbackBody = cand
+		}
+		if isStarHelmHousekeepingTurn(turns[i].prompt, cand) {
+			skippedHousekeeping = true
+			continue
+		}
+		return cand, skippedHousekeeping
 	}
-	joined := strings.Join(kept, "\n")
-	joined = reDTMermaidBlock.ReplaceAllString(joined, "")
-	joined = reDTWriteGuard.ReplaceAllString(joined, "")
-	joined = reDTHardNoWrite.ReplaceAllString(joined, "")
-	joined = reDTSuggestCmtHd.ReplaceAllString(joined, "")
-	joined = reDTFileMdLink.ReplaceAllString(joined, "$1")
-	joined = dtMdBlankRunRe.ReplaceAllString(joined, "\n\n")
-	return strings.TrimSpace(joined)
+	if skippedHousekeeping {
+		// All visible turns in the screen were StarHelm housekeeping (e.g. session adoption); don't dump adoption boilerplate.
+		return "", true
+	}
+	return fallbackBody, false
+}
+
+func extractLatestTurnFromLiveScreen(liveScreen string) string {
+	body, _ := extractLatestTurnFromLiveScreenWithMeta(liveScreen)
+	return body
 }
 
 func extractLatestTurnFromSteps(steps []domain.StepEvent) string {
@@ -1571,14 +1861,16 @@ func shortDraftRevision(source, draft string) string {
 }
 
 // ExtractLatestAgentReplyDraft extracts the freshest ready-to-send reply draft and recipient hints
-// strictly from the agent's latest output turn, avoiding stale early turns or internal tool logs.
+// strictly from the agent's latest substantive output turn, avoiding stale early turns, TUI chrome, or StarHelm housekeeping turns.
 func ExtractLatestAgentReplyDraft(task *domain.Task) AgentReplyDraftExtraction {
 	if task == nil {
 		return AgentReplyDraftExtraction{}
 	}
-	liveTail := extractLatestTurnFromLiveScreen(task.LiveScreen)
+	liveTail, skippedHousekeeping := extractLatestTurnFromLiveScreenWithMeta(task.LiveScreen)
+	rawHadTable := reDTTableSepLine.MatchString(task.LiveScreen) || reDTTableSepLine.MatchString(task.Summary)
 
 	var out AgentReplyDraftExtraction
+	out.HadMarkdownTable = rawHadTable
 	if liveTail != "" {
 		if draft, hd, ok := extractExplicitReplyBlock(liveTail); ok {
 			out.Draft = draft
@@ -1588,12 +1880,19 @@ func ExtractLatestAgentReplyDraft(task *domain.Task) AgentReplyDraftExtraction {
 			out.LatestTurn = truncate(liveTail, 4000)
 			out.WantMode, out.PersonHints, out.GroupHints = extractRecipientHints(out.Heading, out.Draft)
 			out.Revision = shortDraftRevision(out.Source, out.Draft)
+			out.SuggestAutoPolish = false
 			return out
 		}
 	}
 
 	stepTail := extractLatestTurnFromSteps(task.Steps)
+	if isStarHelmHousekeepingText(stepTail) {
+		stepTail = ""
+	}
 	summaryClean := cleanDingTalkDraftContent(task.Summary)
+	if isStarHelmHousekeepingText(summaryClean) {
+		summaryClean = ""
+	}
 
 	latestTurn := firstNonEmptyStr(liveTail, stepTail, summaryClean)
 	if liveTail != "" && summaryClean != "" && len([]rune(liveTail)) >= 40 && strings.Contains(summaryClean, liveTail) {
@@ -1633,7 +1932,11 @@ func ExtractLatestAgentReplyDraft(task *domain.Task) AgentReplyDraftExtraction {
 		if liveTail != "" {
 			out.Draft = truncate(liveTail, 4000)
 			out.Source = "latest_turn"
-			out.SourceNote = "已填充智能体最新一轮输出"
+			if skippedHousekeeping {
+				out.SourceNote = "已跳过星舵纳管/同步记录，提取最新业务结论"
+			} else {
+				out.SourceNote = "已填充智能体最新一轮输出"
+			}
 		} else if stepTail != "" {
 			out.Draft = truncate(stepTail, 4000)
 			out.Source = "latest_turn"
@@ -1647,7 +1950,158 @@ func ExtractLatestAgentReplyDraft(task *domain.Task) AgentReplyDraftExtraction {
 
 	out.WantMode, out.PersonHints, out.GroupHints = extractRecipientHints(out.Heading, out.Draft)
 	out.Revision = shortDraftRevision(out.Source, out.Draft)
+	if out.Source != "reply_block" && strings.TrimSpace(out.Draft) != "" {
+		rLen := utf8.RuneCountInString(out.Draft)
+		if rLen >= 320 || out.HadMarkdownTable || looksLikeAgentReportToUser(out.Draft) {
+			out.SuggestAutoPolish = true
+		}
+	}
 	return out
+}
+
+var reDTTitleKeywordASCII = regexp.MustCompile(`[A-Za-z][A-Za-z0-9_-]{2,18}`)
+
+var dtStopProjectTokens = map[string]bool{
+	"the": true, "and": true, "for": true, "with": true, "from": true, "api": true, "bug": true, "fix": true,
+	"feat": true, "prod": true, "test": true, "dev": true, "http": true, "https": true, "sql": true, "oom": true,
+	"ppt": true, "doc": true, "pdf": true, "app": true, "ios": true, "web": true, "ipad": true, "android": true,
+}
+
+func inferSuggestedDingTalkTargets(
+	cfg domain.AppSettings,
+	task *domain.Task,
+	extracted AgentReplyDraftExtraction,
+	dir domain.DingTalkDirectory,
+	allPeople []domain.DingTalkPersonOption,
+) []domain.DingTalkTargetSuggestion {
+	if task == nil || (len(dir.Groups) == 0 && len(allPeople) == 0) {
+		return nil
+	}
+	dwsProbeMu.Lock()
+	dwsSnap := dwsProbeStatus
+	dwsProbeMu.Unlock()
+	selfSet := map[string]bool{}
+	for _, a := range EffectiveDingTalkSelfAliases(cfg, dwsSnap) {
+		for _, tok := range personNameTokens(a) {
+			selfSet[tok] = true
+		}
+	}
+	isSelf := func(p domain.DingTalkPersonOption) bool {
+		for _, tok := range append(personNameTokens(p.Name), personNameTokens(p.DisplayName)...) {
+			if selfSet[tok] {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Collect meaningful keywords from task title/repo/sourceChannel for matching relevant DingTalk groups.
+	titleSeed := strings.Join([]string{task.Title, task.RepoLabel, task.SourceChannel}, " ")
+	var titleKeywords []string
+	seenKW := map[string]bool{}
+	for _, m := range reDTTitleKeywordASCII.FindAllString(titleSeed, -1) {
+		low := strings.ToLower(m)
+		if dtStopProjectTokens[low] || seenKW[low] {
+			continue
+		}
+		seenKW[low] = true
+		titleKeywords = append(titleKeywords, low)
+	}
+
+	// Find known colleagues mentioned inside the latest turn / draft text (excluding self).
+	bodyForScan := extracted.Draft
+	if bodyForScan == "" {
+		bodyForScan = extracted.LatestTurn
+	}
+	type personHit struct {
+		person domain.DingTalkPersonOption
+		count  int
+	}
+	var mentionedPeople []personHit
+	groupMentionBonus := map[string]int{}
+	seenPersonID := map[string]bool{}
+	for _, p := range allPeople {
+		if strings.TrimSpace(p.OpenDingTalkID) == "" || isSelf(p) {
+			continue
+		}
+		if seenPersonID[p.OpenDingTalkID] {
+			continue
+		}
+		baseName := strings.TrimSpace(p.Name)
+		if idx := strings.IndexAny(baseName, "(（"); idx > 0 {
+			baseName = strings.TrimSpace(baseName[:idx])
+		}
+		if utf8.RuneCountInString(baseName) < 2 {
+			continue
+		}
+		cnt := strings.Count(bodyForScan, baseName)
+		if cnt > 0 {
+			seenPersonID[p.OpenDingTalkID] = true
+			mentionedPeople = append(mentionedPeople, personHit{person: p, count: cnt})
+			if gn := strings.TrimSpace(p.GroupName); gn != "" && gn != "单聊" && gn != "近期单聊" {
+				groupMentionBonus[strings.ToLower(gn)] += cnt
+			}
+		}
+	}
+	sort.SliceStable(mentionedPeople, func(i, j int) bool { return mentionedPeople[i].count > mentionedPeople[j].count })
+
+	type groupHit struct {
+		group  domain.DingTalkGroupOption
+		score  int
+		reason string
+	}
+	var matchedGroups []groupHit
+	for _, g := range dir.Groups {
+		if strings.TrimSpace(g.ID) == "" || strings.TrimSpace(g.Name) == "" || strings.HasPrefix(g.Name, "工作通知:") {
+			continue
+		}
+		gLow := strings.ToLower(g.Name)
+		score := 0
+		reason := ""
+		for _, kw := range titleKeywords {
+			if strings.Contains(gLow, kw) {
+				score += 30
+				if reason == "" {
+					reason = "标题相关"
+				}
+			}
+		}
+		if bonus := groupMentionBonus[gLow]; bonus > 0 {
+			score += bonus * 10
+			if reason == "" {
+				reason = "成员相关"
+			}
+		}
+		if score > 0 {
+			matchedGroups = append(matchedGroups, groupHit{group: g, score: score, reason: reason})
+		}
+	}
+	sort.SliceStable(matchedGroups, func(i, j int) bool {
+		if matchedGroups[i].score != matchedGroups[j].score {
+			return matchedGroups[i].score > matchedGroups[j].score
+		}
+		return matchedGroups[i].group.MemberCount > matchedGroups[j].group.MemberCount
+	})
+
+	var sugs []domain.DingTalkTargetSuggestion
+	for i := 0; i < len(matchedGroups) && i < 2; i++ {
+		sugs = append(sugs, domain.DingTalkTargetSuggestion{
+			Mode:   "group",
+			ID:     matchedGroups[i].group.ID,
+			Name:   matchedGroups[i].group.Name,
+			Reason: matchedGroups[i].reason,
+		})
+	}
+	for i := 0; i < len(mentionedPeople) && len(sugs) < 4; i++ {
+		p := mentionedPeople[i].person
+		sugs = append(sugs, domain.DingTalkTargetSuggestion{
+			Mode:   "dm",
+			ID:     p.OpenDingTalkID,
+			Name:   firstNonEmptyStr(p.Name, p.DisplayName),
+			Reason: "正文提及",
+		})
+	}
+	return sugs
 }
 
 func matchGroupByName(groups []domain.DingTalkGroupOption, rawName string) *domain.DingTalkGroupOption {
@@ -1721,6 +2175,7 @@ func ResolveDingTalkReplyContext(ctx context.Context, cfg domain.AppSettings, ta
 	out.DraftSourceNote = extracted.SourceNote
 	out.DraftRevision = extracted.Revision
 	out.LatestAgentText = truncate(extracted.LatestTurn, 2400)
+	out.SuggestAutoPolish = extracted.SuggestAutoPolish
 
 	cid, msgID := ParseDingTalkAnchor(task.DingTalkAnchor)
 	if cid == "" {
@@ -1915,7 +2370,7 @@ func ResolveDingTalkReplyContext(ctx context.Context, cfg domain.AppSettings, ta
 	}
 	needLiveDir := unresolvedGroupHint ||
 		(unresolvedPersonHint && (extracted.WantMode == "dm" || out.SourceMode != "group" || len(out.GroupMembers) == 0 || (extracted.Heading != "" && extracted.WantMode != "group"))) ||
-		(out.SourceMode == "none" && (strings.TrimSpace(task.SourceChannel) != "" || strings.TrimSpace(task.SourceRequester) != "") && (len(dir.Groups) == 0 || (strings.TrimSpace(task.SourceRequester) != "" && matchPersonByName(allPeople, task.SourceRequester) == nil))) ||
+		(out.SourceMode == "none" && (len(dir.Groups) == 0 || (strings.TrimSpace(task.SourceRequester) != "" && matchPersonByName(allPeople, task.SourceRequester) == nil))) ||
 		(out.TargetMode == "dm" && out.TargetID == "" && out.TargetName != "" && matchPersonByName(allPeople, out.TargetName) == nil)
 	if needLiveDir {
 		dir = loadDir()
@@ -2091,6 +2546,10 @@ func ResolveDingTalkReplyContext(ctx context.Context, cfg domain.AppSettings, ta
 				out.TargetReason += " · 自动 @" + mentions[0].Name
 			}
 		}
+	}
+
+	if out.TargetName == "" {
+		out.SuggestedTargets = inferSuggestedDingTalkTargets(cfg, task, extracted, dir, allPeople)
 	}
 
 	return out, nil
@@ -3365,8 +3824,9 @@ func GenerateCloseComment(ctx context.Context, cfg domain.AppSettings, task *dom
 func buildPolishPrompt(task *domain.Task, req domain.PolishReplyRequest, styleLabel, styleGuide string) string {
 	var b strings.Builder
 	b.WriteString("你是钉钉工作消息润色助手。请根据以下任务上下文和草稿，直接输出一条可直接发送到钉钉的最终中文回复正文。\n")
-	b.WriteString("要求：只输出最终回复正文，不要加引号、不要写“好的/以下是润色结果”等前后缀。\n")
-	b.WriteString("格式要求：必须输出纯文本，严禁使用任何 Markdown 语法（不要出现 # 标题、** 加粗、` 反引号、``` 代码块、--- 分隔线、表格或 [文字](链接) 语法）；如需分点请用 1. / 2. 或 •。\n\n")
+	b.WriteString("视角要求：如果草稿是 AI 助手向我汇报的排查/复盘长文，请自动转换为「我本人发给同事或群里」的自然口吻，提炼核心结论、关键数据、归属人和后续动作；删除 AI 助手自述（如“之前版本漏查了”“已更新本地文档”“SHA-256 校验”“随时告诉我即可”等对内说明）。\n")
+	b.WriteString("要求：只输出最终回复正文，不要加引号、不要写“好的/以下是润色结果”等前后缀；信息密集时提炼到 150～400 字左右方便钉钉阅读（技术汇报风格可适当详尽）。\n")
+	b.WriteString("格式要求：必须输出纯文本，严禁使用任何 Markdown 语法（不要出现 # 标题、** 加粗、` 反引号、``` 代码块、--- 分隔线、Markdown 表格、HTML <br> 或 [文字](链接) 语法）；如需分点请用 1. / 2. 或 •。\n\n")
 	b.WriteString("【润色风格】" + styleLabel + "：" + styleGuide + "\n")
 	if strings.EqualFold(strings.TrimSpace(req.Style), "my_voice") {
 		if vb := FormatDingTalkVoicePromptBlock(req.VoiceProfile); vb != "" {
@@ -3536,6 +3996,7 @@ func StripMarkdownForDingTalk(raw string) string {
 	if s == "" {
 		return ""
 	}
+	s, _ = convertMarkdownTablesForDingTalk(s)
 	if loc := dtMdNoticeSecRe.FindStringIndex(s); loc != nil {
 		tail := strings.TrimSpace(s[loc[1]:])
 		if len([]rune(tail)) >= 12 {

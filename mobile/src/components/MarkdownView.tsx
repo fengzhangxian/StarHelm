@@ -66,8 +66,16 @@ const DiffCodeBlock = React.memo(function DiffCodeBlock({
   theme: ThemePalette;
 }) {
   const [visibleCount, setVisibleCount] = useState(DIFF_INITIAL_LINE_CAP);
+  const prevCodeRef = useRef(code);
   useEffect(() => {
-    setVisibleCount(DIFF_INITIAL_LINE_CAP);
+    const prev = prevCodeRef.current;
+    prevCodeRef.current = code;
+    const prefix = prev.slice(0, 120);
+    if (prefix.length > 0 && code.startsWith(prefix)) {
+      setVisibleCount(cur => Math.max(cur, DIFF_INITIAL_LINE_CAP));
+    } else {
+      setVisibleCount(DIFF_INITIAL_LINE_CAP);
+    }
   }, [code]);
   const parsedLines = React.useMemo(() => parseAndHighlightDiff(code), [code]);
   const hiddenCount = Math.max(0, parsedLines.length - visibleCount);
@@ -76,7 +84,7 @@ const DiffCodeBlock = React.memo(function DiffCodeBlock({
 
   return (
     <>
-      <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+      <ScrollView horizontal nestedScrollEnabled showsHorizontalScrollIndicator={false}>
         <View style={[styles.codeBody, { minWidth: '100%' }]}>
           {visibleLines.map((ln, li) => {
             const isAdd = ln.kind === 'add';
@@ -170,31 +178,41 @@ const HighlightedCodeBody = React.memo(function HighlightedCodeBody({
   theme: ThemePalette;
 }) {
   const [visibleCount, setVisibleCount] = useState(CODE_BLOCK_INITIAL_LINES);
+  const prevCodeRef = useRef(code);
+  const prevLangRef = useRef(lang);
   useEffect(() => {
-    setVisibleCount(CODE_BLOCK_INITIAL_LINES);
+    const prevCode = prevCodeRef.current;
+    const prevLang = prevLangRef.current;
+    prevCodeRef.current = code;
+    prevLangRef.current = lang;
+    const prefix = prevCode.slice(0, 120);
+    if (prevLang === lang && prefix.length > 0 && code.startsWith(prefix)) {
+      setVisibleCount(cur => Math.max(cur, CODE_BLOCK_INITIAL_LINES));
+    } else {
+      setVisibleCount(CODE_BLOCK_INITIAL_LINES);
+    }
   }, [code, lang]);
 
-  const { detectedLang, lines } = React.useMemo(() => {
+  const lines = React.useMemo(() => String(code || '').split('\n'), [code]);
+  const hiddenCount = Math.max(0, lines.length - visibleCount);
+  const { detectedLang, visibleLines } = React.useMemo(() => {
     const hl = createCodeHighlighter(lang);
-    const rawLines = String(code || '').split('\n');
+    const slice = hiddenCount > 0 ? lines.slice(0, visibleCount) : lines;
     if (!hl.lang) {
       return {
         detectedLang: '',
-        lines: rawLines.map(raw => ({ raw, spans: undefined as SyntaxSpan[] | undefined })),
+        visibleLines: slice.map(raw => ({ raw, spans: undefined as SyntaxSpan[] | undefined })),
       };
     }
     return {
       detectedLang: hl.lang,
-      lines: rawLines.map(raw => ({ raw, spans: hl.tokenizeLine(raw) })),
+      visibleLines: slice.map(raw => ({ raw, spans: hl.tokenizeLine(raw) })),
     };
-  }, [code, lang]);
-
-  const hiddenCount = Math.max(0, lines.length - visibleCount);
-  const visibleLines = hiddenCount > 0 ? lines.slice(0, visibleCount) : lines;
+  }, [lines, lang, visibleCount, hiddenCount]);
 
   return (
     <>
-      <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+      <ScrollView horizontal nestedScrollEnabled showsHorizontalScrollIndicator={false}>
         <View style={styles.codeBody}>
           <Text style={[styles.codeTxt, { color: theme.codeBlockText }]} selectable>
             {!detectedLang
@@ -333,6 +351,7 @@ interface MarkdownViewProps {
   theme: ThemePalette;
   content?: string | null;
   compact?: boolean;
+  streaming?: boolean;
   taskId?: string;
   baseDir?: string;
   onFilePress?: (filePath: string) => boolean | void;
@@ -616,6 +635,7 @@ interface InlineRenderContext {
   theme: ThemePalette;
   taskId?: string;
   baseDir?: string;
+  streaming?: boolean;
   hasFilePills?: boolean;
   hideInlineImageTokens?: boolean;
   onFilePress?: (filePath: string) => boolean | void;
@@ -880,8 +900,9 @@ export function InlineMarkdownText({
   if (!src) return null;
   const baseStyle: TextStyle = { color: theme.text1, fontSize: 14, lineHeight: 20, ...style };
   const tokens = parseInlineTokens(src);
+  const allowSelectable = selectable && (!hasInteractiveToken(tokens) || Platform.OS === 'ios');
   return (
-    <Text style={baseStyle} numberOfLines={numberOfLines} selectable={selectable}>
+    <Text style={baseStyle} numberOfLines={numberOfLines} selectable={allowSelectable}>
       {renderTokens(tokens, baseStyle, { theme, taskId, openFilePreview, openImagePreview }, 'in')}
     </Text>
   );
@@ -900,7 +921,7 @@ function RichLineWithImages({
   compact: boolean;
   textStyleExtra?: TextStyle;
 }) {
-  const tokens = parseInlineTokens(text);
+  const tokens = parseInlineTokens(text, 0, ctx.streaming ? { skipCache: true } : undefined);
   const embeddedImgs: Array<{ alt: string; target: string; speculative?: boolean }> = [];
   collectImages(tokens, embeddedImgs);
   const actionableFiles: Array<{ label: string; path: string; isHtml: boolean }> = [];
@@ -1206,7 +1227,12 @@ const MarkdownTableBlock = React.memo(function MarkdownTableBlock({
                   ]}
                 >
                   <Text style={headCellStyle} selectable>
-                    {renderTokens(parseInlineTokens(h), headCellStyle, ctx, `th_${blockIdx}_${hi}`)}
+                    {renderTokens(
+                      parseInlineTokens(h, 0, ctx.streaming ? { skipCache: true } : undefined),
+                      headCellStyle,
+                      ctx,
+                      `th_${blockIdx}_${hi}`,
+                    )}
                   </Text>
                 </View>
               ))}
@@ -1225,7 +1251,11 @@ const MarkdownTableBlock = React.memo(function MarkdownTableBlock({
                 ]}
               >
                 {headers.map((_, ci) => {
-                  const cellTokens = parseInlineTokens(r[ci] || '');
+                  const cellTokens = parseInlineTokens(
+                    r[ci] || '',
+                    0,
+                    ctx.streaming ? { skipCache: true } : undefined,
+                  );
                   const cellImgs: Array<{ alt: string; target: string; speculative?: boolean }> = [];
                   collectImages(cellTokens, cellImgs);
                   return (
@@ -1330,7 +1360,12 @@ function renderBlockList(
           ]}
         >
           <Text style={[styles.heading, headStyle]} selectable>
-            {renderTokens(parseInlineTokens(b.text), headStyle, ctx, `h${idx}`)}
+            {renderTokens(
+              parseInlineTokens(b.text, 0, ctx.streaming ? { skipCache: true } : undefined),
+              headStyle,
+              ctx,
+              `h${idx}`,
+            )}
           </Text>
         </View>
       );
@@ -1445,28 +1480,38 @@ export const MarkdownView = React.memo(function MarkdownView({
   theme,
   content,
   compact = false,
+  streaming = false,
   taskId,
   baseDir,
   onFilePress,
   resolveCodeFileRef,
 }: MarkdownViewProps) {
   const { openFilePreview, openImagePreview, openHtmlPreview, defaultTaskId } = usePreviewActions();
-  const src = String(content || '').trim();
-  const blocks = React.useMemo(() => (src ? parseMarkdownBlocks(src) : []), [src]);
+  const rawStr = String(content || '');
+  const src = rawStr.trim() ? rawStr.replace(/^(?:[ \t]*\n)+/, '').trimEnd() : '';
+  const blocks = React.useMemo(
+    () => (src ? parseMarkdownBlocks(src, streaming ? { skipCache: true } : undefined) : []),
+    [src, streaming],
+  );
+  const resolvedTaskId = taskId || defaultTaskId;
+  const ctx = React.useMemo<InlineRenderContext>(
+    () => ({
+      theme,
+      taskId: resolvedTaskId,
+      baseDir,
+      streaming,
+      onFilePress,
+      resolveCodeFileRef,
+      openFilePreview,
+      openImagePreview,
+    }),
+    [theme, resolvedTaskId, baseDir, streaming, onFilePress, resolveCodeFileRef, openFilePreview, openImagePreview],
+  );
   if (!src) return null;
 
   const bodySize = compact ? 13.5 : 14.5;
   const bodyLH = compact ? 22.5 : 25;
   const baseText: TextStyle = { color: theme.text1, fontSize: bodySize, lineHeight: bodyLH };
-  const ctx: InlineRenderContext = {
-    theme,
-    taskId: taskId || defaultTaskId,
-    baseDir,
-    onFilePress,
-    resolveCodeFileRef,
-    openFilePreview,
-    openImagePreview,
-  };
 
   return (
     <View style={[styles.wrap, compact && { gap: 7 }]}>

@@ -1,10 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Clipboard, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
 import { GlassSpinner } from './LiquidGlass';
 import { InlineMarkdownText, MarkdownView } from './MarkdownView';
 import {
+  redactTerminalSecrets,
   segmentTerminalOutput,
   type TerminalChecklistItem,
   type TerminalSegment,
@@ -158,9 +159,21 @@ export const DiffCodeView = React.memo(function DiffCodeView({
   );
 
   const [visibleLimit, setVisibleLimit] = useState(() => computeRequiredLimit(maxLines));
+  const prevDiffRef = useRef(diff);
+  const prevFilePathRef = useRef(filePath);
   useEffect(() => {
-    setVisibleLimit(computeRequiredLimit(maxLines));
-  }, [diff, maxLines, highlightLine, computeRequiredLimit]);
+    const prevDiff = prevDiffRef.current;
+    const prevPath = prevFilePathRef.current;
+    prevDiffRef.current = diff;
+    prevFilePathRef.current = filePath;
+    const req = computeRequiredLimit(maxLines);
+    const prefix = prevDiff.slice(0, 120);
+    if (prevPath === filePath && prefix.length > 0 && diff.startsWith(prefix)) {
+      setVisibleLimit(cur => Math.max(cur, req));
+    } else {
+      setVisibleLimit(req);
+    }
+  }, [diff, filePath, maxLines, highlightLine, computeRequiredLimit]);
 
   const remaining = Math.max(0, parsedLines.length - visibleLimit);
   const truncated = remaining > 0;
@@ -606,60 +619,75 @@ function ProcessAccordion({
  * Combines「精简对话」(default — collapses noisy init/tool runs, highlights prompts & conclusions),
  * 「全部步骤」(compact vertical timeline), and「实时终端」(Markdown-rendered terminal) in one card.
  */
-export const AgentWorkbenchCard = React.memo(function AgentWorkbenchCard({
+function trimSnippetSafely(merged: string, maxChars = 700): string {
+  if (!merged || merged.length <= maxChars) return merged;
+  let start = merged.length - maxChars;
+  // Never split a UTF-16 surrogate pair
+  const code = merged.charCodeAt(start);
+  if (code >= 0xdc00 && code <= 0xdfff && start + 1 < merged.length) {
+    start++;
+  }
+  const nl = merged.indexOf('\n', start);
+  const snappedToNewline = nl !== -1 && nl - start <= 120 && nl + 1 < merged.length;
+  const sliceStart = snappedToNewline ? nl + 1 : start;
+  const sliced = merged.slice(sliceStart);
+  // Scan the DROPPED prefix to determine whether sliceStart landed inside an already-open fence;
+  // never flip parity based on an unclosed streaming fence inside the kept tail.
+  let openCh = '';
+  let openLen = 0;
+  let openLang = '';
+  const prefixLines = merged.slice(0, sliceStart).split('\n');
+  for (let i = 0; i < prefixLines.length; i++) {
+    const ln = prefixLines[i];
+    if (openCh) {
+      const cm = ln.match(/^\s*(`{3,}|~{3,})\s*$/);
+      if (cm && cm[1][0] === openCh && cm[1].length >= openLen) {
+        openCh = '';
+        openLen = 0;
+        openLang = '';
+      }
+    } else {
+      const om = ln.match(/^\s*(`{3,}|~{3,})([^`~]*)$/);
+      if (om) {
+        openCh = om[1][0];
+        openLen = om[1].length;
+        openLang = om[2].trim().split(/\s+/)[0].replace(/[^a-zA-Z0-9_+#.-]/g, '');
+      }
+    }
+  }
+  if (openCh) {
+    return `…\n${openCh.repeat(openLen)}${openLang}\n${sliced}`;
+  }
+  return snappedToNewline ? `…\n${sliced}` : `…${sliced}`;
+}
+
+const LiveSnippetPanel = React.memo(function LiveSnippetPanel({
   theme,
-  steps,
-  screenText,
-  loadingScreen,
-  isRunning = false,
-  lastScreenUpdatedAt,
+  fallbackScreenText,
   taskId,
-  remoteScreenOffline = false,
-  remoteOwnerOnline = false,
-  remoteScreenError,
-  onRequestTerminal,
+  onOpenTerminal,
+  onLiveUpdate,
 }: {
   theme: ThemePalette;
-  steps: TaskStep[];
-  screenText: string;
-  loadingScreen: boolean;
-  isRunning?: boolean;
-  lastScreenUpdatedAt?: number;
+  fallbackScreenText: string;
   taskId?: string;
-  remoteScreenOffline?: boolean;
-  remoteOwnerOnline?: boolean;
-  remoteScreenError?: string;
-  onRequestTerminal: () => void;
+  onOpenTerminal: () => void;
+  onLiveUpdate?: () => void;
 }) {
-  const [tab, setTab] = useState<'clean' | 'all' | 'term'>('clean');
-  const [convVisibleLimit, setConvVisibleLimit] = useState(CONV_INITIAL_LIMIT);
-  const [allVisibleLimit, setAllVisibleLimit] = useState(ALL_STEPS_PAGE_SIZE);
-
-  useEffect(() => {
-    setConvVisibleLimit(CONV_INITIAL_LIMIT);
-    setAllVisibleLimit(ALL_STEPS_PAGE_SIZE);
-  }, [taskId]);
-
   const liveScreen = useTaskScreen();
   const hasLiveMatch = Boolean(
     taskId && liveScreen.taskId === taskId && liveScreen.updatedAt !== undefined,
   );
-  const effectiveScreenText = hasLiveMatch ? liveScreen.text || screenText : screenText;
-  const effectiveLastUpdatedAt = hasLiveMatch ? liveScreen.updatedAt : lastScreenUpdatedAt;
+  const effectiveScreenText = hasLiveMatch
+    ? liveScreen.text || fallbackScreenText
+    : fallbackScreenText;
 
-  const convItems = useMemo(() => buildAgentConversationGroups(steps || []), [steps]);
-  const allSteps = useMemo(() => (steps || []).map((st, idx) => classifyStep(st, idx)).filter(s => s.title || s.diff || s.raw), [steps]);
-
-  // Extract a clean live streaming snippet from screenText only when viewing 「精简对话」 while running
   const liveStreamSnippet = useMemo(() => {
-    if (tab !== 'clean' || !isRunning || !effectiveScreenText) return '';
-    const tailSlice =
-      effectiveScreenText.length > LIVE_SNIPPET_TAIL_CHARS
-        ? effectiveScreenText.slice(-LIVE_SNIPPET_TAIL_CHARS)
-        : effectiveScreenText;
+    if (!effectiveScreenText) return '';
+    const tailSlice = sliceTerminalTailForParse(effectiveScreenText, LIVE_SNIPPET_TAIL_CHARS);
     const cleaned = stripAnsi(tailSlice).trim();
     if (!cleaned) return '';
-    const segs = segmentTerminalOutput(cleaned);
+    const segs = segmentTerminalOutput(cleaned, { skipCache: true });
     const tailParts: string[] = [];
     for (let i = segs.length - 1; i >= 0 && tailParts.length < 2; i--) {
       const s = segs[i];
@@ -678,8 +706,101 @@ export const AgentWorkbenchCard = React.memo(function AgentWorkbenchCard({
     }
     const merged = tailParts.join('\n\n').trim();
     if (!merged) return '';
-    return merged.length > 700 ? `…${merged.slice(-700)}` : merged;
-  }, [tab, isRunning, effectiveScreenText]);
+    return trimSnippetSafely(merged, 700);
+  }, [effectiveScreenText]);
+
+  const prevSnippetRef = useRef(liveStreamSnippet);
+  useEffect(() => {
+    if (liveStreamSnippet && liveStreamSnippet !== prevSnippetRef.current) {
+      prevSnippetRef.current = liveStreamSnippet;
+      onLiveUpdate?.();
+    }
+  }, [liveStreamSnippet, onLiveUpdate]);
+
+  return (
+    <View style={{ gap: 8 }}>
+      {liveStreamSnippet ? (
+        <View style={[styles.liveStreamBox, { backgroundColor: theme.sub, borderColor: theme.accentBorder }]}>
+          <View style={styles.bubbleMeta}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+              <View style={[styles.liveDot, { backgroundColor: theme.ok }]} />
+              <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }}>实时输出</Text>
+            </View>
+            <Pressable onPress={onOpenTerminal} hitSlop={6}>
+              <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '600' }}>查看完整终端 →</Text>
+            </Pressable>
+          </View>
+          <MarkdownView theme={theme} content={liveStreamSnippet} compact streaming taskId={taskId} />
+        </View>
+      ) : null}
+      <View style={[styles.runningHintRow, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}>
+        <GlassSpinner theme={theme} size={18} />
+        <Text style={{ flex: 1, color: theme.text1, fontSize: 12.5, fontWeight: '600' }}>
+          {liveStreamSnippet ? '智能体持续输出中…' : '智能体正在思考与执行中…'}
+        </Text>
+        <Pressable
+          onPress={onOpenTerminal}
+          style={[styles.runningTermPill, { backgroundColor: theme.card, borderColor: theme.accentBorder }]}
+        >
+          <Ionicons name="terminal-outline" size={12} color={theme.accent} />
+          <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '700' }}>实时终端</Text>
+        </Pressable>
+      </View>
+    </View>
+  );
+});
+
+export const AgentWorkbenchCard = React.memo(function AgentWorkbenchCard({
+  theme,
+  steps,
+  screenText,
+  loadingScreen,
+  isRunning = false,
+  lastScreenUpdatedAt,
+  taskId,
+  remoteScreenOffline = false,
+  remoteOwnerOnline = false,
+  remoteScreenError,
+  onRequestTerminal,
+  tab: controlledTab,
+  onTabChange,
+  termMode: controlledTermMode,
+  onTermModeChange,
+  paused = false,
+  onPausedUpdate,
+  onResumeLive,
+}: {
+  theme: ThemePalette;
+  steps: TaskStep[];
+  screenText: string;
+  loadingScreen: boolean;
+  isRunning?: boolean;
+  lastScreenUpdatedAt?: number;
+  taskId?: string;
+  remoteScreenOffline?: boolean;
+  remoteOwnerOnline?: boolean;
+  remoteScreenError?: string;
+  onRequestTerminal: () => void;
+  tab?: 'clean' | 'all' | 'term';
+  onTabChange?: (next: 'clean' | 'all' | 'term') => void;
+  termMode?: 'rich' | 'raw';
+  onTermModeChange?: (next: 'rich' | 'raw') => void;
+  paused?: boolean;
+  onPausedUpdate?: () => void;
+  onResumeLive?: () => void;
+}) {
+  const [internalTab, setInternalTab] = useState<'clean' | 'all' | 'term'>('clean');
+  const tab = controlledTab ?? internalTab;
+  const [convVisibleLimit, setConvVisibleLimit] = useState(CONV_INITIAL_LIMIT);
+  const [allVisibleLimit, setAllVisibleLimit] = useState(ALL_STEPS_PAGE_SIZE);
+
+  useEffect(() => {
+    setConvVisibleLimit(CONV_INITIAL_LIMIT);
+    setAllVisibleLimit(ALL_STEPS_PAGE_SIZE);
+  }, [taskId]);
+
+  const convItems = useMemo(() => buildAgentConversationGroups(steps || []), [steps]);
+  const allSteps = useMemo(() => (steps || []).map((st, idx) => classifyStep(st, idx)).filter(s => s.title || s.diff || s.raw), [steps]);
 
   const convHiddenCount = Math.max(0, convItems.length - convVisibleLimit);
   const visibleConv: ConversationItem[] =
@@ -687,11 +808,19 @@ export const AgentWorkbenchCard = React.memo(function AgentWorkbenchCard({
   const allHiddenCount = Math.max(0, allSteps.length - allVisibleLimit);
   const visibleAllSteps = allHiddenCount > 0 ? allSteps.slice(-allVisibleLimit) : allSteps;
 
-  const switchTab = (next: 'clean' | 'all' | 'term') => {
-    Haptics.selectionAsync().catch(() => {});
-    setTab(next);
-    if (next === 'term') onRequestTerminal();
-  };
+  const switchTab = useCallback(
+    (next: 'clean' | 'all' | 'term') => {
+      Haptics.selectionAsync().catch(() => {});
+      if (controlledTab === undefined) setInternalTab(next);
+      onTabChange?.(next);
+      if (next === 'term') onRequestTerminal();
+    },
+    [controlledTab, onTabChange, onRequestTerminal],
+  );
+
+  const openTerminalTab = useCallback(() => {
+    switchTab('term');
+  }, [switchTab]);
 
   return (
     <View style={styles.wbWrap}>
@@ -759,14 +888,19 @@ export const AgentWorkbenchCard = React.memo(function AgentWorkbenchCard({
       {tab === 'term' ? (
         <AgentTerminalView
           theme={theme}
-          text={effectiveScreenText}
+          text={screenText}
           loading={loadingScreen}
           isRunning={isRunning}
-          lastUpdatedAt={effectiveLastUpdatedAt}
+          lastUpdatedAt={lastScreenUpdatedAt}
           remoteScreenOffline={remoteScreenOffline}
           remoteOwnerOnline={remoteOwnerOnline}
           onRefresh={onRequestTerminal}
           taskId={taskId}
+          mode={controlledTermMode}
+          onModeChange={onTermModeChange}
+          paused={paused}
+          onPausedUpdate={onPausedUpdate}
+          onResumeLive={onResumeLive}
         />
       ) : tab === 'clean' ? (
         convItems.length === 0 && !isRunning ? (
@@ -867,35 +1001,13 @@ export const AgentWorkbenchCard = React.memo(function AgentWorkbenchCard({
             })}
 
             {isRunning && (
-              <View style={{ gap: 8 }}>
-                {liveStreamSnippet ? (
-                  <View style={[styles.liveStreamBox, { backgroundColor: theme.sub, borderColor: theme.accentBorder }]}>
-                    <View style={styles.bubbleMeta}>
-                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
-                        <View style={[styles.liveDot, { backgroundColor: theme.ok }]} />
-                        <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }}>实时输出</Text>
-                      </View>
-                      <Pressable onPress={() => switchTab('term')} hitSlop={6}>
-                        <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '600' }}>查看完整终端 →</Text>
-                      </Pressable>
-                    </View>
-                    <MarkdownView theme={theme} content={liveStreamSnippet} compact taskId={taskId} />
-                  </View>
-                ) : null}
-                <View style={[styles.runningHintRow, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}>
-                  <GlassSpinner theme={theme} size={18} />
-                  <Text style={{ flex: 1, color: theme.text1, fontSize: 12.5, fontWeight: '600' }}>
-                    {liveStreamSnippet ? '智能体持续输出中…' : '智能体正在思考与执行中…'}
-                  </Text>
-                  <Pressable
-                    onPress={() => switchTab('term')}
-                    style={[styles.runningTermPill, { backgroundColor: theme.card, borderColor: theme.accentBorder }]}
-                  >
-                    <Ionicons name="terminal-outline" size={12} color={theme.accent} />
-                    <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '700' }}>实时终端</Text>
-                  </Pressable>
-                </View>
-              </View>
+              <LiveSnippetPanel
+                theme={theme}
+                fallbackScreenText={screenText}
+                taskId={taskId}
+                onOpenTerminal={openTerminalTab}
+                onLiveUpdate={onPausedUpdate}
+              />
             )}
           </View>
         )
@@ -986,36 +1098,52 @@ function TerminalActivityLine({
         ? 'sparkles-outline'
         : 'terminal-outline';
 
+  const textColor =
+    seg.kind === 'error' ? theme.err : seg.kind === 'thought' ? theme.text3 : theme.text2;
+  const textStyle = {
+    color: textColor,
+    fontSize: 12,
+    lineHeight: 17.5,
+  };
+
+  // Collapsed long row: tap anywhere to expand (disable nested link presses while collapsed).
+  if (isLong && !expanded) {
+    return (
+      <Pressable onPress={() => setExpanded(true)} style={styles.termActCompactRow}>
+        <Ionicons name={icon} size={13} color={fg} style={{ marginTop: 2.5 }} />
+        <View style={{ flex: 1 }} pointerEvents="none">
+          <InlineMarkdownText
+            theme={theme}
+            content={seg.text}
+            taskId={taskId}
+            numberOfLines={2}
+            style={textStyle}
+          />
+        </View>
+        <Ionicons name="chevron-down" size={12.5} color={theme.text3} style={{ marginTop: 2.5 }} />
+      </Pressable>
+    );
+  }
+
+  // Short row or expanded long row: keep text selectable without a parent Pressable collapsing it on tap.
   return (
-    <Pressable
-      disabled={!isLong}
-      onPress={() => setExpanded(v => !v)}
-      style={styles.termActCompactRow}
-    >
+    <View style={styles.termActCompactRow}>
       <Ionicons name={icon} size={13} color={fg} style={{ marginTop: 2.5 }} />
       <View style={{ flex: 1 }}>
         <InlineMarkdownText
           theme={theme}
           content={seg.text}
           taskId={taskId}
-          numberOfLines={!expanded && isLong ? 2 : undefined}
-          style={{
-            color: seg.kind === 'error' ? theme.err : seg.kind === 'thought' ? theme.text3 : theme.text2,
-            fontSize: 12,
-            lineHeight: 17.5,
-          }}
-          selectable={expanded}
+          style={textStyle}
+          selectable
         />
       </View>
       {isLong && (
-        <Ionicons
-          name={expanded ? 'chevron-up' : 'chevron-down'}
-          size={12.5}
-          color={theme.text3}
-          style={{ marginTop: 2.5 }}
-        />
+        <Pressable onPress={() => setExpanded(false)} hitSlop={10}>
+          <Ionicons name="chevron-up" size={12.5} color={theme.text3} style={{ marginTop: 2.5 }} />
+        </Pressable>
       )}
-    </Pressable>
+    </View>
   );
 }
 
@@ -1028,14 +1156,14 @@ function TerminalActivityGroup({
   items: ActivitySeg[];
   taskId?: string;
 }) {
-  const [expanded, setExpanded] = useState(items.length <= 3);
-  const collapsible = items.length > 3;
+  const [expanded, setExpanded] = useState(false);
+  const collapsedShown = items.filter((it, idx) => it.kind === 'error' || idx === items.length - 1);
+  const collapsible = items.length > 3 && collapsedShown.length < items.length;
   const isExpanded = !collapsible || expanded;
   const errCount = items.filter(x => x.kind === 'error').length;
-  const shown = isExpanded
-    ? items
-    : items.filter((it, idx) => it.kind === 'error' || idx === items.length - 1);
+  const shown = isExpanded ? items : collapsedShown;
   const hiddenCnt = items.length - shown.length;
+  const rowOcc = new Map<string, number>();
 
   return (
     <View style={[styles.termActGroup, { backgroundColor: theme.sub, borderColor: theme.border }]}>
@@ -1064,77 +1192,207 @@ function TerminalActivityGroup({
       )}
 
       <View style={styles.termActGroupBody}>
-        {shown.map((seg, i) => (
-          <View
-            key={i}
-            style={
-              i > 0
-                ? { borderTopColor: theme.border, borderTopWidth: StyleSheet.hairlineWidth, paddingTop: 6 }
-                : undefined
-            }
-          >
-            <TerminalActivityLine theme={theme} seg={seg} taskId={taskId} />
-          </View>
-        ))}
-      </View>
-    </View>
-  );
-}
-
-function TerminalChecklistCard({
-  theme,
-  title,
-  items,
-}: {
-  theme: ThemePalette;
-  title: string;
-  items: TerminalChecklistItem[];
-}) {
-  const doneCnt = items.filter(x => x.state === 'done').length;
-  const cleanTitle = title.replace(/^\d+\s*\/\s*\d+\s+(?:steps?|tasks?|items?)\s*[·•:\-—]?\s*/i, '').trim() || '执行步骤';
-  return (
-    <View style={[styles.chkCard, { backgroundColor: theme.sub, borderColor: theme.accentBorder }]}>
-      <View style={[styles.chkHead, { borderBottomColor: theme.border }]}>
-        <Ionicons name="list-outline" size={13.5} color={theme.accent} />
-        <Text style={{ flex: 1, color: theme.text1, fontSize: 12, fontWeight: '600' }} numberOfLines={2}>
-          {cleanTitle}
-        </Text>
-        <View style={[styles.chkBadge, { backgroundColor: theme.accentSoft }]}>
-          <Text style={{ color: theme.accent, fontSize: 10.5, fontWeight: '700' }}>
-            {doneCnt}/{items.length}
-          </Text>
-        </View>
-      </View>
-      <View style={styles.chkBody}>
-        {items.map((it, idx) => {
-          const isDone = it.state === 'done';
-          const isActive = it.state === 'active';
+        {shown.map((seg, i) => {
+          const normTxt = seg.text
+            .replace(/\b\d+(?:\.\d+)?(?:ms|[smh])\b/gi, '#t')
+            .replace(/\d+\s*\/\s*\d+/g, '#r')
+            .slice(0, 48);
+          const baseKey = `${seg.kind}:${normTxt}`;
+          const occ = rowOcc.get(baseKey) ?? 0;
+          rowOcc.set(baseKey, occ + 1);
           return (
-            <View key={idx} style={styles.chkRow}>
-              <Ionicons
-                name={isDone ? 'checkmark-circle' : isActive ? 'ellipse' : 'ellipse-outline'}
-                size={isActive ? 11 : 14}
-                color={isDone ? theme.ok : isActive ? theme.accent : theme.text3}
-                style={{ marginTop: isActive ? 4 : 2 }}
-              />
-              <Text
-                style={{
-                  flex: 1,
-                  color: isActive ? theme.text1 : isDone ? theme.text3 : theme.text2,
-                  fontSize: 12.5,
-                  lineHeight: 18,
-                  fontWeight: isActive ? '600' : '400',
-                  textDecorationLine: isDone ? 'line-through' : 'none',
-                }}
-              >
-                {it.text}
-              </Text>
+            <View
+              key={`${baseKey}#${occ}`}
+              style={
+                i > 0
+                  ? { borderTopColor: theme.border, borderTopWidth: StyleSheet.hairlineWidth, paddingTop: 6 }
+                  : undefined
+              }
+            >
+              <TerminalActivityLine theme={theme} seg={seg} taskId={taskId} />
             </View>
           );
         })}
       </View>
     </View>
   );
+}
+
+const MemoTerminalActivityGroup = React.memo(
+  TerminalActivityGroup,
+  (prev, next) => {
+    if (prev.theme !== next.theme || prev.taskId !== next.taskId) return false;
+    if (prev.items.length !== next.items.length) return false;
+    for (let i = 0; i < prev.items.length; i++) {
+      if (prev.items[i].kind !== next.items[i].kind || prev.items[i].text !== next.items[i].text) {
+        return false;
+      }
+    }
+    return true;
+  },
+);
+
+const TerminalChecklistCard = React.memo(
+  function TerminalChecklistCard({
+    theme,
+    title,
+    items,
+  }: {
+    theme: ThemePalette;
+    title: string;
+    items: TerminalChecklistItem[];
+  }) {
+    const doneCnt = items.filter(x => x.state === 'done').length;
+    const cleanTitle = title.replace(/^\d+\s*\/\s*\d+\s+(?:steps?|tasks?|items?)\s*[·•:\-—]?\s*/i, '').trim() || '执行步骤';
+    return (
+      <View style={[styles.chkCard, { backgroundColor: theme.sub, borderColor: theme.accentBorder }]}>
+        <View style={[styles.chkHead, { borderBottomColor: theme.border }]}>
+          <Ionicons name="list-outline" size={13.5} color={theme.accent} />
+          <Text style={{ flex: 1, color: theme.text1, fontSize: 12, fontWeight: '600' }} numberOfLines={2}>
+            {cleanTitle}
+          </Text>
+          <View style={[styles.chkBadge, { backgroundColor: theme.accentSoft }]}>
+            <Text style={{ color: theme.accent, fontSize: 10.5, fontWeight: '700' }}>
+              {doneCnt}/{items.length}
+            </Text>
+          </View>
+        </View>
+        <View style={styles.chkBody}>
+          {items.map((it, idx) => {
+            const isDone = it.state === 'done';
+            const isActive = it.state === 'active';
+            return (
+              <View key={`${idx}_${it.text.slice(0, 32)}`} style={styles.chkRow}>
+                <Ionicons
+                  name={isDone ? 'checkmark-circle' : isActive ? 'ellipse' : 'ellipse-outline'}
+                  size={isActive ? 11 : 14}
+                  color={isDone ? theme.ok : isActive ? theme.accent : theme.text3}
+                  style={{ marginTop: isActive ? 4 : 2 }}
+                />
+                <Text
+                  style={{
+                    flex: 1,
+                    color: isActive ? theme.text1 : isDone ? theme.text3 : theme.text2,
+                    fontSize: 12.5,
+                    lineHeight: 18,
+                    fontWeight: isActive ? '600' : '400',
+                    textDecorationLine: isDone ? 'line-through' : 'none',
+                  }}
+                >
+                  {it.text}
+                </Text>
+              </View>
+            );
+          })}
+        </View>
+      </View>
+    );
+  },
+  (prev, next) => {
+    if (prev.theme !== next.theme || prev.title !== next.title) return false;
+    if (prev.items.length !== next.items.length) return false;
+    for (let i = 0; i < prev.items.length; i++) {
+      if (prev.items[i].state !== next.items[i].state || prev.items[i].text !== next.items[i].text) {
+        return false;
+      }
+    }
+    return true;
+  },
+);
+
+function normalizeVolatileKeyText(raw: string): string {
+  return raw
+    .replace(/\b\d+(?:\.\d+)?(?:ms|[smh])\b/gi, '#t')
+    .replace(/\d+\s*\/\s*\d+/g, '#r')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function getSegmentBodySample(seg: GroupedTerminalItem): string {
+  if (seg.type === 'activity_group') {
+    const first = seg.items[0];
+    return first ? `${first.kind}:${normalizeVolatileKeyText(first.text)}` : 'empty';
+  }
+  if (seg.type === 'checklist') {
+    const firstItem = seg.items[0]?.text || '';
+    return normalizeVolatileKeyText(firstItem || seg.title);
+  }
+  return seg.text;
+}
+
+function isStreamingSegmentMatch(prev: GroupedTerminalItem, next: GroupedTerminalItem): boolean {
+  if (prev.type !== next.type) return false;
+  const a = getSegmentBodySample(prev);
+  const b = getSegmentBodySample(next);
+  if (a === b) return true;
+  if (prev.type === 'activity_group' && next.type === 'activity_group') {
+    const aFirst = prev.items[0] ? normalizeVolatileKeyText(prev.items[0].text) : '';
+    const bFirst = next.items[0] ? normalizeVolatileKeyText(next.items[0].text) : '';
+    if (
+      aFirst &&
+      bFirst &&
+      (aFirst.slice(0, 32) === bFirst.slice(0, 32) ||
+        (aFirst.length >= 4 && aFirst.length <= 24 && bFirst.startsWith(aFirst)))
+    ) {
+      return true;
+    }
+    // Top-eviction inside an activity group: last item of prev still matches an item in next
+    const aLast = prev.items[prev.items.length - 1];
+    if (aLast && next.items.some(it => it.kind === aLast.kind && it.text === aLast.text)) {
+      return true;
+    }
+    return false;
+  }
+  if (prev.type === 'checklist' && next.type === 'checklist') {
+    return a.slice(0, 36) === b.slice(0, 36);
+  }
+  // Growing tail (<48 chars -> longer) or top-evicted suffix overlap
+  const minPrefix = Math.min(24, a.length, b.length);
+  if (minPrefix >= 4 && b.startsWith(a.slice(0, minPrefix))) return true;
+  if (a.length >= 24 && b.length >= 24 && a.endsWith(b.slice(-24))) return true;
+  return false;
+}
+
+function reconcileGroupedSegmentKeys(
+  segments: GroupedTerminalItem[],
+  prevSegs: GroupedTerminalItem[],
+  prevKeys: string[],
+  startSeq: number,
+): { keys: string[]; nextSeq: number } {
+  const used = new Set<string>();
+  const keys: string[] = [];
+  let seq = startSeq;
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    let matchedKey = '';
+    // Check same slot, shifted-by-±1, then forward scan for multi-segment top-eviction bursts
+    const candidates = [i, i + 1, i - 1];
+    for (const ci of candidates) {
+      if (ci >= 0 && ci < prevSegs.length) {
+        const pk = prevKeys[ci];
+        if (pk && !used.has(pk) && isStreamingSegmentMatch(prevSegs[ci], seg)) {
+          matchedKey = pk;
+          break;
+        }
+      }
+    }
+    if (!matchedKey) {
+      for (let ci = i + 2; ci < prevSegs.length; ci++) {
+        const pk = prevKeys[ci];
+        if (pk && !used.has(pk) && isStreamingSegmentMatch(prevSegs[ci], seg)) {
+          matchedKey = pk;
+          break;
+        }
+      }
+    }
+    if (!matchedKey) {
+      const head = getSegmentBodySample(seg).slice(0, 36);
+      matchedKey = `${seg.type}:${head}#${++seq}`;
+    }
+    used.add(matchedKey);
+    keys.push(matchedKey);
+  }
+  return { keys, nextSeq: seq };
 }
 
 function fmtTimeClock(ms?: number): string {
@@ -1160,6 +1418,11 @@ export const AgentTerminalView = React.memo(function AgentTerminalView({
   remoteOwnerOnline = false,
   onRefresh,
   taskId,
+  mode: controlledMode,
+  onModeChange,
+  paused = false,
+  onPausedUpdate,
+  onResumeLive,
 }: {
   theme: ThemePalette;
   text: string;
@@ -1170,20 +1433,121 @@ export const AgentTerminalView = React.memo(function AgentTerminalView({
   remoteOwnerOnline?: boolean;
   onRefresh?: () => void;
   taskId?: string;
+  mode?: 'rich' | 'raw';
+  onModeChange?: (next: 'rich' | 'raw') => void;
+  paused?: boolean;
+  onPausedUpdate?: () => void;
+  onResumeLive?: () => void;
 }) {
-  const [mode, setMode] = useState<'rich' | 'raw'>('rich');
+  const [internalMode, setInternalMode] = useState<'rich' | 'raw'>('rich');
+  const mode = controlledMode ?? internalMode;
+  const setMode = useCallback(
+    (next: 'rich' | 'raw') => {
+      Haptics.selectionAsync().catch(() => {});
+      if (controlledMode === undefined) setInternalMode(next);
+      onModeChange?.(next);
+    },
+    [controlledMode, onModeChange],
+  );
+
+  const [copiedTerm, setCopiedTerm] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const liveScreen = useTaskScreen();
+  const hasLiveMatch = Boolean(
+    taskId && liveScreen.taskId === taskId && liveScreen.updatedAt !== undefined,
+  );
+  const latestText = hasLiveMatch ? liveScreen.text || text : text;
+  const latestUpdatedAt = hasLiveMatch ? liveScreen.updatedAt : lastUpdatedAt;
+
+  // Freeze rendered terminal content while user scrolled up to read history during active streaming,
+  // so 260-line sliding-window eviction never causes scroll drift or remounts mid-read.
+  // Keep frozenSnap === null while live (!freezeActive) so live streaming triggers 0 extra renders.
+  const freezeActive = Boolean(isRunning && paused);
+  const [frozenSnap, setFrozenSnap] = useState<{
+    taskId?: string;
+    text: string;
+    updatedAt?: number;
+  } | null>(null);
+
+  useLayoutEffect(() => {
+    if (!freezeActive) {
+      if (frozenSnap !== null) {
+        setFrozenSnap(null);
+      }
+      return;
+    }
+    if ((!frozenSnap || frozenSnap.taskId !== taskId || !frozenSnap.text) && latestText) {
+      setFrozenSnap({ taskId, text: latestText, updatedAt: latestUpdatedAt });
+    }
+  }, [freezeActive, taskId, latestText, latestUpdatedAt, frozenSnap]);
+
+  const useFrozen = Boolean(freezeActive && frozenSnap && frozenSnap.taskId === taskId && frozenSnap.text);
+  const hasBufferedUpdate = Boolean(useFrozen && frozenSnap && latestText !== frozenSnap.text);
+  useEffect(() => {
+    if (hasBufferedUpdate) {
+      onPausedUpdate?.();
+    }
+  }, [hasBufferedUpdate, latestUpdatedAt, onPausedUpdate]);
+
+  const effectiveText = useFrozen && frozenSnap ? frozenSnap.text : latestText;
+  const effectiveUpdatedAt = useFrozen && frozenSnap ? frozenSnap.updatedAt : latestUpdatedAt;
+
   const clean = useMemo(
-    () => stripAnsi(sliceTerminalTailForParse(text)).trim(),
-    [text],
+    () => stripAnsi(sliceTerminalTailForParse(effectiveText)).trim(),
+    [effectiveText],
   );
   const groupedSegments = useMemo(
-    () => (mode === 'rich' && clean ? groupTerminalSegments(segmentTerminalOutput(clean)) : []),
-    [mode, clean],
+    () =>
+      mode === 'rich' && clean
+        ? groupTerminalSegments(segmentTerminalOutput(clean, { skipCache: isRunning }))
+        : [],
+    [mode, clean, isRunning],
   );
+  const prevSegsRef = useRef<GroupedTerminalItem[]>([]);
+  const prevKeysRef = useRef<string[]>([]);
+  const keySeqRef = useRef(0);
+  const keyTaskIdRef = useRef(taskId);
+  const reconciledKeys = useMemo(() => {
+    const sameTask = keyTaskIdRef.current === taskId;
+    return reconcileGroupedSegmentKeys(
+      groupedSegments,
+      sameTask ? prevSegsRef.current : [],
+      sameTask ? prevKeysRef.current : [],
+      sameTask ? keySeqRef.current : 0,
+    );
+  }, [groupedSegments, taskId]);
+  const segmentKeys = reconciledKeys.keys;
+  useLayoutEffect(() => {
+    keyTaskIdRef.current = taskId;
+    prevSegsRef.current = groupedSegments;
+    prevKeysRef.current = reconciledKeys.keys;
+    keySeqRef.current = reconciledKeys.nextSeq;
+  }, [groupedSegments, reconciledKeys, taskId]);
   const rawLines = useMemo(
     () => (mode === 'raw' && clean ? clean.split('\n').slice(-180) : []),
     [mode, clean],
   );
+
+  const handleCopyTerminal = useCallback(() => {
+    if (!clean) return;
+    Clipboard.setString(redactTerminalSecrets(clean));
+    Haptics.selectionAsync().catch(() => {});
+    setCopiedTerm(true);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopiedTerm(false);
+    }, 1500);
+  }, [clean]);
 
   if (loading && !clean) {
     return (
@@ -1228,7 +1592,7 @@ export const AgentTerminalView = React.memo(function AgentTerminalView({
     );
   }
 
-  const clockStr = fmtTimeClock(lastUpdatedAt);
+  const clockStr = fmtTimeClock(effectiveUpdatedAt);
 
   return (
     <View
@@ -1241,19 +1605,31 @@ export const AgentTerminalView = React.memo(function AgentTerminalView({
       ]}
     >
       <View style={[styles.termBar, { borderBottomColor: theme.border }]}>
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
+        <Pressable
+          disabled={!freezeActive || !onResumeLive}
+          onPress={onResumeLive}
+          style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}
+        >
           {remoteScreenOffline ? (
             <Ionicons
               name={remoteOwnerOnline ? 'link-outline' : 'cloud-offline-outline'}
               size={13}
               color={theme.warn}
             />
+          ) : freezeActive ? (
+            <Ionicons name="pause-circle-outline" size={13.5} color={theme.accent} />
           ) : isRunning ? (
             <View style={[styles.liveDot, { backgroundColor: theme.ok }]} />
           ) : null}
           <Text
             style={{
-              color: remoteScreenOffline ? theme.warn : isRunning ? theme.ok : theme.text3,
+              color: remoteScreenOffline
+                ? theme.warn
+                : freezeActive
+                  ? theme.accent
+                  : isRunning
+                    ? theme.ok
+                    : theme.text3,
               fontSize: 11.5,
               fontWeight: '600',
             }}
@@ -1261,18 +1637,41 @@ export const AgentTerminalView = React.memo(function AgentTerminalView({
           >
             {remoteScreenOffline
               ? `最近同步快照${clockStr ? ` · ${clockStr}` : ''}`
-              : isRunning
-                ? `实时同步${clockStr ? ` · ${clockStr}` : ''}`
-                : clockStr
-                  ? `更新于 ${clockStr}`
-                  : '终端记录'}
+              : freezeActive
+                ? hasBufferedUpdate
+                  ? '已暂停滚屏 · 有新输出'
+                  : '已暂停滚屏 · 查看历史'
+                : isRunning
+                  ? `实时同步${clockStr ? ` · ${clockStr}` : ''}`
+                  : clockStr
+                    ? `更新于 ${clockStr}`
+                    : '终端记录'}
           </Text>
-        </View>
+        </Pressable>
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+          <Pressable
+            accessibilityLabel="复制终端输出"
+            onPress={handleCopyTerminal}
+            style={[
+              styles.termRefreshBtn,
+              { backgroundColor: copiedTerm ? theme.okSoft : theme.sub },
+            ]}
+            hitSlop={6}
+          >
+            <Ionicons
+              name={copiedTerm ? 'checkmark-outline' : 'copy-outline'}
+              size={13}
+              color={copiedTerm ? theme.ok : theme.text2}
+            />
+          </Pressable>
           {onRefresh && (
             <Pressable
               onPress={() => {
                 Haptics.selectionAsync().catch(() => {});
+                if (freezeActive) {
+                  setFrozenSnap(null);
+                  onResumeLive?.();
+                }
                 onRefresh();
               }}
               style={[styles.termRefreshBtn, { backgroundColor: theme.sub }]}
@@ -1305,9 +1704,10 @@ export const AgentTerminalView = React.memo(function AgentTerminalView({
       {mode === 'rich' ? (
         <View style={styles.richTermBody}>
           {groupedSegments.map((seg, idx) => {
+            const segKey = segmentKeys[idx] || String(idx);
             if (seg.type === 'prompt') {
               return (
-                <View key={idx} style={[styles.termPromptBox, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}>
+                <View key={segKey} style={[styles.termPromptBox, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}>
                   <Ionicons name="chevron-forward" size={13} color={theme.accent} style={{ marginTop: 3 }} />
                   <View style={{ flex: 1 }}>
                     <InlineMarkdownText
@@ -1322,15 +1722,15 @@ export const AgentTerminalView = React.memo(function AgentTerminalView({
               );
             }
             if (seg.type === 'activity_group') {
-              return <TerminalActivityGroup key={`${taskId || ''}_${idx}`} theme={theme} items={seg.items} taskId={taskId} />;
+              return <MemoTerminalActivityGroup key={`${taskId || ''}_${segKey}`} theme={theme} items={seg.items} taskId={taskId} />;
             }
             if (seg.type === 'checklist') {
-              return <TerminalChecklistCard key={idx} theme={theme} title={seg.title} items={seg.items} />;
+              return <TerminalChecklistCard key={segKey} theme={theme} title={seg.title} items={seg.items} />;
             }
             if (seg.type === 'diff') {
-              return <DiffCodeView key={idx} theme={theme} diff={seg.text} maxLines={90} />;
+              return <DiffCodeView key={segKey} theme={theme} diff={seg.text} maxLines={90} />;
             }
-            return <MarkdownView key={idx} theme={theme} content={seg.text} compact taskId={taskId} />;
+            return <MarkdownView key={segKey} theme={theme} content={seg.text} compact streaming={isRunning} taskId={taskId} />;
           })}
         </View>
       ) : (
@@ -1342,32 +1742,32 @@ export const AgentTerminalView = React.memo(function AgentTerminalView({
           contentContainerStyle={{ minWidth: '100%' }}
         >
           <View style={styles.termInner}>
-            {rawLines.map((ln, idx) => {
-              const isErr = /\b(error|failed|panic|exception|fatal)\b/i.test(ln);
-              const isOk = /(^|\s)(PASS|✓|✔|SUCCESS|OK)\b/.test(ln);
-              const isPrompt = /^[•●▸>$#❯]\s/.test(ln.trim());
-              return (
-                <Text
-                  key={idx}
-                  style={[
-                    styles.termLine,
-                    {
-                      color: isErr
-                        ? theme.err
-                        : isOk
-                          ? theme.ok
-                          : isPrompt
-                            ? theme.accent
-                            : theme.termText,
+            <Text style={[styles.termLine, { color: theme.termText }]} selectable>
+              {rawLines.map((ln, idx) => {
+                const isErr = /\b(error|failed|panic|exception|fatal)\b/i.test(ln);
+                const isOk = /(?:^|\s)(?:(?:PASS|SUCCESS|OK)\b|[✓✔](?=\s|$))/.test(ln);
+                const isPrompt = /^[•●▸>$#❯]\s/.test(ln.trim());
+                const lineColor = isErr
+                  ? theme.err
+                  : isOk
+                    ? theme.ok
+                    : isPrompt
+                      ? theme.accent
+                      : theme.termText;
+                return (
+                  <Text
+                    key={idx}
+                    style={{
+                      color: lineColor,
                       fontWeight: isPrompt ? '600' : '400',
-                    },
-                  ]}
-                  selectable
-                >
-                  {ln || ' '}
-                </Text>
-              );
-            })}
+                    }}
+                  >
+                    {idx > 0 ? '\n' : ''}
+                    {ln || ' '}
+                  </Text>
+                );
+              })}
+            </Text>
           </View>
         </ScrollView>
       )}
