@@ -97,6 +97,8 @@ type Scheduler struct {
 	dtVoiceLearning        atomic.Bool
 	dtVoiceLastAutoKick    time.Time
 	dtVoiceSkipHistoryScan bool
+	dtKnownSeedMu          sync.Mutex
+	dtKnownSeedAt          time.Time
 	initialSyncDone         atomic.Bool
 	hasPendingTaskSchedules atomic.Bool
 	nextScheduleUnix        atomic.Int64
@@ -6554,6 +6556,11 @@ func (s *Scheduler) PolishDingTalkReply(ctx context.Context, req domain.PolishRe
 	var task *domain.Task
 	if strings.TrimSpace(req.TaskID) != "" {
 		task, _ = s.store.GetTask(ctx, req.TaskID)
+		if task != nil {
+			if live := s.loadLiveScreenBase(ctx, task.ID); live != "" {
+				task.LiveScreen = live
+			}
+		}
 	}
 	if strings.EqualFold(strings.TrimSpace(req.Style), "my_voice") && (req.VoiceProfile == nil || !req.VoiceProfile.Ready) {
 		prof := s.GetDingTalkVoiceProfile(ctx)
@@ -6595,12 +6602,57 @@ func (s *Scheduler) PolishDingTalkReply(ctx context.Context, req domain.PolishRe
 	return res, err
 }
 
-// GetDingTalkReplyContext resolves original DingTalk chat type (group/dm), quote message, sender ID, and group members.
+func (s *Scheduler) seedKnownDingTalkContactsFromStore(_ context.Context) {
+	s.dtKnownSeedMu.Lock()
+	defer s.dtKnownSeedMu.Unlock()
+	if !s.dtKnownSeedAt.IsZero() && time.Since(s.dtKnownSeedAt) < 60*time.Second {
+		return
+	}
+	qCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	tasks, err := s.store.ListTasksLight(qCtx)
+	if err != nil || len(tasks) == 0 {
+		return
+	}
+	known := make([]domain.DingTalkPersonOption, 0, 32)
+	seen := map[string]bool{}
+	for _, t := range tasks {
+		oid := strings.TrimSpace(t.DingTalkSenderID)
+		name := strings.TrimSpace(t.SourceRequester)
+		if oid == "" || name == "" || strings.HasPrefix(oid, "cid") || seen[oid] {
+			continue
+		}
+		seen[oid] = true
+		grp := strings.TrimSpace(t.SourceChannel)
+		if grp == "单聊" || strings.EqualFold(grp, name) {
+			grp = "单聊"
+		}
+		known = append(known, domain.DingTalkPersonOption{
+			OpenDingTalkID: oid,
+			Name:           name,
+			DisplayName:    name,
+			GroupName:      grp,
+		})
+	}
+	if len(known) > 0 {
+		sources.SeedKnownDingTalkPeople(known)
+	}
+	s.dtKnownSeedAt = time.Now()
+}
+
+// GetDingTalkReplyContext resolves original DingTalk chat type (group/dm), quote message, sender ID, group members,
+// and smart target/draft recommendations from the agent's latest output.
 func (s *Scheduler) GetDingTalkReplyContext(ctx context.Context, taskID string) (domain.DingTalkReplyContext, error) {
 	cfg, _ := s.store.LoadSettings(ctx)
+	s.seedKnownDingTalkContactsFromStore(ctx)
 	var task *domain.Task
 	if strings.TrimSpace(taskID) != "" {
 		task, _ = s.store.GetTask(ctx, taskID)
+		if task != nil {
+			if live := s.loadLiveScreenBase(ctx, task.ID); live != "" {
+				task.LiveScreen = live
+			}
+		}
 	}
 	return sources.ResolveDingTalkReplyContext(ctx, cfg, task)
 }
@@ -6608,6 +6660,7 @@ func (s *Scheduler) GetDingTalkReplyContext(ctx context.Context, taskID string) 
 // ListDingTalkDirectory returns selectable DingTalk groups and colleagues (cached for instant modal UX).
 func (s *Scheduler) ListDingTalkDirectory(ctx context.Context, refresh bool) (domain.DingTalkDirectory, error) {
 	cfg, _ := s.store.LoadSettings(ctx)
+	s.seedKnownDingTalkContactsFromStore(ctx)
 	return sources.ListDingTalkDirectory(ctx, cfg, refresh)
 }
 

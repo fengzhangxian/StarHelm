@@ -5363,7 +5363,80 @@ body.is-modal-resizing * {
 .dt-reply-modal-box .modal-body > * { flex-shrink: 0; }
 .dt-reply-body-field { display: flex; flex-direction: column; flex: 1 1 220px; min-height: 200px; }
 .dt-reply-body-field textarea { flex: 1 1 auto; min-height: 180px; resize: none; }
+.dt-body-hd-l { display: inline-flex; align-items: center; gap: 7px; }
 .dt-body-hd-r { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.dt-char-count { font-size: 11px; font-weight: 500; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.dt-char-count.is-long { color: var(--warn); }
+.dt-smart-bar {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  font-size: 11.5px;
+  color: var(--accent-text, var(--accent));
+}
+.dt-smart-bar-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dt-target-hint {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 2px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--accent-text, var(--accent));
+}
+.dt-polish-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.dt-polish-prompt {
+  height: 28px;
+  font-size: 12px;
+  flex: 1 1 180px;
+  min-width: 0;
+}
+.dt-polish-engine-sel {
+  height: 28px;
+  font-size: 11.5px;
+  flex: 0 1 148px;
+  min-width: 116px;
+}
+.dt-preview-mentions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 8px;
+  padding-bottom: 7px;
+  border-bottom: 1px dashed var(--line);
+}
+.dt-preview-mention-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 99px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent-text, var(--accent));
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+}
+.dt-preview-mention-tag.is-all {
+  color: var(--warn);
+  background: rgba(var(--warn-rgb, 245, 158, 11), 0.12);
+  border-color: rgba(var(--warn-rgb, 245, 158, 11), 0.34);
+}
 .dt-reply-mode-seg button { height: 22px; padding: 0 9px; font-size: 11px; }
 .dt-reply-preview {
   flex: 1 1 auto;
@@ -5466,7 +5539,7 @@ body.is-modal-resizing * {
 .modal-split-body .modal-col-main { flex: 1 1 auto; }
 .modal-split-body .modal-side-hd { display: none; }
 .modal-split-body.is-dtreply-split .modal-col-top { order: -2; }
-.modal-split-body.is-dtreply-split .modal-col-side { order: -1; }
+.modal-split-body.is-dtreply-split .modal-col-side { order: 0; }
 .pf-note-sec { display: flex; flex-direction: column; gap: 6px; flex: 1 1 auto; min-height: 0; }
 .pf-note-wrap { display: flex; flex-direction: column; flex: 1 1 auto; }
 .pf-note-wrap textarea { flex: 1; }
@@ -7179,9 +7252,17 @@ input.live-param-ctl.sh-combo-inp {
   padding: 7px 10px; border-radius: 7px; border: 1px solid var(--line);
   border-left: 3px solid var(--accent); background: var(--surf-sub);
 }
+.dt-quote-top {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
 .dt-quote-toggle {
   display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 600;
   color: var(--text-2); cursor: pointer; -webkit-user-select: none; user-select: none;
+}
+.dt-quote-plain-hint {
+  display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 99px;
+  font-size: 10.5px; color: var(--text-3); background: var(--hover-rgba); border: 1px solid var(--line);
+  white-space: nowrap; flex-shrink: 0;
 }
 .dt-quote-preview {
   font-size: 11.8px; color: var(--text-2); line-height: 1.5;

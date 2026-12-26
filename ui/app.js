@@ -4039,9 +4039,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     clearTimeout(persistDraftsTimer);
     persistDraftsTimer = setTimeout(persistDraftsNow, 260);
   }
-  window.addEventListener('beforeunload', () => { try { saveDrafts(); persistDraftsNow(); } catch {} });
-  window.addEventListener('pagehide', () => { try { saveDrafts(); persistDraftsNow(); } catch {} });
-  document.addEventListener('visibilitychange', () => { if (document.hidden) { try { saveDrafts(); persistDraftsNow(); } catch {} } });
+  window.addEventListener('beforeunload', () => { try { saveDrafts(); persistDraftsNow(); if (dtDraftPersistTimer) persistDtReplyDraftsToSession(); } catch {} });
+  window.addEventListener('pagehide', () => { try { saveDrafts(); persistDraftsNow(); if (dtDraftPersistTimer) persistDtReplyDraftsToSession(); } catch {} });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) { try { saveDrafts(); persistDraftsNow(); if (dtDraftPersistTimer) persistDtReplyDraftsToSession(); } catch {} } });
 
   function captureFocusState() {
     const el = document.activeElement;
@@ -15585,7 +15585,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const safePreview = esc(safeImgSrc(it.previewUrl || ''));
       const safeName = esc(it.name || '未命名文件');
       const localPath = String(it.localPath || '').trim();
-      const isLocImg = Boolean(!safePreview && localPath && (it.isImage || isTermImageFile(localPath, it.mimeType)));
+      const isLocImg = Boolean(!safePreview && localPath && (it.isImage === true || (it.isImage !== false && isTermImageFile(localPath, it.mimeType))));
       if (safePreview) {
         return `
       <div class="staged-chip is-img" draggable="true" data-staged-scope="${safeScope}" data-staged-idx="${idx}" title="${safeName}（点击缩略图放大预览${canSort ? ' · 拖拽可调整顺序' : ''}）">
@@ -25563,12 +25563,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             toast(relMsg || batchMsg || (statusName && syncRemote ? `已流转至「${statusName}」并完结任务` : '任务已完结'));
           }
           if (openDtAfter && t) {
-            await openDingTalkReplyModal(tid);
-            if (noteVal.trim() && ui.dtReplyTaskId === tid && $('#dingTalkReplyModal')?.classList.contains('open') && $('#dtReplyText')) {
-              $('#dtReplyText').value = formatDingTalkPlainDraft(noteVal.trim());
-              saveDtReplyDraftState();
-              setDtReplyBodyMode('preview');
-            }
+            const customDraft = noteVal.trim() ? formatDingTalkPlainDraft(noteVal.trim()) : '';
+            await openDingTalkReplyModal(tid, customDraft ? { initialDraft: customDraft, lockDraft: true, bodyMode: 'preview' } : {});
           }
         } catch (err) {
           toast('操作失败：' + (err?.message || err), 'warn');
@@ -25844,32 +25840,57 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const dtModeBtn = e.target.closest('[data-dt-mode]');
     if (dtModeBtn) {
       const nextMode = dtModeBtn.dataset.dtMode;
-      if (nextMode !== ui.dtReplyMode) {
-        ui.dtReplyMode = nextMode;
-        const t = (ui.snap.tasks || []).find(x => x.id === ui.dtReplyTaskId);
-        const ctx = ui.dtReplyCtx;
-        if (nextMode === 'dm') {
-          if (ctx?.sourceMode === 'dm') {
-            $('#dtTargetInput').value = ctx.targetName || t?.sourceRequester || '';
-            ui.dtReplyTargetId = ctx.targetId || ctx.refSenderId || '';
-          } else {
-            const reqName = ctx?.refSenderName || t?.sourceRequester || '';
-            $('#dtTargetInput').value = reqName;
-            ui.dtReplyTargetId = ctx?.refSenderId || findDtPersonIdByName(reqName) || '';
+      if (nextMode === ui.dtReplyMode) return;
+      ui.dtReplyMode = nextMode;
+      ui.dtMemberSeq++;
+      const t = (ui.snap.tasks || []).find(x => x.id === ui.dtReplyTaskId);
+      const ctx = ui.dtReplyCtx;
+      if (nextMode === 'dm') {
+        ui.dtReplyMentions = [];
+        ui.dtReplyAtAll = false;
+        if (ctx?.targetMode === 'dm' && (ctx.targetName || ctx.targetId)) {
+          $('#dtTargetInput').value = ctx.targetName || '';
+          ui.dtReplyTargetId = ctx.targetId || findDtPersonIdByName(ctx.targetName) || '';
+        } else if (ctx?.sourceMode === 'dm') {
+          const dmName = ctx.refSenderName || t?.sourceRequester || '';
+          $('#dtTargetInput').value = dmName;
+          ui.dtReplyTargetId = ctx.refSenderId || findDtPersonIdByName(dmName) || '';
+        } else {
+          const firstMention = (ctx?.defaultMentions && ctx.defaultMentions[0]) || ctx?.defaultMention || null;
+          const reqName = firstMention?.name || ctx?.refSenderName || t?.sourceRequester || '';
+          $('#dtTargetInput').value = reqName;
+          ui.dtReplyTargetId = firstMention?.openDingTalkId || ctx?.refSenderId || findDtPersonIdByName(reqName) || '';
+        }
+        ui.dtReplyGroupMembers = [];
+      } else {
+        if (ctx?.targetMode === 'group' && (ctx.targetName || ctx.targetId)) {
+          $('#dtTargetInput').value = ctx.targetName || t?.sourceChannel || '';
+          ui.dtReplyTargetId = ctx.targetId || findDtGroupIdByName($('#dtTargetInput').value) || (ctx.sourceMode === 'group' && ctx.canQuote ? ctx.refConvId : '') || '';
+          ui.dtReplyGroupMembers = Array.isArray(ctx.groupMembers) ? ctx.groupMembers : [];
+          if (!ui.dtReplyMentions.length) {
+            const defList = Array.isArray(ctx.defaultMentions) && ctx.defaultMentions.length
+              ? ctx.defaultMentions
+              : (ctx.defaultMention?.openDingTalkId ? [ctx.defaultMention] : []);
+            ui.dtReplyMentions = defList.map(m => ({ ...m }));
+          }
+        } else if (ctx?.sourceMode === 'group') {
+          const grpById = ctx.refConvId ? (ui.dtDir?.groups || []).find(g => g.id === ctx.refConvId) : null;
+          const grpName = grpById?.name || t?.sourceChannel || '';
+          $('#dtTargetInput').value = grpName;
+          ui.dtReplyTargetId = ctx.refConvId || findDtGroupIdByName(grpName) || '';
+          ui.dtReplyGroupMembers = Array.isArray(ctx.groupMembers) ? ctx.groupMembers : [];
+          if (!ui.dtReplyMentions.length) {
+            const defList = Array.isArray(ctx.defaultMentions) && ctx.defaultMentions.length
+              ? ctx.defaultMentions
+              : (ctx.defaultMention?.openDingTalkId ? [ctx.defaultMention] : []);
+            ui.dtReplyMentions = defList.map(m => ({ ...m }));
           }
         } else {
-          if (ctx?.sourceMode === 'group') {
-            $('#dtTargetInput').value = ctx.targetName || t?.sourceChannel || '';
-            ui.dtReplyTargetId = ctx.targetId || ctx.refConvId || '';
-            if (ctx.groupMembers?.length) ui.dtReplyGroupMembers = ctx.groupMembers;
-            if (!ui.dtReplyMentions.length && ctx.defaultMention?.openDingTalkId) {
-              ui.dtReplyMentions = [{ ...ctx.defaultMention }];
-            }
-          } else {
-            $('#dtTargetInput').value = '';
-            ui.dtReplyTargetId = '';
-            ui.dtReplyGroupMembers = [];
-          }
+          $('#dtTargetInput').value = '';
+          ui.dtReplyTargetId = '';
+          ui.dtReplyMentions = [];
+          ui.dtReplyAtAll = false;
+          ui.dtReplyGroupMembers = [];
         }
       }
       renderDtReplyControls();
@@ -25927,6 +25948,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     if (id === 'btnDtPolish') { runDingTalkPolish(); return; }
     if (id === 'btnDtUseOrig') { switchDtReplyVersion('original'); return; }
+    if (id === 'btnDtUseLatestDraft') { applyLatestDtSuggestedDraft(); return; }
     const dtBodyModeBtn = e.target.closest('[data-dt-body-mode]');
     if (dtBodyModeBtn) { setDtReplyBodyMode(dtBodyModeBtn.dataset.dtBodyMode, true); return; }
     if (id === 'btnDtPickFiles') { $('#dtFilePicker')?.click(); return; }
@@ -25980,16 +26002,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (pickGrp) {
       const gid = pickGrp.dataset.pickDtGroup || '';
       const gname = pickGrp.dataset.pickDtName || gid;
+      const prevId = ui.dtReplyTargetId || '';
+      const prevName = ($('#dtTargetInput')?.value || '').trim();
+      const switchedGroup = (gid && prevId && gid !== prevId) || (!prevId && prevName && gname !== prevName) || (gid && !prevId && prevName && gname !== prevName);
       $('#dtTargetInput').value = gname;
       ui.dtReplyTargetId = gid;
-      $('#dtGroupResults').style.display = 'none';
-      // Clear mentions from another group unless switching back to original group
-      if (gid && ui.dtReplyCtx?.refConvId && gid !== ui.dtReplyCtx.refConvId) {
+      hideDtTargetPicker();
+      if (switchedGroup) {
         ui.dtReplyMentions = [];
+        ui.dtReplyAtAll = false;
+        ui.dtReplyGroupMembers = [];
       }
       renderDtReplyControls();
       loadDtGroupMembers(gid, gname);
-      saveDtReplyDraftState({ touchedTarget: true });
+      saveDtReplyDraftState({ touchedTarget: true, touchedMentions: switchedGroup });
+      renderDtReplyMeta();
       return;
     }
     const pickPerson = e.target.closest('[data-pick-dt-person]');
@@ -25998,9 +26025,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const pname = pickPerson.dataset.pickDtPname || oid;
       $('#dtTargetInput').value = pname;
       ui.dtReplyTargetId = oid;
-      $('#dtGroupResults').style.display = 'none';
+      hideDtTargetPicker();
       renderDtReplyControls();
       saveDtReplyDraftState({ touchedTarget: true });
+      renderDtReplyMeta();
       return;
     }
     if (id === 'btnDtAtAll') {
@@ -26070,7 +26098,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (!content && !dtFiles.length) { toast('请先输入回复正文，或拖入图片/文件'); return; }
       const canQuoteNow = canQuoteCurrentDtTarget();
       const quoteOn = Boolean(canQuoteNow && $('#dtQuoteToggle')?.checked);
-      if (!target && !ui.dtReplyTargetId && !quoteOn) {
+      const needsTarget = Boolean(ui.dwsStatus?.ready || dtFiles.length > 0);
+      if (needsTarget && !target && !ui.dtReplyTargetId && !quoteOn) {
         toast(ui.dtReplyMode === 'dm' ? '请先选择或输入单聊人员' : '请先选择或输入目标群聊');
         $('#dtTargetInput')?.focus();
         return;
@@ -26084,7 +26113,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           path: it.localPath || '',
           mimeType: it.mimeType || '',
           sizeBytes: Number(it.size || 0),
-          isImage: Boolean(it.isImage || String(it.mimeType || '').startsWith('image/') || isTermImageFile(it.localPath || it.name, it.mimeType)),
+          isImage: isDingTalkRasterImage(it.localPath || it.name, it.mimeType),
           dataBase64: it.localPath ? '' : (it.dataBase64 || ''),
         }));
         const res = await callBackend('sendDingTalkReply', {
@@ -30231,7 +30260,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
     } catch {}
   }
+  let dtDraftPersistTimer = 0;
   function persistDtReplyDraftsToSession() {
+    if (dtDraftPersistTimer) {
+      clearTimeout(dtDraftPersistTimer);
+      dtDraftPersistTimer = 0;
+    }
     try {
       const entries = Object.entries(ui.dtReplyDrafts || {});
       if (entries.length > 30) {
@@ -30240,6 +30274,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
       sessionStorage.setItem(DT_DRAFT_STORAGE_KEY, JSON.stringify(ui.dtReplyDrafts || {}));
     } catch {}
+  }
+  function schedulePersistDtReplyDrafts() {
+    if (dtDraftPersistTimer) clearTimeout(dtDraftPersistTimer);
+    dtDraftPersistTimer = setTimeout(() => {
+      dtDraftPersistTimer = 0;
+      persistDtReplyDraftsToSession();
+    }, 250);
   }
   function renderDtVersionBar() {
     const bar = $('#dtVersionBar');
@@ -30253,6 +30294,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const polOn = !origOn && (d.activeVersion === 'polished' || cur === d.polishedText);
     $('#btnDtUseOrig')?.classList.toggle('is-on', origOn);
     $('#btnDtUsePolished')?.classList.toggle('is-on', polOn);
+  }
+  function isDingTalkRasterImage(pathOrName, mimeType) {
+    const mime = String(mimeType || '').trim().toLowerCase();
+    const low = String(pathOrName || '').trim().toLowerCase();
+    if (mime === 'image/svg+xml' || /\.svg$/i.test(low)) return false;
+    if (mime.startsWith('image/')) return true;
+    return /\.(png|jpe?g|webp|gif|bmp)$/i.test(low);
   }
   function saveDtReplyDraftState(opts = {}) {
     loadDtReplyDraftsFromSession();
@@ -30273,6 +30321,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       mentions: Array.isArray(ui.dtReplyMentions) ? ui.dtReplyMentions.map(m => ({ ...m })) : [],
       atAll: Boolean(ui.dtReplyAtAll),
       aiTag: $('#dtAiTag') ? Boolean($('#dtAiTag').checked) : Boolean(prev.aiTag),
+      userEditedText: opts.editedText !== undefined ? Boolean(opts.editedText) : Boolean(prev.userEditedText),
+      draftRevision: opts.draftRevision !== undefined ? String(opts.draftRevision || '') : (prev.draftRevision || ''),
       userTouchedTarget: Boolean(prev.userTouchedTarget || opts.touchedTarget),
       userTouchedMentions: Boolean(prev.userTouchedMentions || opts.touchedMentions),
       userTouchedQuote: Boolean(prev.userTouchedQuote || opts.touchedQuote),
@@ -30288,8 +30338,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       next.activeVersion = 'original';
     }
     ui.dtReplyDrafts[key] = next;
-    persistDtReplyDraftsToSession();
+    if (opts.debounce) schedulePersistDtReplyDrafts();
+    else persistDtReplyDraftsToSession();
     renderDtVersionBar();
+    renderDtReplyMeta();
     syncDtSendBtnState();
   }
   function getDtStagedList(taskId) {
@@ -30327,7 +30379,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (existing.has(fp.toLowerCase())) continue;
       existing.add(fp.toLowerCase());
       const name = fp.replace(/\\/g, '/').split('/').pop() || 'file';
-      const isImg = isTermImageFile(fp, '');
+      const isImg = isDingTalkRasterImage(fp, '');
       list.push({ name, mimeType: isImg ? 'image/*' : 'application/octet-stream', localPath: fp, isImage: isImg });
       added++;
     }
@@ -30336,14 +30388,107 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       toast(`已添加 ${added} 个文件/图片到钉钉回复`);
     }
   }
+  function dtTextHasMarkdown(raw) {
+    const s = String(raw || '');
+    return /`|(?:\*\*|__).+?(?:\*\*|__)|^\s*#{1,6}\s|^\s*[-*+]\s|^\s*>\s|\[[^\]]+\]\([^)]+\)/m.test(s);
+  }
+  function renderDtReplyMeta() {
+    const val = ($('#dtReplyText')?.value || '');
+    const trimmed = val.trim();
+    const charEl = $('#dtCharCount');
+    if (charEl) {
+      const n = Array.from(trimmed).length;
+      charEl.textContent = n > 0 ? `${n} 字` : '';
+      charEl.classList.toggle('is-long', n > 1200);
+    }
+    const ctx = ui.dtReplyCtx;
+    const saved = ui.dtReplyDrafts[dtDraftKey(ui.dtReplyTaskId)];
+    const hintEl = $('#dtTargetHint');
+    if (hintEl) {
+      const targetVal = ($('#dtTargetInput')?.value || '').trim();
+      const showReason = Boolean(ctx?.targetReason && !saved?.userTouchedTarget && targetVal);
+      hintEl.style.display = showReason ? 'flex' : 'none';
+      if (showReason) {
+        hintEl.textContent = `✦ ${ctx.targetReason}`;
+      }
+    }
+    const bar = $('#dtSmartDraftBar');
+    const barText = $('#dtSmartDraftText');
+    const refreshBtn = $('#btnDtUseLatestDraft');
+    if (bar && barText && refreshBtn) {
+      const suggested = String(ctx?.suggestedDraft || '').trim();
+      const note = String(ctx?.draftSourceNote || '').trim();
+      const differs = Boolean(suggested && suggested !== trimmed);
+      const showBar = Boolean(note || differs);
+      bar.style.display = showBar ? 'flex' : 'none';
+      if (showBar) {
+        barText.textContent = differs
+          ? (note ? `✦ ${note}（当前正文已修改）` : '✦ 检测到智能体最新一轮回复草稿')
+          : `✦ ${note}`;
+        refreshBtn.style.display = differs ? 'inline-flex' : 'none';
+      }
+    }
+    const quotePlain = $('#dtQuotePlainHint');
+    if (quotePlain) {
+      const quoteOn = Boolean(canQuoteCurrentDtTarget() && $('#dtQuoteToggle')?.checked);
+      const hasExtraMention = ui.dtReplyMode === 'group' && (ui.dtReplyMentions || []).some(m => m.openDingTalkId && m.openDingTalkId !== ui.dtReplyCtx?.refSenderId);
+      const quoteUsesPlain = quoteOn && !(ui.dtReplyMode === 'group' && (ui.dtReplyAtAll || hasExtraMention));
+      quotePlain.style.display = (quoteUsesPlain && dtTextHasMarkdown(trimmed)) ? 'inline-flex' : 'none';
+    }
+  }
+  function applyLatestDtSuggestedDraft() {
+    const suggested = String(ui.dtReplyCtx?.suggestedDraft || '').trim();
+    if (!suggested) return;
+    const key = dtDraftKey(ui.dtReplyTaskId);
+    const d = ui.dtReplyDrafts[key] || {};
+    d.originalText = suggested;
+    d.polishedText = '';
+    d.polishedEngine = '';
+    d.currentText = suggested;
+    d.activeVersion = 'original';
+    d.userEditedText = false;
+    d.draftRevision = ui.dtReplyCtx?.draftRevision || '';
+    d.updatedAt = Date.now();
+    ui.dtReplyDrafts[key] = d;
+    persistDtReplyDraftsToSession();
+    if ($('#dtReplyText')) {
+      $('#dtReplyText').value = suggested;
+      $('#dtReplyText').scrollTop = 0;
+    }
+    if ($('#dtPolishEngine') && !ui.dtPolishInFlight[key]) {
+      $('#dtPolishEngine').textContent = '';
+    }
+    renderDtVersionBar();
+    renderDtReplyPreview();
+    renderDtReplyMeta();
+    syncDtSendBtnState();
+    toast('已重新填入智能体最新回复内容');
+  }
   function renderDtReplyPreview() {
     const prev = $('#dtReplyPreview');
     if (!prev) return;
     const val = ($('#dtReplyText')?.value || '');
+    const mentionSig = ui.dtReplyMode === 'group'
+      ? `${ui.dtReplyAtAll ? '1' : '0'}:${(ui.dtReplyMentions || []).map(m => `${m.openDingTalkId || ''}=${m.name || ''}`).join(',')}`
+      : '';
+    const previewSig = `${ui.dtReplyTaskId || ''}\x00${mentionSig}\x00${val}`;
+    if (prev.dataset.previewSig === previewSig) return;
+    prev.dataset.previewSig = previewSig;
+    const mentionTags = [];
+    if (ui.dtReplyMode === 'group') {
+      if (ui.dtReplyAtAll) mentionTags.push('<span class="dt-preview-mention-tag is-all">@所有人</span>');
+      for (const m of (ui.dtReplyMentions || [])) {
+        mentionTags.push(`<span class="dt-preview-mention-tag">@${esc(m.name || m.openDingTalkId)}</span>`);
+      }
+    }
+    const mentionBarHtml = mentionTags.length ? `<div class="dt-preview-mentions">${mentionTags.join('')}</div>` : '';
     if (val.trim()) {
       prev.classList.remove('is-empty');
-      prev.innerHTML = renderMarkdown(val, ui.dtReplyTaskId);
+      prev.innerHTML = mentionBarHtml + renderMarkdown(val, ui.dtReplyTaskId);
       hydrateInlineImages(prev);
+    } else if (mentionBarHtml) {
+      prev.classList.remove('is-empty');
+      prev.innerHTML = mentionBarHtml + '<span class="auto-prompt-empty-hint">暂无回复内容，双击此处或点击右上角「编辑」输入…</span>';
     } else {
       prev.classList.add('is-empty');
       prev.innerHTML = '<span class="auto-prompt-empty-hint">暂无回复内容，双击此处或点击右上角「编辑」输入…</span>';
@@ -30383,7 +30528,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       copyBtn.title = hasText ? '复制回复正文到剪贴板' : '请先输入或润色回复正文';
     }
     if (!btn || ui.dtSending) return;
-    const hasTarget = Boolean(($('#dtTargetInput')?.value || '').trim() || ui.dtReplyTargetId);
+    const quoteReady = Boolean(canQuoteCurrentDtTarget() && $('#dtQuoteToggle')?.checked);
+    const hasTarget = Boolean(($('#dtTargetInput')?.value || '').trim() || ui.dtReplyTargetId || quoteReady);
     const needsTarget = Boolean(ui.dwsStatus?.ready || fileCount > 0);
     btn.disabled = !hasPayload || (needsTarget && !hasTarget);
     if (ui.dwsStatus?.ready) {
@@ -30415,6 +30561,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     persistDtReplyDraftsToSession();
     renderDtVersionBar();
     if (ui.dtReplyBodyMode === 'preview') renderDtReplyPreview();
+    renderDtReplyMeta();
     syncDtSendBtnState();
     if (ui.dtReplyBodyMode === 'edit') $('#dtReplyText')?.focus();
   }
@@ -30467,19 +30614,44 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return '';
   }
 
+  function findDtGroupIdByName(rawName) {
+    const q = String(rawName || '').trim().toLowerCase();
+    if (!q) return '';
+    for (const g of (ui.dtDir?.groups || [])) {
+      if (!g?.id) continue;
+      if (String(g.name || '').trim().toLowerCase() === q) return g.id;
+    }
+    return '';
+  }
+
+  function hideDtTargetPicker() {
+    const box = $('#dtGroupResults');
+    if (box) box.style.display = 'none';
+  }
+
+  function hideDtMentionPicker() {
+    const box = $('#dtMentionPicker');
+    if (box) box.style.display = 'none';
+  }
+
   function canQuoteCurrentDtTarget() {
     const ctx = ui.dtReplyCtx;
-    if (!ctx || !ctx.canQuote || !ctx.refMsgId) return false;
+    if (!ctx || !ctx.refMsgId || (ctx.sourceMode !== 'group' && ctx.sourceMode !== 'dm')) return false;
     if (ctx.sourceMode !== ui.dtReplyMode) return false;
     const curVal = ($('#dtTargetInput')?.value || '').trim();
+    if (!curVal && !ui.dtReplyTargetId) return false;
     if (ui.dtReplyMode === 'group') {
       if (ui.dtReplyTargetId && ctx.refConvId) return ui.dtReplyTargetId === ctx.refConvId;
-      if (curVal && ctx.targetName) return curVal === ctx.targetName;
-      return true;
+      const ctxIsOrigGrp = ctx.targetMode === 'group' && (ctx.canQuote || (ctx.targetId && ctx.refConvId && ctx.targetId === ctx.refConvId));
+      const origGrp = (ctxIsOrigGrp ? ctx.targetName : '') || getTaskById(ui.dtReplyTaskId)?.sourceChannel || '';
+      if (curVal && origGrp) return curVal === origGrp;
+      return Boolean(ui.dtReplyTargetId && ui.dtReplyTargetId === ctx.refConvId);
     }
     if (ui.dtReplyTargetId && ctx.refSenderId) return ui.dtReplyTargetId === ctx.refSenderId;
-    if (curVal && ctx.targetName) return curVal === ctx.targetName;
-    return true;
+    const ctxIsOrigDm = ctx.targetMode === 'dm' && (ctx.canQuote || (ctx.targetId && ctx.refSenderId && ctx.targetId === ctx.refSenderId));
+    const origDm = ctx.refSenderName || (ctxIsOrigDm ? ctx.targetName : '') || getTaskById(ui.dtReplyTaskId)?.sourceRequester || '';
+    if (curVal && origDm) return curVal === origDm;
+    return Boolean(ui.dtReplyTargetId && ui.dtReplyTargetId === ctx.refSenderId);
   }
 
   function renderDtReplyControls() {
@@ -30522,8 +30694,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         const txt = ctx.refText || '将自动引用该待办对应的原钉钉消息';
         const prev = $('#dtQuotePreview');
         if (prev) {
-          prev.innerHTML = `${who}${renderMarkdown(txt, ui.dtReplyTaskId)}`;
-          hydrateInlineImages(prev);
+          const qSig = `${ui.dtReplyTaskId || ''}\x00${ctx.refMsgId || ''}\x00${ctx.refSenderName || ''}\x00${txt}`;
+          if (prev.dataset.quoteSig !== qSig) {
+            prev.dataset.quoteSig = qSig;
+            prev.innerHTML = `${who}${renderMarkdown(txt, ui.dtReplyTaskId)}`;
+            hydrateInlineImages(prev);
+          }
         }
       }
     }
@@ -30549,6 +30725,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
     }
     renderDtMyVoiceBar();
+    renderDtReplyMeta();
+    if (ui.dtReplyBodyMode === 'preview') renderDtReplyPreview();
   }
 
   function buildSettingsDtVoiceCardInnerHtml() {
@@ -30621,33 +30799,105 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }
 
   function formatDingTalkPlainDraft(raw) {
-    let text = String(raw || '').replace(/\r\n/g, '\n').trim();
+    const cleanBase = s =>
+      String(s || '')
+        .replace(/\r\n/g, '\n')
+        .replace(/\n*How's the CLI experience so far\?[\s\S]*$/i, '')
+        .replace(/```mermaid[\s\S]*?```/gi, '')
+        .replace(/【任务回写约束[^】]*】[^\n]*/g, '')
+        .replace(/^[^\n]*按硬禁写约束[^\n]*$/gm, '')
+        .replace(/^#{0,6}\s*建议评论草稿[^\n]*$/gm, '')
+        .replace(/\[([^\]]+)\]\((?:<file:\/\/\/[^>\n]+>|file:\/\/\/[^)\s]+)\)/gi, '$1')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+
+    let text = cleanBase(raw);
     if (!text) return '';
-    // If agent summary includes a dedicated ready-to-send DingTalk notice section, extract its clean body directly!
-    const noticeMatch = text.match(/(?:^|\n)#{1,6}\s*[^\n]*(?:可直接发(?:群|钉钉)|钉钉回复|群内回复|复测通知|群通知)[^\n]*\n+([\s\S]+)$/);
-    if (noticeMatch && noticeMatch[1].trim().length >= 12) {
-      text = noticeMatch[1].trim();
+    const linesAll = text.split('\n');
+    const headerKw = /(?:可直接(?:复制)?(?:发群|发钉钉|发给|发送|回复)|建议(?:钉钉)?回复|钉钉回复(?:草稿|正文)?|群内回复|群里回复|私聊回复|单聊回复|沟通草稿|复测通知|群通知|直接发给)/;
+    const inlineRe = /^(?:[-*•]\s+)?(?:\*\*)?(?:可直接(?:复制)?(?:发群里?|发钉钉|发给[^\n：:]{1,24}|发送|回复)|建议(?:钉钉)?回复|钉钉回复(?:草稿|正文)?|群内回复|私聊回复|单聊回复|沟通草稿)(?:\*\*)?[：:]\s*(\S.*)$/;
+    const isQuote = ln => {
+      const tr = ln.trim();
+      if (tr === '>' || tr === '│') return { ok: true, inner: '' };
+      if (tr.startsWith('>')) return { ok: true, inner: tr.slice(1).replace(/^ /, '') };
+      if (tr.startsWith('│') && !tr.slice(1).includes('│')) return { ok: true, inner: tr.slice(1).replace(/^[ \t]+/, '') };
+      return { ok: false, inner: '' };
+    };
+    const nonReplyHeadRe = /(?:收到.*回复|拍板标准|下一步|后续(?:安排|建议|计划)|风险|回滚|验证结果|变更说明|改动清单|排查过程)/;
+    const isSectionStop = tr =>
+      /^#{1,6}\s+\S/.test(tr) ||
+      /^[-*_─━═]{3,}$/.test(tr) ||
+      (/^\*\*[^*\n]{2,64}\*\*[：:]?$/.test(tr) && (nonReplyHeadRe.test(tr) || !/[：:]$/.test(tr.replace(/\*+$/g, '').trim())));
+
+    let best = '';
+    let inFence = false;
+    for (let i = 0; i < linesAll.length; i++) {
+      const tr = linesAll[i].trim();
+      if (/^\s*```/.test(tr)) { inFence = !inFence; continue; }
+      if (inFence || !tr) continue;
+      const mIn = tr.match(inlineRe);
+      if (mIn) {
+        const buf = [mIn[1].trim()];
+        let endIdx = i;
+        for (let j = i + 1; j < linesAll.length; j++) {
+          const tj = linesAll[j].trim();
+          if (!tj || isSectionStop(tj)) break;
+          buf.push(linesAll[j].trimEnd());
+          endIdx = j;
+        }
+        const cand = cleanBase(buf.join('\n'));
+        if (cand.length >= 8) { best = cand; i = endIdx; }
+        continue;
+      }
+      const isPlainHdr = tr.length <= 48 && !/^[>│\-•*]/.test(tr) && !/^\d+[.、)）]\s*/.test(tr) && !/[，。？！；;]/.test(tr);
+      const isHdr = (/^#{1,6}\s+/.test(tr) || /^\*\*[^*\n]{2,64}\*\*[：:]?$/.test(tr) || isPlainHdr) && headerKw.test(tr);
+      if (!isHdr) continue;
+      let j = i + 1;
+      while (j < linesAll.length && !linesAll[j].trim()) j++;
+      if (j >= linesAll.length) continue;
+      let extracted = '';
+      let endIdx = j;
+      if (isQuote(linesAll[j]).ok) {
+        const qBuf = [];
+        for (let k = j; k < linesAll.length; k++) {
+          const q = isQuote(linesAll[k]);
+          if (q.ok) { qBuf.push(q.inner); endIdx = k; continue; }
+          if (!linesAll[k].trim() && k + 1 < linesAll.length && isQuote(linesAll[k + 1]).ok) { qBuf.push(''); endIdx = k; continue; }
+          break;
+        }
+        extracted = cleanBase(qBuf.join('\n'));
+      } else if (/^\s*```/.test(linesAll[j].trim())) {
+        const cBuf = [];
+        for (let k = j + 1; k < linesAll.length; k++) {
+          endIdx = k;
+          if (/^\s*```/.test(linesAll[k].trim())) break;
+          cBuf.push(linesAll[k].trimEnd());
+        }
+        extracted = cleanBase(cBuf.join('\n'));
+      } else {
+        const pBuf = [];
+        for (let k = j; k < linesAll.length; k++) {
+          const tk = linesAll[k].trim();
+          if (k > j && isSectionStop(tk)) break;
+          pBuf.push(linesAll[k].trimEnd());
+          endIdx = k;
+        }
+        extracted = cleanBase(pBuf.join('\n'));
+      }
+      if (extracted.length >= 8) { best = extracted; i = endIdx; }
     }
-    // Strip Mermaid diagram blocks and internal write-isolation disclaimers, while preserving readable Markdown!
-    text = text
-      .replace(/```mermaid[\s\S]*?```/gi, '')
-      .replace(/【任务回写约束[^】]*】[^\n]*/g, '')
-      .replace(/^[^\n]*按硬禁写约束[^\n]*$/gm, '')
-      .replace(/^#{0,6}\s*建议评论草稿[^\n]*$/gm, '');
+    if (best) text = best;
+
     const lines = text.split('\n');
     const out = [];
     for (let rawLn of lines) {
       let ln = rawLn.trimEnd();
       const tr = ln.trim();
-      // Drop pure meta-label headings like "### 可直接发群里的复测通知（纯文本）"
       const mHead = tr.match(/^#{1,6}\s+(.+)$/);
       if (mHead) {
         const hTxt = mHead[1].replace(/\*\*|__|`/g, '').trim();
         if (/^(?:可直接发|钉钉回复|回复正文|复测通知|群内通知|纯文本)/.test(hTxt)) continue;
       }
-      // Drop local file:/// URIs to readable labels while preserving http(s) Markdown links
-      ln = ln.replace(/\[([^\]]+)\]\((file:\/\/\/[^)\s]+)\)/gi, '$1');
-      // Expand terminal tail pipe-separated milestone snapshots into clean Markdown bullets
       if (/[●○✓]\s+/.test(ln) && ln.includes(' | ')) {
         const segs = ln.split(/\s+\|\s+/).map(s => s.replace(/^[●○✓]\s*/, '- ').trim()).filter(Boolean);
         out.push(...segs);
@@ -30731,6 +30981,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     } catch {}
     ui.dtDirLoading = false;
     if ($('#dingTalkReplyModal')?.classList.contains('open')) {
+      const targetVal = ($('#dtTargetInput')?.value || '').trim();
+      if (!ui.dtReplyTargetId && targetVal) {
+        const matched = ui.dtReplyMode === 'dm' ? findDtPersonIdByName(targetVal) : findDtGroupIdByName(targetVal);
+        if (matched) {
+          ui.dtReplyTargetId = matched;
+          renderDtReplyControls();
+          if (ui.dtReplyMode === 'group' && !ui.dtReplyGroupMembers.length) {
+            loadDtGroupMembers(matched, targetVal);
+          }
+        }
+      }
       if ($('#dtGroupResults')?.style.display !== 'none') renderDtTargetPicker(true);
       if ($('#dtMentionPicker')?.style.display !== 'none') renderDtMentionPicker(true);
     }
@@ -30742,6 +31003,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.dtReplyGroupMembers = [];
       return;
     }
+    if (!ui.dtReplyCtx || ui.dtReplyCtx.targetId !== groupId) {
+      ui.dtReplyGroupMembers = [];
+    }
     try {
       const list = await callBackend('listDingTalkGroupMembers', { groupId: groupId || '', groupName: groupName || '' });
       if (seq !== ui.dtMemberSeq) return;
@@ -30752,9 +31016,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     } catch {}
   }
 
-  async function openDingTalkReplyModal(taskId) {
+  async function openDingTalkReplyModal(taskId, opts = {}) {
     loadDtReplyDraftsFromSession();
     const ctxSeq = ++ui.dtCtxSeq;
+    ui.dtMemberSeq++;
+    ui.dtGroupSeq++;
     let t = getTaskById(taskId);
     if (t && taskNeedsLazyDetail(t)) {
       const hydrated = await ensureTaskDetailHydrated(t.id);
@@ -30812,10 +31078,30 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     ui.dtTargetFiltering = false;
 
-    const initialText = saved ? (saved.currentText ?? saved.polishedText ?? saved.originalText ?? defaultDraft) : defaultDraft;
+    const hasExplicitInitDraft = Boolean(opts && typeof opts.initialDraft === 'string' && opts.initialDraft.trim());
+    const legacyEdited = Boolean(saved && saved.userEditedText === undefined && saved.currentText !== undefined && saved.currentText !== defaultDraft);
+    const initialText = hasExplicitInitDraft
+      ? opts.initialDraft
+      : (saved ? (saved.currentText ?? saved.polishedText ?? saved.originalText ?? defaultDraft) : defaultDraft);
     $('#dtReplyText').value = initialText;
     $('#dtReplyText').scrollTop = 0;
-    if (!saved) {
+    if (hasExplicitInitDraft) {
+      ui.dtReplyDrafts[key] = {
+        ...(saved || {}),
+        originalText: initialText,
+        polishedText: '',
+        polishedEngine: '',
+        activeVersion: 'original',
+        currentText: initialText,
+        style: ui.dtReplyStyle,
+        customPrompt: saved?.customPrompt || '',
+        engine: engSel ? engSel.value : '',
+        userEditedText: Boolean(opts.lockDraft !== false),
+        draftRevision: saved?.draftRevision || '',
+        updatedAt: Date.now(),
+      };
+      persistDtReplyDraftsToSession();
+    } else if (!saved) {
       ui.dtReplyDrafts[key] = {
         originalText: defaultDraft,
         polishedText: '',
@@ -30825,9 +31111,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         style: ui.dtReplyStyle,
         customPrompt: '',
         engine: engSel ? engSel.value : '',
+        userEditedText: false,
+        draftRevision: '',
         updatedAt: Date.now(),
       };
       persistDtReplyDraftsToSession();
+    } else if (legacyEdited) {
+      saved.userEditedText = true;
+      ui.dtReplyDrafts[key] = saved;
     }
 
     const isPolishing = Boolean(ui.dtPolishInFlight[key]);
@@ -30844,49 +31135,100 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     const engEl = $('#dtPolishEngine');
     if (engEl) {
-      engEl.textContent = isPolishing ? 'AI 正在润色...' : (saved?.polishedEngine || '');
+      engEl.textContent = isPolishing ? 'AI 正在润色...' : (ui.dtReplyDrafts[key]?.polishedEngine || '');
     }
     const dtSubEl = $('#dtReplySub');
     if (dtSubEl) dtSubEl.textContent = t ? (t.title || '') : '';
+    const startBodyMode = opts?.bodyMode || (initialText.trim() ? 'preview' : 'edit');
+    setDtReplyBodyMode(startBodyMode, false);
     renderDtReplyControls();
     renderDtVersionBar();
-    setDtReplyBodyMode(initialText.trim() ? 'preview' : 'edit', false);
     renderDtStagedInPlace(taskId);
     syncDtSendBtnState();
     openModalLayer($('#dingTalkReplyModal'));
     refreshDwsStatus();
     ensureDtDirectory(false);
 
-    // Resolve exact original DingTalk chat type (group vs dm), quote message, sender openDingTalkId & group members
+    // Resolve smart reply target (DM/group + person/group name), quote message, plural @mentions & latest-turn reply draft
     if (taskId) {
       callBackend('getDingTalkReplyContext', { taskId }).then(ctx => {
         if (ctxSeq !== ui.dtCtxSeq || ui.dtReplyTaskId !== taskId || !$('#dingTalkReplyModal')?.classList.contains('open')) return;
         if (!ctx) return;
         ui.dtReplyCtx = ctx;
-        const curSaved = ui.dtReplyDrafts[key];
-        if (ctx.sourceMode === 'group' || ctx.sourceMode === 'dm') {
-          if (!curSaved?.userTouchedTarget) {
-            ui.dtReplyMode = ctx.targetMode || ctx.sourceMode;
-            ui.dtReplyTargetId = ctx.targetId || '';
-            if (ctx.targetName) $('#dtTargetInput').value = ctx.targetName;
-          }
-          if (!curSaved?.userTouchedQuote && $('#dtQuoteToggle')) {
-            $('#dtQuoteToggle').checked = Boolean(ctx.canQuote);
-          }
-          if (Array.isArray(ctx.groupMembers) && ctx.groupMembers.length) {
-            ui.dtReplyGroupMembers = ctx.groupMembers;
-          }
-          if (!curSaved?.userTouchedMentions && ctx.sourceMode === 'group' && ctx.defaultMention?.openDingTalkId) {
-            ui.dtReplyMentions = [{ ...ctx.defaultMention }];
+        const curSaved = ui.dtReplyDrafts[key] || {};
+        if (!curSaved.userTouchedTarget && (ctx.targetName || ctx.targetId || ctx.sourceMode === 'group' || ctx.sourceMode === 'dm')) {
+          const nextMode = ctx.targetMode || (ctx.sourceMode === 'dm' ? 'dm' : 'group');
+          ui.dtReplyMode = nextMode;
+          const nextName = ctx.targetName || '';
+          const matchedId = ctx.targetId || (nextMode === 'dm' ? findDtPersonIdByName(nextName) : findDtGroupIdByName(nextName)) || '';
+          ui.dtReplyTargetId = matchedId;
+          if (nextName) $('#dtTargetInput').value = nextName;
+        }
+        const curTargetName = ($('#dtTargetInput')?.value || '').trim();
+        const sameTargetAsCtx = !curSaved.userTouchedTarget || (
+          ui.dtReplyMode === (ctx.targetMode || ctx.sourceMode || 'group') &&
+          ((ui.dtReplyTargetId && ctx.targetId && ui.dtReplyTargetId === ctx.targetId) || (curTargetName && ctx.targetName && curTargetName === ctx.targetName))
+        );
+        if (!curSaved.userTouchedQuote && $('#dtQuoteToggle')) {
+          $('#dtQuoteToggle').checked = Boolean(ctx.canQuote || ctx.refMsgId);
+        }
+        if (sameTargetAsCtx && Array.isArray(ctx.groupMembers) && ctx.groupMembers.length) {
+          ui.dtReplyGroupMembers = ctx.groupMembers;
+        }
+        if (sameTargetAsCtx && !curSaved.userTouchedMentions && ui.dtReplyMode === 'group') {
+          const defList = Array.isArray(ctx.defaultMentions) && ctx.defaultMentions.length
+            ? ctx.defaultMentions
+            : (ctx.defaultMention?.openDingTalkId ? [ctx.defaultMention] : []);
+          if (defList.length) {
+            ui.dtReplyMentions = defList.map(m => ({ ...m }));
           }
         }
+        const suggested = String(ctx.suggestedDraft || '').trim();
+        const curBox = ($('#dtReplyText')?.value || '').trim();
+        const hasNewRevision = Boolean(ctx.draftRevision && curSaved.draftRevision && ctx.draftRevision !== curSaved.draftRevision);
+        const shouldAutoFillDraft = Boolean(
+          suggested && !curSaved.userEditedText && !ui.dtPolishInFlight[key] && (
+            !curBox || !curSaved.polishedText || hasNewRevision
+          )
+        );
+        if (shouldAutoFillDraft) {
+          const nextDraftObj = {
+            ...curSaved,
+            originalText: suggested,
+            polishedText: '',
+            polishedEngine: '',
+            currentText: suggested,
+            activeVersion: 'original',
+            userEditedText: false,
+            draftRevision: ctx.draftRevision || '',
+            updatedAt: Date.now(),
+          };
+          ui.dtReplyDrafts[key] = nextDraftObj;
+          persistDtReplyDraftsToSession();
+          if ($('#dtReplyText')) {
+            $('#dtReplyText').value = suggested;
+            $('#dtReplyText').scrollTop = 0;
+          }
+          if ($('#dtPolishEngine') && !ui.dtPolishInFlight[key]) {
+            $('#dtPolishEngine').textContent = '';
+          }
+          renderDtVersionBar();
+          if (document.activeElement !== $('#dtReplyText')) {
+            setDtReplyBodyMode('preview', false);
+          }
+        } else if (ctx.draftRevision && !curSaved.draftRevision) {
+          curSaved.draftRevision = ctx.draftRevision;
+          ui.dtReplyDrafts[key] = curSaved;
+          persistDtReplyDraftsToSession();
+        }
         renderDtReplyControls();
+        syncDtSendBtnState();
       }).catch(() => {});
     }
     setTimeout(() => {
-      if (ui.dtReplyBodyMode === 'edit') {
+      if (ui.dtReplyBodyMode === 'edit' && !opts?.lockDraft) {
         const ta = $('#dtReplyText');
-        if (ta) {
+        if (ta && document.activeElement !== ta) {
           ta.focus();
           try { ta.setSelectionRange(0, 0); } catch {}
           ta.scrollTop = 0;
@@ -30899,10 +31241,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     loadDtReplyDraftsFromSession();
     const reqTaskId = ui.dtReplyTaskId;
     const key = dtDraftKey(reqTaskId);
+    if (ui.dtPolishInFlight[key]) return;
     const seq = ++ui.polishSeq;
     ui.dtPolishInFlight[key] = seq;
 
-    saveDtReplyDraftState();
+    saveDtReplyDraftState({ editedText: true });
     const curDraftObj = ui.dtReplyDrafts[key] || {};
     const curBoxVal = ($('#dtReplyText')?.value || '').trim();
     // Preserve original draft before AI polish; if user switched style and re-polishes unchanged AI output, polish from originalText to avoid degradation.
@@ -30943,12 +31286,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (!curBoxVal && res.reply) {
           const d = ui.dtReplyDrafts[key] || {};
           d.currentText = res.reply;
+          d.userEditedText = true;
           d.updatedAt = Date.now();
           ui.dtReplyDrafts[key] = d;
           persistDtReplyDraftsToSession();
           if (isSameModalOpen && $('#dtReplyText')) {
             $('#dtReplyText').value = res.reply;
             if (ui.dtReplyBodyMode === 'preview') renderDtReplyPreview();
+            renderDtReplyMeta();
+            syncDtSendBtnState();
           }
         }
         if (isSameModalOpen && engEl) {
@@ -30966,6 +31312,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         d.polishedEngine = badge;
         d.activeVersion = 'polished';
         d.currentText = res.reply;
+        d.userEditedText = true;
         d.style = reqStyle;
         d.updatedAt = Date.now();
         ui.dtReplyDrafts[key] = d;
@@ -30976,6 +31323,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           if (engEl) engEl.textContent = badge;
           renderDtVersionBar();
           if (ui.dtReplyBodyMode === 'preview') renderDtReplyPreview();
+          renderDtReplyMeta();
           syncDtSendBtnState();
           if (reqStyle === 'my_voice' && !ui.snap?.dingTalkVoiceProfile?.ready) {
             callBackend('getDingTalkVoiceProfile', {}).then(vp => {
@@ -33225,8 +33573,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   $('#newLocalModal').onclick = e => { if (e.target === $('#newLocalModal')) closeTermSlashMenu(); };
   $('#dingTalkReplyModal').onclick = e => {
     if (e.target === $('#dingTalkReplyModal')) {
-      if ($('#dtGroupResults')?.style.display !== 'none') renderDtTargetPicker(false);
-      if ($('#dtMentionPicker')?.style.display !== 'none') renderDtMentionPicker(false);
+      hideDtTargetPicker();
+      hideDtMentionPicker();
+      return;
+    }
+    const t = e.target;
+    if ($('#dtGroupResults')?.style.display !== 'none' && !t.closest('#dtGroupResults, #dtTargetInput, #btnDtTogglePicker, #btnDtSearchGroup, #dtTargetModeSeg')) {
+      hideDtTargetPicker();
+    }
+    if ($('#dtMentionPicker')?.style.display !== 'none' && !t.closest('#dtMentionPicker, #dtMentionSearch, #btnDtToggleMentionList, #dtMentionChips, #btnDtAtAll')) {
+      hideDtMentionPicker();
     }
   };
   $('#dtTargetInput')?.addEventListener('focus', () => {
@@ -33235,14 +33591,40 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (!ui.dtDir && !ui.dtDirLoading) ensureDtDirectory(false);
   });
   $('#dtTargetInput')?.addEventListener('input', () => {
-    ui.dtReplyTargetId = '';
+    const val = ($('#dtTargetInput')?.value || '').trim();
+    const prevId = ui.dtReplyTargetId || '';
+    const nextId = ui.dtReplyMode === 'dm' ? findDtPersonIdByName(val) : findDtGroupIdByName(val);
+    ui.dtReplyTargetId = nextId;
+    let clearedMentions = false;
+    if (ui.dtReplyMode === 'group' && nextId !== prevId) {
+      ui.dtReplyMentions = [];
+      ui.dtReplyAtAll = false;
+      ui.dtReplyGroupMembers = [];
+      ui.dtMemberSeq++;
+      clearedMentions = true;
+      if (nextId) loadDtGroupMembers(nextId, val);
+    }
     ui.dtTargetFiltering = true;
     renderDtReplyControls();
     renderDtTargetPicker(true);
-    saveDtReplyDraftState({ touchedTarget: true });
+    saveDtReplyDraftState({ touchedTarget: true, touchedMentions: clearedMentions, debounce: true });
   });
-  $('#dtReplyText')?.addEventListener('input', () => saveDtReplyDraftState());
-  $('#dtCustomPrompt')?.addEventListener('input', () => saveDtReplyDraftState());
+  $('#dtReplyText')?.addEventListener('input', () => saveDtReplyDraftState({ editedText: true, debounce: true }));
+  $('#dtReplyText')?.addEventListener('keydown', e => {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      e.preventDefault();
+      const btn = $('#btnDtSend');
+      if (btn && !btn.disabled) btn.click();
+    }
+  });
+  $('#dtCustomPrompt')?.addEventListener('input', () => saveDtReplyDraftState({ debounce: true }));
+  $('#dtCustomPrompt')?.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.isComposing) {
+      e.preventDefault();
+      const btn = $('#btnDtPolish');
+      if (btn && !btn.disabled) runDingTalkPolish();
+    }
+  });
   $('#dtQuoteToggle')?.addEventListener('change', () => saveDtReplyDraftState({ touchedQuote: true }));
   $('#dtAiTag')?.addEventListener('change', () => saveDtReplyDraftState());
   $('#dtMentionSearch')?.addEventListener('focus', () => {
@@ -34395,8 +34777,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (topModal.id === 'dingTalkReplyModal') {
           e.preventDefault();
           let closedPicker = false;
-          if ($('#dtGroupResults')?.style.display !== 'none') { renderDtTargetPicker(false); closedPicker = true; }
-          if ($('#dtMentionPicker')?.style.display !== 'none') { renderDtMentionPicker(false); closedPicker = true; }
+          if ($('#dtGroupResults')?.style.display !== 'none') { hideDtTargetPicker(); closedPicker = true; }
+          if ($('#dtMentionPicker')?.style.display !== 'none') { hideDtMentionPicker(); closedPicker = true; }
           if (!closedPicker) closeDingTalkReplyModal();
           return;
         }
@@ -44880,7 +45262,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     callBackend, copyTextSafe, readClipboardTextSafe, getHostOS, setSnapshot, applyTaskDelta, removeTaskDelta, applyLeanOrSnapshot, refreshSnapshot, updateCodeReviewStats, toast, handleTasksCompleted,
     activatePanel, jumpToTask, renderAll, renderFocus, renderSidebar, renderDashboard, renderAutomationsPanel, renderDispatchModal, refreshTaskReqModal, openAutomationAIWithPrompt, resetAutoAIState,
     openModalLayer, closeModalLayer, openConfirmDialog, getTopOpenModal, bindSafeBackdropDismiss, syncModalGeometry, resetModalGeometry,
-    openCheckpointModal, openDispatchModal, openDingTalkReplyModal, openCloseTaskModal, openSettingsModal,
+    openCheckpointModal, openDispatchModal, openDingTalkReplyModal, setDtReplyBodyMode, openCloseTaskModal, openSettingsModal,
     matchShortcutEvent, getShortcutCombo, toggleTaskSidebar, toggleRightInspector, syncShortcutHints,
     savePendingFleetUpdate, clearPendingFleetUpdate,
     ensureTaskDetailHydrated, taskNeedsLazyDetail,

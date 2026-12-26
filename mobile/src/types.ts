@@ -428,6 +428,7 @@ export interface DingTalkReplyContext {
   targetMode: 'group' | 'dm' | string;
   targetName?: string;
   targetId?: string;
+  targetReason?: string;
   canQuote?: boolean;
   refConvId?: string;
   refMsgId?: string;
@@ -435,7 +436,13 @@ export interface DingTalkReplyContext {
   refSenderName?: string;
   refText?: string;
   defaultMention?: DingTalkMention | null;
+  defaultMentions?: DingTalkMention[];
   groupMembers?: DingTalkPersonOption[];
+  suggestedDraft?: string;
+  draftSource?: 'reply_block' | 'latest_turn' | 'summary' | string;
+  draftSourceNote?: string;
+  draftRevision?: string;
+  latestAgentText?: string;
 }
 
 export interface DingTalkDirectory {

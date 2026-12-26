@@ -844,7 +844,10 @@
         <div class="modal-col-main">
           <div class="s-field dt-reply-body-field">
             <label>
-              <span>回复正文</span>
+              <span class="dt-body-hd-l">
+                <span>回复正文</span>
+                <span id="dtCharCount" class="dt-char-count"></span>
+              </span>
               <span class="dt-body-hd-r">
                 <span id="dtVersionBar" class="dt-ver-bar" style="display:none">
                   <button type="button" class="sb-mini-act" id="btnDtUseOrig">原文</button>
@@ -856,8 +859,12 @@
                 </span>
               </span>
             </label>
+            <div id="dtSmartDraftBar" class="dt-smart-bar" style="display:none">
+              <span id="dtSmartDraftText" class="dt-smart-bar-text"></span>
+              <button type="button" class="sb-mini-act" id="btnDtUseLatestDraft" style="display:none">重取最新</button>
+            </div>
             <div id="dtReplyPreview" class="dt-reply-preview md-prose" title="双击切换到编辑模式" style="display:none"></div>
-            <textarea id="dtReplyText" class="native-ta" style="min-height:140px;line-height:1.65" placeholder="输入草稿要点（支持 Markdown）后点「AI 一键润色」，或直接留空让 AI 根据当前任务结果自动起草..."></textarea>
+            <textarea id="dtReplyText" class="native-ta" style="min-height:140px;line-height:1.65" placeholder="输入草稿要点（支持 Markdown）后点「AI 一键润色」，或直接留空让 AI 根据当前任务结果自动起草...（Ctrl+Enter 发送）"></textarea>
           </div>
 
           <div class="dt-attach-zone" id="dtAttachZone">
@@ -872,9 +879,9 @@
             <div id="dtStagedHost" class="dt-staged-host"></div>
           </div>
 
-          <div style="display:flex;gap:6px;align-items:center;flex-wrap:nowrap">
-            <input id="dtCustomPrompt" type="text" class="native-input" style="height:28px;font-size:12px;flex:1;min-width:0" placeholder="补充润色要求（如语气更委婉）…" />
-            <select id="dtPolishEngineSel" class="native-sel" style="height:28px;font-size:11.5px;width:148px;flex-shrink:0" title="临时指定本次润色使用的 AI 智能体或自定义模型"></select>
+          <div class="dt-polish-row">
+            <input id="dtCustomPrompt" type="text" class="native-input dt-polish-prompt" placeholder="补充润色要求（如语气更委婉，回车润色）…" />
+            <select id="dtPolishEngineSel" class="native-sel dt-polish-engine-sel" title="临时指定本次润色使用的 AI 智能体或自定义模型"></select>
             <button class="btn sm-tpl-enable-btn" id="btnDtPolish" style="height:28px;flex-shrink:0;white-space:nowrap">✦ AI 一键润色</button>
           </div>
 
@@ -903,15 +910,19 @@
                 </span>
               </label>
               <input id="dtTargetInput" type="text" class="native-input" style="height:28px;font-size:12px" placeholder="点击选择或输入关键词筛选群聊 / 人员..." autocomplete="off" />
+              <div id="dtTargetHint" class="dt-target-hint" style="display:none"></div>
             </div>
           </div>
           <div id="dtGroupResults" class="dt-picker-panel" style="display:none"></div>
 
           <div id="dtQuoteBox" class="dt-quote-box" style="display:none">
-            <label class="dt-quote-toggle">
-              <input type="checkbox" id="dtQuoteToggle" checked />
-              <span>引用原消息回复</span>
-            </label>
+            <div class="dt-quote-top">
+              <label class="dt-quote-toggle">
+                <input type="checkbox" id="dtQuoteToggle" checked />
+                <span>引用原消息回复</span>
+              </label>
+              <span id="dtQuotePlainHint" class="dt-quote-plain-hint" style="display:none">纯文本发送</span>
+            </div>
             <div id="dtQuotePreview" class="dt-quote-preview"></div>
           </div>
 

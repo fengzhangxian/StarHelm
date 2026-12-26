@@ -3,7 +3,9 @@ package sources
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +20,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"starhelm/internal/domain"
 	"starhelm/internal/sysutil"
@@ -354,15 +358,156 @@ func pruneDTMsgBriefLocked(now time.Time) {
 	}
 }
 
+type dtDirInflightCall struct {
+	done chan struct{}
+	bin  string
+	seq  uint64
+	dir  domain.DingTalkDirectory
+	err  error
+}
+
 var (
 	dtDirMu           sync.Mutex
 	dtDirCache        domain.DingTalkDirectory
 	dtDirCacheAt      time.Time
 	dtDirCacheBin     string
+	dtDirCacheSeq     uint64
+	dtDirSeqCounter   uint64
+	dtDirInflight     *dtDirInflightCall
+	dtKnownPeople     []domain.DingTalkPersonOption
 	dtGroupMembersMap = map[string]dtGroupMembersEntry{}
 	dtConvInfoMap     = map[string]dtConvInfoEntry{}
 	dtMsgBriefMap     = map[string]dtMsgBriefEntry{}
 )
+
+const maxKnownDingTalkPeople = 1024
+
+// ResetKnownDingTalkPeopleForTest clears seeded colleague contacts (for unit tests).
+func ResetKnownDingTalkPeopleForTest() {
+	dtDirMu.Lock()
+	dtKnownPeople = nil
+	dtDirMu.Unlock()
+}
+
+// SeedKnownDingTalkPeople registers known colleague (openDingTalkId + name) pairs learned from StarHelm's
+// own task store so DM lookup and @mention matching work even for colleagues outside the top active groups.
+func SeedKnownDingTalkPeople(people []domain.DingTalkPersonOption) {
+	if len(people) == 0 {
+		return
+	}
+	dtDirMu.Lock()
+	defer dtDirMu.Unlock()
+	seen := map[string]bool{}
+	merged := make([]domain.DingTalkPersonOption, 0, len(people)+len(dtKnownPeople))
+	add := func(p domain.DingTalkPersonOption) {
+		if len(merged) >= maxKnownDingTalkPeople {
+			return
+		}
+		oid := strings.TrimSpace(p.OpenDingTalkID)
+		if oid == "" || strings.HasPrefix(oid, "cid") || seen[oid] {
+			return
+		}
+		if strings.TrimSpace(p.Name) == "" && strings.TrimSpace(p.DisplayName) == "" {
+			return
+		}
+		seen[oid] = true
+		if strings.TrimSpace(p.DisplayName) == "" {
+			p.DisplayName = formatDingTalkPersonDisplay(p.Name, p.Nick)
+		}
+		merged = append(merged, p)
+	}
+	for _, p := range people {
+		add(p)
+	}
+	for _, p := range dtKnownPeople {
+		add(p)
+	}
+	dtKnownPeople = merged
+}
+
+func mergeDingTalkPeopleLists(lists ...[]domain.DingTalkPersonOption) []domain.DingTalkPersonOption {
+	seenID := map[string]int{}
+	seenName := map[string]int{}
+	var out []domain.DingTalkPersonOption
+	for _, list := range lists {
+		for _, p := range list {
+			oid := strings.TrimSpace(p.OpenDingTalkID)
+			nameKey := strings.ToLower(strings.TrimSpace(firstNonEmptyStr(p.Name, p.DisplayName)))
+			if oid == "" && nameKey == "" {
+				continue
+			}
+			if strings.TrimSpace(p.DisplayName) == "" {
+				p.DisplayName = formatDingTalkPersonDisplay(p.Name, p.Nick)
+			}
+			if oid != "" {
+				if _, ok := seenID[oid]; ok {
+					continue
+				}
+				// If an unresolved empty-ID placeholder already exists under the same name, upgrade it in-place!
+				if nameKey != "" {
+					if idx, ok := seenName[nameKey]; ok && strings.TrimSpace(out[idx].OpenDingTalkID) == "" {
+						if p.GroupName == "" {
+							p.GroupName = out[idx].GroupName
+						}
+						out[idx] = p
+						seenID[oid] = idx
+						continue
+					}
+				}
+				idx := len(out)
+				out = append(out, p)
+				seenID[oid] = idx
+				if nameKey != "" {
+					if _, exists := seenName[nameKey]; !exists {
+						seenName[nameKey] = idx
+					}
+				}
+				continue
+			}
+			// Empty-ID entry: skip if we already have any entry (with or without ID) for this name
+			if _, ok := seenName[nameKey]; ok {
+				continue
+			}
+			idx := len(out)
+			out = append(out, p)
+			seenName[nameKey] = idx
+		}
+	}
+	return out
+}
+
+// ListDingTalkSingleChats lists recent 1-on-1 DM colleagues via `dws chat +chat-list --types single`.
+func ListDingTalkSingleChats(ctx context.Context, cfg domain.AppSettings) []domain.DingTalkPersonOption {
+	bin := FindDWSBinary(cfg.DWSPath)
+	if bin == "" {
+		return nil
+	}
+	sCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	raw, err := sysutil.RunHiddenCombinedOutput(sCtx, bin, []string{"chat", "+chat-list", "--types", "single", "--page-size", "60", "--sort", "active_time", "-f", "json"}, "", nil)
+	if err != nil && len(raw) == 0 {
+		return nil
+	}
+	objs := decodeJSONObjects(string(extractJSONBlob(raw)), "chats", "items", "conversations", "data", "result")
+	var out []domain.DingTalkPersonOption
+	for _, m := range objs {
+		name := strAny(m["name"], m["title"], m["peerName"], m["nick"], m["empName"])
+		oid := strAny(m["peerOpenDingtalkId"], m["peerOpenDingTalkId"], m["openDingtalkId"], m["openDingTalkId"], m["peerUserId"])
+		if strings.HasPrefix(oid, "cid") {
+			oid = ""
+		}
+		if name == "" || strings.HasPrefix(name, "工作通知:") {
+			continue
+		}
+		out = append(out, domain.DingTalkPersonOption{
+			OpenDingTalkID: oid,
+			Name:           name,
+			DisplayName:    name,
+			GroupName:      "近期单聊",
+		})
+	}
+	return out
+}
 
 // ParseDingTalkAnchor extracts (openConversationId, openMessageId) from "dingtalk:<cid>:<msgId>".
 func ParseDingTalkAnchor(raw string) (cid string, msgID string) {
@@ -529,92 +674,193 @@ func ListDingTalkGroupMembers(ctx context.Context, cfg domain.AppSettings, group
 }
 
 // ListDingTalkDirectory returns selectable groups and a PAT-safe colleague directory (aggregated from joined groups).
+// Concurrent cold calls share a single in-flight crawl to avoid spawning duplicate `dws` subprocess waves.
 func ListDingTalkDirectory(ctx context.Context, cfg domain.AppSettings, refresh bool) (domain.DingTalkDirectory, error) {
 	bin := FindDWSBinary(cfg.DWSPath)
 	if bin == "" {
 		return domain.DingTalkDirectory{}, errors.New("未检测到 dws CLI")
 	}
-	if !refresh {
-		dtDirMu.Lock()
-		if !dtDirCacheAt.IsZero() && dtDirCacheBin == bin && time.Since(dtDirCacheAt) < 5*time.Minute && len(dtDirCache.Groups) > 0 {
-			dir := domain.DingTalkDirectory{
-				Groups: append([]domain.DingTalkGroupOption(nil), dtDirCache.Groups...),
-				People: append([]domain.DingTalkPersonOption(nil), dtDirCache.People...),
-			}
-			dtDirMu.Unlock()
-			return dir, nil
+	dtDirMu.Lock()
+	if !refresh && !dtDirCacheAt.IsZero() && dtDirCacheBin == bin && time.Since(dtDirCacheAt) < 5*time.Minute && len(dtDirCache.Groups) > 0 {
+		dir := domain.DingTalkDirectory{
+			Groups: append([]domain.DingTalkGroupOption(nil), dtDirCache.Groups...),
+			People: mergeDingTalkPeopleLists(dtDirCache.People, dtKnownPeople),
 		}
 		dtDirMu.Unlock()
+		return dir, nil
 	}
-
-	groups, err := ListDingTalkGroups(ctx, cfg)
-	if err != nil {
-		return domain.DingTalkDirectory{}, err
-	}
-
-	// Pick up to 4 candidate groups (top recently active + largest non-system groups) to build a rich PAT-safe colleague list.
-	var pick []domain.DingTalkGroupOption
-	pickedID := map[string]bool{}
-	for _, g := range groups {
-		if strings.HasPrefix(g.Name, "工作通知:") {
-			continue
-		}
-		if len(pick) < 2 {
-			pick = append(pick, g)
-			pickedID[g.ID] = true
-		}
-	}
-	bySize := append([]domain.DingTalkGroupOption(nil), groups...)
-	sort.SliceStable(bySize, func(i, j int) bool { return bySize[i].MemberCount > bySize[j].MemberCount })
-	for _, g := range bySize {
-		if strings.HasPrefix(g.Name, "工作通知:") || pickedID[g.ID] {
-			continue
-		}
-		if len(pick) < 4 {
-			pick = append(pick, g)
-			pickedID[g.ID] = true
+	if !refresh && dtDirInflight != nil && dtDirInflight.bin == bin {
+		call := dtDirInflight
+		dtDirMu.Unlock()
+		select {
+		case <-call.done:
+			if call.err != nil {
+				return domain.DingTalkDirectory{}, call.err
+			}
+			dtDirMu.Lock()
+			knownSnap := append([]domain.DingTalkPersonOption(nil), dtKnownPeople...)
+			dtDirMu.Unlock()
+			return domain.DingTalkDirectory{
+				Groups: append([]domain.DingTalkGroupOption(nil), call.dir.Groups...),
+				People: mergeDingTalkPeopleLists(call.dir.People, knownSnap),
+			}, nil
+		case <-ctx.Done():
+			return domain.DingTalkDirectory{}, ctx.Err()
 		}
 	}
+	dtDirSeqCounter++
+	call := &dtDirInflightCall{done: make(chan struct{}), bin: bin, seq: dtDirSeqCounter}
+	dtDirInflight = call
+	dtDirMu.Unlock()
 
-	type grpRes struct {
-		members []domain.DingTalkPersonOption
-	}
-	results := make([]grpRes, len(pick))
-	var wg sync.WaitGroup
-	for i, g := range pick {
-		wg.Add(1)
-		go func(idx int, grp domain.DingTalkGroupOption) {
-			defer wg.Done()
-			mCtx, mCancel := context.WithTimeout(ctx, 7*time.Second)
-			defer mCancel()
-			mems, _ := ListDingTalkGroupMembers(mCtx, cfg, grp.ID, grp.Name)
-			results[idx] = grpRes{members: mems}
-		}(i, g)
-	}
-	wg.Wait()
+	// Run the actual crawl under a decoupled 18s context so one short-timeout waiter (e.g. ResolveDingTalkReplyContext)
+	// does not abort the shared directory refresh for the UI dropdown!
+	workCtx, workCancel := context.WithTimeout(context.Background(), 18*time.Second)
+	go func() {
+		defer workCancel()
+		defer func() {
+			dtDirMu.Lock()
+			if dtDirInflight == call {
+				dtDirInflight = nil
+			}
+			dtDirMu.Unlock()
+			close(call.done)
+		}()
 
-	var people []domain.DingTalkPersonOption
-	seenPeople := map[string]bool{}
-	for _, r := range results {
-		for _, p := range r.members {
-			if p.OpenDingTalkID == "" || seenPeople[p.OpenDingTalkID] {
+		var (
+			groups  []domain.DingTalkGroupOption
+			dmPeers []domain.DingTalkPersonOption
+			err     error
+		)
+		dmCtx, dmCancel := context.WithCancel(workCtx)
+		defer dmCancel()
+		var topWG sync.WaitGroup
+		topWG.Add(2)
+		go func() {
+			defer topWG.Done()
+			groups, err = ListDingTalkGroups(workCtx, cfg)
+			if err != nil {
+				dmCancel()
+			}
+		}()
+		go func() {
+			defer topWG.Done()
+			dmPeers = ListDingTalkSingleChats(dmCtx, cfg)
+		}()
+		topWG.Wait()
+		if err != nil {
+			call.err = err
+			return
+		}
+
+		// Pick up to 4 candidate groups (top 2 recently active + 2 largest non-system groups) to keep cold latency fast.
+		var pick []domain.DingTalkGroupOption
+		pickedID := map[string]bool{}
+		for _, g := range groups {
+			if strings.HasPrefix(g.Name, "工作通知:") {
 				continue
 			}
-			seenPeople[p.OpenDingTalkID] = true
-			people = append(people, p)
+			if len(pick) < 2 {
+				pick = append(pick, g)
+				pickedID[g.ID] = true
+			}
 		}
-	}
+		bySize := append([]domain.DingTalkGroupOption(nil), groups...)
+		sort.SliceStable(bySize, func(i, j int) bool { return bySize[i].MemberCount > bySize[j].MemberCount })
+		for _, g := range bySize {
+			if strings.HasPrefix(g.Name, "工作通知:") || pickedID[g.ID] {
+				continue
+			}
+			if len(pick) < 4 {
+				pick = append(pick, g)
+				pickedID[g.ID] = true
+			}
+		}
 
-	dir := domain.DingTalkDirectory{Groups: groups, People: people}
-	dtDirMu.Lock()
-	dtDirCache = domain.DingTalkDirectory{
-		Groups: append([]domain.DingTalkGroupOption(nil), groups...),
-		People: append([]domain.DingTalkPersonOption(nil), people...),
+		if refresh && len(pick) > 0 {
+			dtDirMu.Lock()
+			for _, grp := range pick {
+				delete(dtGroupMembersMap, grp.ID)
+				if grp.Name != "" {
+					delete(dtGroupMembersMap, "name:"+grp.Name)
+				}
+			}
+			dtDirMu.Unlock()
+		}
+
+		type grpRes struct {
+			members []domain.DingTalkPersonOption
+		}
+		results := make([]grpRes, len(pick))
+		var wg sync.WaitGroup
+		for i, g := range pick {
+			wg.Add(1)
+			go func(idx int, grp domain.DingTalkGroupOption) {
+				defer wg.Done()
+				mCtx, mCancel := context.WithTimeout(workCtx, 7*time.Second)
+				defer mCancel()
+				mems, _ := ListDingTalkGroupMembers(mCtx, cfg, grp.ID, grp.Name)
+				results[idx] = grpRes{members: mems}
+			}(i, g)
+		}
+		wg.Wait()
+
+		var groupPeople []domain.DingTalkPersonOption
+		for _, r := range results {
+			groupPeople = append(groupPeople, r.members...)
+		}
+
+		dtDirMu.Lock()
+		knownSnap := append([]domain.DingTalkPersonOption(nil), dtKnownPeople...)
+		dtDirMu.Unlock()
+		idPool := mergeDingTalkPeopleLists(groupPeople, knownSnap)
+		var resolvedDM, unresolvedDM []domain.DingTalkPersonOption
+		for _, dp := range dmPeers {
+			if dp.OpenDingTalkID == "" {
+				if m := matchPersonByName(idPool, dp.Name); m != nil && m.OpenDingTalkID != "" {
+					dp.OpenDingTalkID = m.OpenDingTalkID
+					if dp.Nick == "" {
+						dp.Nick = m.Nick
+					}
+					dp.DisplayName = formatDingTalkPersonDisplay(firstNonEmptyStr(m.Name, dp.Name), firstNonEmptyStr(m.Nick, dp.Nick))
+				}
+			}
+			if dp.OpenDingTalkID != "" {
+				resolvedDM = append(resolvedDM, dp)
+			} else {
+				unresolvedDM = append(unresolvedDM, dp)
+			}
+		}
+
+		// Place resolved ID-bearing contacts ahead of unresolved name-only DM entries so real IDs are never shadowed.
+		people := mergeDingTalkPeopleLists(resolvedDM, groupPeople, knownSnap, unresolvedDM)
+		dir := domain.DingTalkDirectory{Groups: groups, People: people}
+		dtDirMu.Lock()
+		if call.seq >= dtDirCacheSeq {
+			dtDirCache = domain.DingTalkDirectory{
+				Groups: append([]domain.DingTalkGroupOption(nil), groups...),
+				People: append([]domain.DingTalkPersonOption(nil), people...),
+			}
+			dtDirCacheAt = time.Now()
+			dtDirCacheBin = bin
+			dtDirCacheSeq = call.seq
+		}
+		dtDirMu.Unlock()
+		call.dir = dir
+	}()
+
+	select {
+	case <-call.done:
+		if call.err != nil {
+			return domain.DingTalkDirectory{}, call.err
+		}
+		return domain.DingTalkDirectory{
+			Groups: append([]domain.DingTalkGroupOption(nil), call.dir.Groups...),
+			People: append([]domain.DingTalkPersonOption(nil), call.dir.People...),
+		}, nil
+	case <-ctx.Done():
+		return domain.DingTalkDirectory{}, ctx.Err()
 	}
-	dtDirCacheAt = time.Now()
-	dtDirCacheBin = bin
-	dtDirMu.Unlock()
-	return dir, nil
 }
 
 func fetchDingTalkConversationInfo(ctx context.Context, bin, cid string) (title string, singleChat bool, ok bool) {
@@ -703,18 +949,16 @@ func fetchDingTalkMessageBrief(ctx context.Context, bin, msgID string) (convID, 
 	return convID, senderID, senderName, text, true
 }
 
-func matchPersonByName(people []domain.DingTalkPersonOption, rawName string) *domain.DingTalkPersonOption {
-	q := strings.TrimSpace(rawName)
-	if q == "" || len(people) == 0 {
+func personNameTokens(raw string) []string {
+	q := strings.TrimSpace(raw)
+	if q == "" {
 		return nil
 	}
-	// Strip parenthetical alias like "冯彰显(黄芥子)" into base + inner tokens
-	qLow := strings.ToLower(q)
-	var toks []string
-	toks = append(toks, qLow)
+	toks := []string{strings.ToLower(q)}
 	if idx := strings.IndexAny(q, "(（"); idx > 0 {
 		base := strings.TrimSpace(q[:idx])
-		inner := strings.Trim(strings.TrimSpace(q[idx+1:]), ")）")
+		_, sz := utf8.DecodeRuneInString(q[idx:])
+		inner := strings.Trim(strings.TrimSpace(q[idx+sz:]), ")）")
 		if base != "" {
 			toks = append(toks, strings.ToLower(base))
 		}
@@ -722,23 +966,743 @@ func matchPersonByName(people []domain.DingTalkPersonOption, rawName string) *do
 			toks = append(toks, strings.ToLower(inner))
 		}
 	}
+	return toks
+}
+
+func matchPersonByName(people []domain.DingTalkPersonOption, rawName string) *domain.DingTalkPersonOption {
+	qToks := personNameTokens(rawName)
+	if len(qToks) == 0 || len(people) == 0 {
+		return nil
+	}
+	var fallback *domain.DingTalkPersonOption
 	for i := range people {
 		p := people[i]
-		nLow := strings.ToLower(strings.TrimSpace(p.Name))
-		kLow := strings.ToLower(strings.TrimSpace(p.Nick))
-		dLow := strings.ToLower(strings.TrimSpace(p.DisplayName))
-		for _, tok := range toks {
-			if tok != "" && (tok == nLow || tok == kLow || tok == dLow) {
-				cp := p
-				return &cp
+		pToks := make([]string, 0, 6)
+		pToks = append(pToks, personNameTokens(p.Name)...)
+		if k := strings.ToLower(strings.TrimSpace(p.Nick)); k != "" {
+			pToks = append(pToks, k)
+		}
+		pToks = append(pToks, personNameTokens(p.DisplayName)...)
+		matched := false
+		for _, qt := range qToks {
+			for _, pt := range pToks {
+				if qt != "" && qt == pt {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		cp := p
+		if strings.TrimSpace(cp.OpenDingTalkID) != "" {
+			return &cp
+		}
+		if fallback == nil {
+			fallback = &cp
+		}
+	}
+	return fallback
+}
+
+// AgentReplyDraftExtraction captures the agent's latest reply draft and inferred recipient hints.
+type AgentReplyDraftExtraction struct {
+	Draft       string
+	Source      string // reply_block | latest_turn | summary
+	SourceNote  string
+	Heading     string
+	LatestTurn  string
+	WantMode    string   // dm | group | ""
+	PersonHints []string // candidate colleague names (e.g. from "发给 @陈念鹏" or "@陈念鹏")
+	GroupHints  []string // candidate group names (e.g. from "发到「OONA群」")
+	Revision    string
+}
+
+var (
+	reDTAnsiSeq       = regexp.MustCompile(`\x1b(?:\[[0-9;?=:]*[A-Za-z]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])`)
+	reDTPromptLine    = regexp.MustCompile(`^[>❯]\s+\S`)
+	reDTToolCallLine  = regexp.MustCompile(`^[●○◯◌◐◑◒◓✓✔✗✘▸▾▶▼└╰⎿]\s+(?:Called|Used|Ran|Read|Edited|Wrote|Searched|Explored|Thought|Listed|Checked|Created|Updated|Deleted|Agent)\b`)
+	reDTDurationLine  = regexp.MustCompile(`^(?:Worked|Churned|Baked|Brewed|Cooked)\s+for\s+\d+`)
+	reDTFooterChrome  = regexp.MustCompile(`(?i)^(?:how's the cli experience so far|\[1\]\s*good\s*\[2\]\s*fine|\?\s*for shortcuts|press esc again|press ctrl\+c again|double-tap esc|auto\s*·\s*gemini|plan\s*·\s*gemini|gemini\s+\w+\s*\()`)
+	reDTTransientTUI  = regexp.MustCompile(`(?i)^(?:shift\+tab|esc to cancel)\b`)
+	reDTReplyHeaderKw = regexp.MustCompile(`(?:可直接(?:复制)?(?:发群|发钉钉|发给|发送|回复)|建议(?:钉钉)?回复|钉钉回复(?:草稿|正文)?|群内回复|群里回复|私聊回复|单聊回复|沟通草稿|复测通知|群通知|直接发给)`)
+	reDTInlineReply   = regexp.MustCompile(`^(?:[-*•]\s+)?(?:\*\*)?(?:可直接(?:复制)?(?:发群里?|发钉钉|发给[^\n：:]{1,24}|发送|回复)|建议(?:钉钉)?回复|钉钉回复(?:草稿|正文)?|群内回复|私聊回复|单聊回复|沟通草稿)(?:\*\*)?[：:]\s*(\S.*)$`)
+	reDTStandaloneBld = regexp.MustCompile(`^\*\*([^*\n]{2,64})\*\*[：:]?\s*$`)
+	reDTNumListLine   = regexp.MustCompile(`^\d+[.、)）]\s*`)
+	reDTAtMention     = regexp.MustCompile(`(?:^|[^A-Za-z0-9._%+-])@([\p{Han}A-Za-z0-9_·-]{2,20})`)
+	reDTDirectToName  = regexp.MustCompile(`(?:私聊|单聊|发给|回复给?)\s*@?[` + "`" + `「《]?([\p{Han}]{2,4}|[A-Za-z][\p{Han}A-Za-z0-9_·-]{1,18})[` + "`" + `」》]?(?:的|同学|老师|\s|$|[（(：:,，。])`)
+	reDTDirectToGroup = regexp.MustCompile(`(?:发到|发往|发至|回复到?|同步到?)\s*[「《“"']?([^\s「」《》“”"'：:，。]{2,24}群)[」》”"']?`)
+	reDTCodeFenceLine = regexp.MustCompile("^\\s*```")
+	reDTMermaidBlock  = regexp.MustCompile("(?is)```mermaid[\\s\\S]*?```")
+	reDTFileMdLink    = regexp.MustCompile(`\[([^\]]+)\]\((?:<file:///[^>\n]+>|file:///[^)\s]+)\)`)
+	reDTWriteGuard    = regexp.MustCompile(`【任务回写约束[^】]*】[^\n]*`)
+	reDTHardNoWrite   = regexp.MustCompile(`(?m)^[^\n]*按硬禁写约束[^\n]*$`)
+	reDTSuggestCmtHd  = regexp.MustCompile(`(?m)^#{0,6}\s*建议评论草稿[^\n]*$`)
+	reDTNonReplyHead  = regexp.MustCompile(`(?:收到.*回复|拍板标准|下一步|后续(?:安排|建议|计划)|风险|回滚|验证结果|变更说明|改动清单|排查过程)`)
+)
+
+var dtNonPersonWords = map[string]bool{
+	"app": true, "ios": true, "android": true, "web": true, "h5": true, "api": true, "qa": true, "rd": true, "pm": true, "fe": true, "be": true,
+	"all": true, "everyone": true, "here": true, "channel": true, "所有人": true, "全体成员": true, "大家": true,
+	"群里": true, "群内": true, "群聊": true, "钉钉": true, "钉钉群": true, "客户": true, "用户": true, "对方": true,
+	"研发": true, "测试": true, "前端": true, "后端": true, "移动端": true, "客户端": true, "服务端": true, "产品": true, "运营": true, "设计": true, "团队": true, "同事": true, "开发": true, "算法": true, "运维": true,
+	"产品经理": true, "项目经理": true, "研发同学": true, "测试同学": true, "业务方": true, "需求方": true, "接口人": true, "负责人": true, "安卓端": true, "苹果端": true, "小程序": true, "管理员": true, "客服": true, "技术支持": true, "运维同学": true,
+	"override": true, "service": true, "component": true, "controller": true, "restcontroller": true, "autowired": true, "deprecated": true, "param": true, "return": true, "throws": true, "nullable": true, "nonnull": true, "bean": true, "configuration": true, "transactional": true,
+	"http": true, "https": true, "json": true, "yaml": true, "sql": true, "redis": true, "kafka": true, "mysql": true, "docker": true, "git": true, "main": true, "master": true, "prod": true, "test": true, "dev": true, "staging": true,
+}
+
+func isPlausiblePersonName(raw string) bool {
+	s := strings.TrimSpace(strings.Trim(raw, "@`「」《》()（）:：,，。"))
+	if s == "" {
+		return false
+	}
+	low := strings.ToLower(s)
+	if dtNonPersonWords[low] {
+		return false
+	}
+	runes := []rune(s)
+	if len(runes) < 2 || len(runes) > 18 {
+		return false
+	}
+	if strings.ContainsAny(s, "./\\=:+*?[]{}<>") {
+		return false
+	}
+	hasHan := false
+	hasLetter := false
+	allASCII := true
+	for _, r := range runes {
+		if r >= 0x4e00 && r <= 0x9fff {
+			hasHan = true
+			allASCII = false
+		} else if unicode.IsLetter(r) {
+			hasLetter = true
+			if r > 127 {
+				allASCII = false
+			}
+		} else if r > 127 {
+			allASCII = false
+		}
+	}
+	if hasHan {
+		if len(runes) > 6 {
+			return false
+		}
+		if len(runes) >= 4 && strings.HasSuffix(s, "群") {
+			return false
+		}
+		for _, bad := range []string{"群聊", "群里", "群内", "研发群", "测试群", "项目群", "产品群", "技术群", "工作群", "反馈群", "交流群", "通知群", "运维群", "客服群", "讨论群", "钉钉群", "微信群", "团队", "部门", "系统", "服务", "环境", "项目", "需求", "问题", "接口", "方案", "草稿", "回复", "通知", "文档", "报告", "他们", "你们", "我们", "相关", "同学", "经理", "人员", "端"} {
+			if strings.Contains(s, bad) {
+				return false
+			}
+		}
+		return true
+	}
+	// Support English/Latin colleague names (e.g. "Alice", "Kevin", "Tony", "Li-Ming"),
+	// requiring at least one letter, starting with a letter, and rejecting ALL_CAPS acronyms or pure code-like tokens.
+	if allASCII && hasLetter && len(runes) >= 2 && len(runes) <= 16 {
+		first := runes[0]
+		if !unicode.IsLetter(first) {
+			return false
+		}
+		allUpper := true
+		hasDigit := false
+		for _, r := range runes {
+			if unicode.IsDigit(r) {
+				hasDigit = true
+			}
+			if unicode.IsLower(r) {
+				allUpper = false
+			}
+		}
+		if allUpper || hasDigit {
+			return false
+		}
+		// Prefer TitleCase (Alice) or lowercase-only names if >= 3 chars (alice)
+		if unicode.IsUpper(first) || len(runes) >= 3 {
+			return true
+		}
+	}
+	return false
+}
+
+func tailUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := len(s) - maxBytes
+	for cut < len(s) && !utf8.RuneStart(s[cut]) {
+		cut++
+	}
+	// Align to the next newline so we don't start mid-line
+	if nl := strings.IndexByte(s[cut:], '\n'); nl >= 0 && nl < 2048 {
+		cut += nl + 1
+	}
+	return s[cut:]
+}
+
+func cleanDingTalkDraftContent(raw string) string {
+	s := strings.ReplaceAll(strings.TrimSpace(raw), "\r\n", "\n")
+	if s == "" {
+		return ""
+	}
+	if strings.ContainsRune(s, '\x1b') {
+		s = reDTAnsiSeq.ReplaceAllString(s, "")
+	}
+	s = reDTMermaidBlock.ReplaceAllString(s, "")
+	s = reDTWriteGuard.ReplaceAllString(s, "")
+	s = reDTHardNoWrite.ReplaceAllString(s, "")
+	s = reDTSuggestCmtHd.ReplaceAllString(s, "")
+	s = reDTFileMdLink.ReplaceAllString(s, "$1")
+	lines := strings.Split(s, "\n")
+	out := make([]string, 0, len(lines))
+	for _, ln := range lines {
+		tr := strings.TrimSpace(ln)
+		if reDTFooterChrome.MatchString(tr) {
+			break
+		}
+		if reDTTransientTUI.MatchString(tr) {
+			continue
+		}
+		out = append(out, strings.TrimRight(ln, " \t"))
+	}
+	joined := strings.Join(out, "\n")
+	joined = dtMdBlankRunRe.ReplaceAllString(joined, "\n\n")
+	return strings.TrimSpace(joined)
+}
+
+func isLikelyMarkdownBlockquote(lines []string, idx int) bool {
+	ln := lines[idx]
+	// Real CLI prompts are flush-left; indented `>` is Markdown.
+	if strings.HasPrefix(ln, " ") || strings.HasPrefix(ln, "\t") {
+		return true
+	}
+	// Unambiguous CLI prompt glyph `❯ ` is never a Markdown blockquote.
+	if strings.HasPrefix(ln, "❯") {
+		return false
+	}
+	// Immediate previous line continuing an existing `>` blockquote is unambiguously part of the same blockquote.
+	if idx > 0 {
+		prevTr := strings.TrimSpace(lines[idx-1])
+		if prevTr == ">" || strings.HasPrefix(prevTr, "> ") {
+			return true
+		}
+	}
+	// Forward check: if the next non-blank line (after optional indented wrapped prompt lines) is an actual tool call
+	// (NOT an end-of-turn duration footer like "Baked for 42s"), this `> ` line is unambiguously a CLI user prompt
+	// (even when the user prompt begins with `@path/to/file` or `@同事`).
+	for f := idx + 1; f < len(lines) && f <= idx+8; f++ {
+		ftr := strings.TrimSpace(lines[f])
+		if ftr == "" {
+			continue
+		}
+		if reDTToolCallLine.MatchString(ftr) {
+			return false
+		}
+		if strings.HasPrefix(lines[f], "  ") {
+			continue
+		}
+		break
+	}
+	tr := strings.TrimSpace(ln)
+	// Classic reply draft lines inside blockquotes start with `> @Name` or `> `@Name``
+	if strings.HasPrefix(tr, "> @") || strings.HasPrefix(tr, "> `@") {
+		return true
+	}
+	// Multi-line Markdown `>` blockquote continuation right below (never match TUI `│` lines!)
+	if idx+1 < len(lines) {
+		nextTr := strings.TrimSpace(lines[idx+1])
+		if nextTr == ">" || strings.HasPrefix(nextTr, "> ") {
+			return true
+		}
+	}
+	// Directly under a heading/bold/reply-header line
+	if idx > 0 {
+		prevTr := strings.TrimSpace(lines[idx-1])
+		if dtMdHeadingRe.MatchString(prevTr) || reDTStandaloneBld.MatchString(prevTr) || reDTReplyHeaderKw.MatchString(prevTr) {
+			return true
+		}
+	}
+	// Standard Markdown allows ONE blank line between a reply/section heading and a `>` blockquote
+	if idx >= 2 && strings.TrimSpace(lines[idx-1]) == "" {
+		prev2 := strings.TrimSpace(lines[idx-2])
+		if dtMdHeadingRe.MatchString(prev2) && reDTReplyHeaderKw.MatchString(prev2) {
+			return true
+		}
+		if reDTStandaloneBld.MatchString(prev2) && reDTReplyHeaderKw.MatchString(prev2) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractLatestTurnFromLiveScreen(liveScreen string) string {
+	if strings.TrimSpace(liveScreen) == "" {
+		return ""
+	}
+	// Bound regex work to the last 96 KB of a potentially 2 MiB live terminal buffer.
+	window := tailUTF8Bytes(liveScreen, 96*1024)
+	raw := strings.ReplaceAll(window, "\r\n", "\n")
+	if strings.ContainsRune(raw, '\x1b') {
+		raw = reDTAnsiSeq.ReplaceAllString(raw, "")
+	}
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	lines := strings.Split(raw, "\n")
+	lastPromptIdx := -1
+	inFence := false
+	for i, ln := range lines {
+		tr := strings.TrimSpace(ln)
+		if reDTCodeFenceLine.MatchString(tr) {
+			inFence = !inFence
+			continue
+		}
+		if inFence {
+			continue
+		}
+		if reDTPromptLine.MatchString(ln) {
+			if isLikelyMarkdownBlockquote(lines, i) {
+				continue
+			}
+			lastPromptIdx = i
+		}
+	}
+	startIdx := 0
+	if lastPromptIdx >= 0 {
+		startIdx = lastPromptIdx + 1
+		for startIdx < len(lines) {
+			tr := strings.TrimSpace(lines[startIdx])
+			if tr == "" {
+				startIdx++
+				break
+			}
+			if reDTToolCallLine.MatchString(tr) || reDTDurationLine.MatchString(tr) || strings.HasPrefix(tr, "#") || strings.HasPrefix(tr, "│") {
+				break
+			}
+			if strings.HasPrefix(lines[startIdx], "  ") {
+				startIdx++
+				continue
+			}
+			break
+		}
+	}
+	kept := make([]string, 0, len(lines)-startIdx)
+	for i := startIdx; i < len(lines); i++ {
+		tr := strings.TrimSpace(lines[i])
+		if reDTFooterChrome.MatchString(tr) {
+			break
+		}
+		if reDTToolCallLine.MatchString(tr) || reDTDurationLine.MatchString(tr) || reDTTransientTUI.MatchString(tr) {
+			continue
+		}
+		kept = append(kept, strings.TrimRight(lines[i], " \t"))
+	}
+	joined := strings.Join(kept, "\n")
+	joined = reDTMermaidBlock.ReplaceAllString(joined, "")
+	joined = reDTWriteGuard.ReplaceAllString(joined, "")
+	joined = reDTHardNoWrite.ReplaceAllString(joined, "")
+	joined = reDTSuggestCmtHd.ReplaceAllString(joined, "")
+	joined = reDTFileMdLink.ReplaceAllString(joined, "$1")
+	joined = dtMdBlankRunRe.ReplaceAllString(joined, "\n\n")
+	return strings.TrimSpace(joined)
+}
+
+func extractLatestTurnFromSteps(steps []domain.StepEvent) string {
+	if len(steps) == 0 {
+		return ""
+	}
+	lastUserIdx := -1
+	for i := len(steps) - 1; i >= 0; i-- {
+		k := strings.ToUpper(strings.TrimSpace(steps[i].Kind))
+		if k == "USER" && !strings.HasPrefix(strings.TrimSpace(steps[i].Title), "钉钉回复") {
+			lastUserIdx = i
+			break
+		}
+	}
+	for i := len(steps) - 1; i > lastUserIdx; i-- {
+		k := strings.ToUpper(strings.TrimSpace(steps[i].Kind))
+		if k != "OUT" {
+			continue
+		}
+		cleaned := cleanDingTalkDraftContent(firstNonEmptyStr(steps[i].Raw, steps[i].Title))
+		if len([]rune(cleaned)) >= 8 {
+			return cleaned
+		}
+	}
+	return ""
+}
+
+func isQuoteLine(ln string) (inner string, ok bool) {
+	tr := strings.TrimSpace(ln)
+	if tr == ">" || tr == "│" {
+		return "", true
+	}
+	if strings.HasPrefix(tr, ">") {
+		return strings.TrimPrefix(strings.TrimPrefix(tr, ">"), " "), true
+	}
+	if strings.HasPrefix(tr, "│") && !strings.Contains(tr[len("│"):], "│") {
+		return strings.TrimLeft(tr[len("│"):], " \t"), true
+	}
+	return "", false
+}
+
+// extractExplicitReplyBlock locates the LAST ready-to-send reply draft section inside an agent turn,
+// stopping cleanly at the end of its blockquote/code-fence or at the next section heading.
+func extractExplicitReplyBlock(text string) (draft string, heading string, ok bool) {
+	s := strings.ReplaceAll(strings.TrimSpace(text), "\r\n", "\n")
+	if s == "" {
+		return "", "", false
+	}
+	lines := strings.Split(s, "\n")
+	type matchCandidate struct {
+		heading string
+		draft   string
+	}
+	var best *matchCandidate
+	inFence := false
+
+	for i := 0; i < len(lines); i++ {
+		tr := strings.TrimSpace(lines[i])
+		if reDTCodeFenceLine.MatchString(tr) {
+			inFence = !inFence
+			continue
+		}
+		if inFence || tr == "" {
+			continue
+		}
+
+		if mIn := reDTInlineReply.FindStringSubmatch(tr); len(mIn) == 2 {
+			inlineBody := strings.TrimSpace(mIn[1])
+			var bodyLines []string
+			bodyLines = append(bodyLines, inlineBody)
+			endIdx := i
+			for j := i + 1; j < len(lines); j++ {
+				tj := strings.TrimSpace(lines[j])
+				if tj == "" || dtMdHeadingRe.MatchString(tj) || reDTStandaloneBld.MatchString(tj) || reDTInlineReply.MatchString(tj) || dtMdRuleRe.MatchString(tj) || reDTFooterChrome.MatchString(tj) {
+					break
+				}
+				bodyLines = append(bodyLines, strings.TrimRight(lines[j], " \t"))
+				endIdx = j
+			}
+			cand := cleanDingTalkDraftContent(strings.Join(bodyLines, "\n"))
+			if len([]rune(cand)) >= 8 {
+				hd := tr
+				if col := strings.IndexAny(tr, "：:"); col > 0 {
+					hd = strings.TrimSpace(tr[:col])
+				}
+				best = &matchCandidate{heading: hd, draft: cand}
+				i = endIdx
+			}
+			continue
+		}
+
+		var candHeading string
+		if mH := dtMdHeadingRe.FindStringSubmatch(tr); len(mH) == 2 {
+			candHeading = strings.TrimSpace(strings.NewReplacer("**", "", "__", "", "`", "").Replace(mH[1]))
+		} else if reDTStandaloneBld.MatchString(tr) {
+			candHeading = strings.TrimSpace(strings.TrimRight(strings.Trim(tr, "* "), "：:"))
+		} else if len([]rune(tr)) <= 48 &&
+			reDTReplyHeaderKw.MatchString(tr) &&
+			!strings.HasPrefix(tr, ">") && !strings.HasPrefix(tr, "│") &&
+			!strings.HasPrefix(tr, "-") && !strings.HasPrefix(tr, "•") && !strings.HasPrefix(tr, "*") &&
+			!reDTNumListLine.MatchString(tr) &&
+			!strings.ContainsAny(tr, "，。？！；;") {
+			candHeading = strings.TrimSpace(strings.TrimRight(tr, "：:"))
+		}
+		if candHeading == "" || !reDTReplyHeaderKw.MatchString(candHeading) {
+			continue
+		}
+		if reDTNonReplyHead.MatchString(candHeading) && !strings.Contains(candHeading, "可直接") {
+			continue
+		}
+
+		j := i + 1
+		for j < len(lines) && strings.TrimSpace(lines[j]) == "" {
+			j++
+		}
+		if j >= len(lines) {
+			continue
+		}
+		firstBodyTr := strings.TrimSpace(lines[j])
+		// Do not swallow a nested sub-heading (e.g. `## 钉钉回复草稿\n\n### 给 @陈念鹏 的私聊回复` or `**私聊回复 @陈念鹏：**` or inline reply); let the outer loop inspect it!
+		if dtMdHeadingRe.MatchString(firstBodyTr) || dtMdRuleRe.MatchString(firstBodyTr) ||
+			reDTInlineReply.MatchString(firstBodyTr) ||
+			(reDTStandaloneBld.MatchString(firstBodyTr) && reDTReplyHeaderKw.MatchString(firstBodyTr)) {
+			continue
+		}
+
+		var extracted string
+		endIdx := j
+		if _, isQ := isQuoteLine(lines[j]); isQ {
+			var qLines []string
+			for k := j; k < len(lines); k++ {
+				if inner, okQ := isQuoteLine(lines[k]); okQ {
+					qLines = append(qLines, inner)
+					endIdx = k
+					continue
+				}
+				if strings.TrimSpace(lines[k]) == "" && k+1 < len(lines) {
+					if _, nextQ := isQuoteLine(lines[k+1]); nextQ {
+						qLines = append(qLines, "")
+						endIdx = k
+						continue
+					}
+				}
+				break
+			}
+			extracted = cleanDingTalkDraftContent(strings.Join(qLines, "\n"))
+		} else if reDTCodeFenceLine.MatchString(firstBodyTr) {
+			var cLines []string
+			for k := j + 1; k < len(lines); k++ {
+				endIdx = k
+				if reDTCodeFenceLine.MatchString(strings.TrimSpace(lines[k])) {
+					break
+				}
+				cLines = append(cLines, strings.TrimRight(lines[k], " \t"))
+			}
+			extracted = cleanDingTalkDraftContent(strings.Join(cLines, "\n"))
+		} else {
+			var pLines []string
+			localInFence := false
+			for k := j; k < len(lines); k++ {
+				tk := strings.TrimSpace(lines[k])
+				if reDTCodeFenceLine.MatchString(tk) {
+					localInFence = !localInFence
+					pLines = append(pLines, strings.TrimRight(lines[k], " \t"))
+					endIdx = k
+					continue
+				}
+				if !localInFence && k > j {
+					if dtMdHeadingRe.MatchString(tk) || dtMdRuleRe.MatchString(tk) || reDTInlineReply.MatchString(tk) || reDTFooterChrome.MatchString(tk) {
+						break
+					}
+					if reDTStandaloneBld.MatchString(tk) && (reDTNonReplyHead.MatchString(tk) || reDTReplyHeaderKw.MatchString(tk) || (!strings.HasSuffix(strings.TrimRight(tk, "* "), "：") && !strings.HasSuffix(strings.TrimRight(tk, "* "), ":"))) {
+						break
+					}
+				}
+				pLines = append(pLines, strings.TrimRight(lines[k], " \t"))
+				endIdx = k
+			}
+			extracted = cleanDingTalkDraftContent(strings.Join(pLines, "\n"))
+		}
+
+		if len([]rune(extracted)) >= 8 {
+			best = &matchCandidate{heading: candHeading, draft: extracted}
+			i = endIdx
+		}
+	}
+
+	if best == nil {
+		return "", "", false
+	}
+	return best.draft, best.heading, true
+}
+
+func extractRecipientHints(heading, draft string) (wantMode string, personHints []string, groupHints []string) {
+	hd := strings.TrimSpace(heading)
+	if hd != "" {
+		if strings.Contains(hd, "私聊") || strings.Contains(hd, "单聊") {
+			wantMode = "dm"
+		} else if strings.Contains(hd, "发群") || strings.Contains(hd, "群里") || strings.Contains(hd, "群内") || strings.Contains(hd, "群通知") {
+			wantMode = "group"
+		}
+	}
+
+	seenPerson := map[string]bool{}
+	addPerson := func(raw string) {
+		name := strings.TrimSpace(strings.Trim(raw, "@`「」《》()（）:：,，。"))
+		if !isPlausiblePersonName(name) {
+			return
+		}
+		low := strings.ToLower(name)
+		if seenPerson[low] {
+			return
+		}
+		seenPerson[low] = true
+		personHints = append(personHints, name)
+	}
+
+	seenGroup := map[string]bool{}
+	addGroup := func(raw string) {
+		g := strings.TrimSpace(strings.Trim(raw, "「」《》“”\"'()（）:：,，。"))
+		if len([]rune(g)) < 2 || seenGroup[strings.ToLower(g)] {
+			return
+		}
+		seenGroup[strings.ToLower(g)] = true
+		groupHints = append(groupHints, g)
+	}
+
+	for _, m := range reDTDirectToGroup.FindAllStringSubmatch(hd, -1) {
+		if len(m) >= 2 {
+			addGroup(m[1])
+			if wantMode == "" {
+				wantMode = "group"
 			}
 		}
 	}
-	return nil
+	for _, m := range reDTAtMention.FindAllStringSubmatch(hd, -1) {
+		if len(m) >= 2 {
+			addPerson(m[1])
+		}
+	}
+	for _, m := range reDTDirectToName.FindAllStringSubmatch(hd, -1) {
+		if len(m) >= 2 {
+			addPerson(m[1])
+		}
+	}
+	for _, m := range reDTAtMention.FindAllStringSubmatch(draft, -1) {
+		if len(m) >= 2 {
+			addPerson(m[1])
+		}
+	}
+	return wantMode, personHints, groupHints
+}
+
+func shortDraftRevision(source, draft string) string {
+	if strings.TrimSpace(draft) == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(source + "\x00" + draft))
+	return hex.EncodeToString(sum[:6])
+}
+
+// ExtractLatestAgentReplyDraft extracts the freshest ready-to-send reply draft and recipient hints
+// strictly from the agent's latest output turn, avoiding stale early turns or internal tool logs.
+func ExtractLatestAgentReplyDraft(task *domain.Task) AgentReplyDraftExtraction {
+	if task == nil {
+		return AgentReplyDraftExtraction{}
+	}
+	liveTail := extractLatestTurnFromLiveScreen(task.LiveScreen)
+
+	var out AgentReplyDraftExtraction
+	if liveTail != "" {
+		if draft, hd, ok := extractExplicitReplyBlock(liveTail); ok {
+			out.Draft = draft
+			out.Heading = hd
+			out.Source = "reply_block"
+			out.SourceNote = "已提取最新回复中的「" + truncate(hd, 24) + "」"
+			out.LatestTurn = truncate(liveTail, 4000)
+			out.WantMode, out.PersonHints, out.GroupHints = extractRecipientHints(out.Heading, out.Draft)
+			out.Revision = shortDraftRevision(out.Source, out.Draft)
+			return out
+		}
+	}
+
+	stepTail := extractLatestTurnFromSteps(task.Steps)
+	summaryClean := cleanDingTalkDraftContent(task.Summary)
+
+	latestTurn := firstNonEmptyStr(liveTail, stepTail, summaryClean)
+	if liveTail != "" && summaryClean != "" && len([]rune(liveTail)) >= 40 && strings.Contains(summaryClean, liveTail) {
+		latestTurn = summaryClean
+	}
+	out.LatestTurn = truncate(latestTurn, 4000)
+
+	tailSample := ""
+	if liveTail != "" {
+		liveRunes := []rune(liveTail)
+		if len(liveRunes) > 24 {
+			tailSample = string(liveRunes[len(liveRunes)-24:])
+		} else {
+			tailSample = liveTail
+		}
+	}
+	stepSuperseded := tailSample != "" && stepTail != "" && !strings.Contains(stepTail, tailSample)
+	if out.Draft == "" && stepTail != "" && !stepSuperseded {
+		if draft, hd, ok := extractExplicitReplyBlock(stepTail); ok {
+			out.Draft = draft
+			out.Heading = hd
+			out.Source = "reply_block"
+			out.SourceNote = "已提取最新回复中的「" + truncate(hd, 24) + "」"
+		}
+	}
+	summarySuperseded := tailSample != "" && summaryClean != "" && !strings.Contains(summaryClean, tailSample)
+	if out.Draft == "" && summaryClean != "" && !summarySuperseded {
+		if draft, hd, ok := extractExplicitReplyBlock(summaryClean); ok {
+			out.Draft = draft
+			out.Heading = hd
+			out.Source = "reply_block"
+			out.SourceNote = "已提取摘要中的「" + truncate(hd, 24) + "」"
+		}
+	}
+
+	if out.Draft == "" {
+		if liveTail != "" {
+			out.Draft = truncate(liveTail, 4000)
+			out.Source = "latest_turn"
+			out.SourceNote = "已填充智能体最新一轮输出"
+		} else if stepTail != "" {
+			out.Draft = truncate(stepTail, 4000)
+			out.Source = "latest_turn"
+			out.SourceNote = "已填充智能体最新一轮输出"
+		} else if summaryClean != "" {
+			out.Draft = truncate(summaryClean, 4000)
+			out.Source = "summary"
+			out.SourceNote = "已填充任务执行摘要"
+		}
+	}
+
+	out.WantMode, out.PersonHints, out.GroupHints = extractRecipientHints(out.Heading, out.Draft)
+	out.Revision = shortDraftRevision(out.Source, out.Draft)
+	return out
+}
+
+func matchGroupByName(groups []domain.DingTalkGroupOption, rawName string) *domain.DingTalkGroupOption {
+	q := strings.ToLower(strings.TrimSpace(rawName))
+	if q == "" || len(groups) == 0 {
+		return nil
+	}
+	for i := range groups {
+		if strings.ToLower(strings.TrimSpace(groups[i].Name)) == q {
+			cp := groups[i]
+			return &cp
+		}
+	}
+	var best *domain.DingTalkGroupOption
+	for i := range groups {
+		nm := strings.ToLower(strings.TrimSpace(groups[i].Name))
+		if nm == "" || strings.HasPrefix(nm, "工作通知:") {
+			continue
+		}
+		if strings.Contains(nm, q) || (len([]rune(nm)) >= 3 && strings.Contains(q, nm)) {
+			if best == nil || len(groups[i].Name) < len(best.Name) {
+				cp := groups[i]
+				best = &cp
+			}
+		}
+	}
+	return best
+}
+
+func latestConfirmedDingTalkLinkedContext(task *domain.Task) *domain.LinkedContext {
+	if task == nil || len(task.LinkedContexts) == 0 {
+		return nil
+	}
+	var best *domain.LinkedContext
+	for i := range task.LinkedContexts {
+		lc := &task.LinkedContexts[i]
+		if !strings.EqualFold(strings.TrimSpace(lc.Kind), "dingtalk") {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(lc.State), "confirmed") {
+			continue
+		}
+		if strings.TrimSpace(lc.CID) == "" && strings.TrimSpace(lc.Channel) == "" && strings.TrimSpace(lc.Author) == "" {
+			continue
+		}
+		if best == nil || lc.UpdatedAt.After(best.UpdatedAt) {
+			best = lc
+		}
+	}
+	return best
 }
 
 // ResolveDingTalkReplyContext inspects a task and resolves exact DingTalk conversation type (group/dm),
-// original message quote details, sender openDingTalkId, default @requester, and group members.
+// original message quote details, sender openDingTalkId, smart inferred targets/@mentions, group members,
+// and the agent's freshest reply draft.
 func ResolveDingTalkReplyContext(ctx context.Context, cfg domain.AppSettings, task *domain.Task) (domain.DingTalkReplyContext, error) {
 	if task == nil {
 		return domain.DingTalkReplyContext{SourceMode: "none", TargetMode: "group"}, nil
@@ -751,6 +1715,13 @@ func ResolveDingTalkReplyContext(ctx context.Context, cfg domain.AppSettings, ta
 		RefSenderName: strings.TrimSpace(task.SourceRequester),
 	}
 
+	extracted := ExtractLatestAgentReplyDraft(task)
+	out.SuggestedDraft = extracted.Draft
+	out.DraftSource = extracted.Source
+	out.DraftSourceNote = extracted.SourceNote
+	out.DraftRevision = extracted.Revision
+	out.LatestAgentText = truncate(extracted.LatestTurn, 2400)
+
 	cid, msgID := ParseDingTalkAnchor(task.DingTalkAnchor)
 	if cid == "" {
 		cid, msgID = ParseDingTalkAnchor(task.ExternalID)
@@ -758,118 +1729,370 @@ func ResolveDingTalkReplyContext(ctx context.Context, cfg domain.AppSettings, ta
 	if cid == "" {
 		cid, msgID = ParseDingTalkAnchor(task.Description)
 	}
+	fromLinkedCtx := false
+	var linkedCtx *domain.LinkedContext
+	if cid == "" && msgID == "" {
+		if lc := latestConfirmedDingTalkLinkedContext(task); lc != nil {
+			linkedCtx = lc
+			fromLinkedCtx = true
+			cid = strings.TrimSpace(lc.CID)
+			msgID = strings.TrimSpace(lc.MsgID)
+			if strings.HasPrefix(msgID, "ts_") || isAllDigits(msgID) {
+				msgID = ""
+			}
+			if cid == "" && lc.SourceRef != "" {
+				ref := strings.TrimSpace(lc.SourceRef)
+				if !strings.HasPrefix(ref, "dtlog:") {
+					anchorStr := ref
+					if !strings.HasPrefix(anchorStr, "dingtalk:") {
+						anchorStr = "dingtalk:" + anchorStr
+					}
+					pCid, pMsg := ParseDingTalkAnchor(anchorStr)
+					if strings.HasPrefix(pCid, "cid") {
+						cid = pCid
+						if msgID == "" && pMsg != "" && !strings.HasPrefix(pMsg, "ts_") {
+							msgID = pMsg
+						}
+					}
+				}
+			}
+			if out.RefSenderName == "" && strings.TrimSpace(lc.Author) != "" {
+				out.RefSenderName = strings.TrimSpace(lc.Author)
+			}
+		}
+	}
 	out.RefConvID = cid
 	out.RefMsgID = msgID
 
-	isDingTalkOrigin := task.Source == domain.SourceDingTalkDida || cid != "" || msgID != ""
-	if !isDingTalkOrigin {
-		return out, nil
-	}
-
 	bin := FindDWSBinary(cfg.DWSPath)
-	var (
-		convTitle  string
-		singleChat bool
-		hasConv    bool
-		mConvID    string
-		mSenderID  string
-		mSenderNm  string
-		mText      string
-		hasMsg     bool
-	)
-	if bin != "" && (cid != "" || msgID != "") {
-		var wg sync.WaitGroup
-		if cid != "" {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				convTitle, singleChat, hasConv = fetchDingTalkConversationInfo(ctx, bin, cid)
-			}()
-		}
-		if msgID != "" {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				mConvID, mSenderID, mSenderNm, mText, hasMsg = fetchDingTalkMessageBrief(ctx, bin, msgID)
-			}()
-		}
-		wg.Wait()
+	isDingTalkOrigin := task.Source == domain.SourceDingTalkDida || cid != "" || msgID != "" || linkedCtx != nil
+
+	cachedDir := func() domain.DingTalkDirectory {
+		dtDirMu.Lock()
+		people := mergeDingTalkPeopleLists(dtDirCache.People, dtKnownPeople)
+		groups := append([]domain.DingTalkGroupOption(nil), dtDirCache.Groups...)
+		dtDirMu.Unlock()
+		return domain.DingTalkDirectory{Groups: groups, People: people}
 	}
 
-	if hasMsg {
-		if cid == "" && mConvID != "" {
-			cid = mConvID
-			out.RefConvID = cid
-			if bin != "" && !hasConv {
-				convTitle, singleChat, hasConv = fetchDingTalkConversationInfo(ctx, bin, cid)
+	loadDir := func() domain.DingTalkDirectory {
+		snap := cachedDir()
+		if bin == "" {
+			return snap
+		}
+		// If cache is already warm, return instantaneously; if cold, join singleflight with a tight 3.5s budget
+		// so modal open stays snappy (UI also triggers listDingTalkDirectory in parallel and backfills IDs on finish).
+		dCtx, dCancel := context.WithTimeout(ctx, 3500*time.Millisecond)
+		defer dCancel()
+		if dir, err := ListDingTalkDirectory(dCtx, cfg, false); err == nil {
+			return dir
+		}
+		return cachedDir()
+	}
+
+	if isDingTalkOrigin {
+		var (
+			convTitle  string
+			singleChat bool
+			hasConv    bool
+			mConvID    string
+			mSenderID  string
+			mSenderNm  string
+			mText      string
+			hasMsg     bool
+		)
+		if bin != "" && (cid != "" || msgID != "") {
+			var wg sync.WaitGroup
+			if cid != "" {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					convTitle, singleChat, hasConv = fetchDingTalkConversationInfo(ctx, bin, cid)
+				}()
+			}
+			if msgID != "" {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					mConvID, mSenderID, mSenderNm, mText, hasMsg = fetchDingTalkMessageBrief(ctx, bin, msgID)
+				}()
+			}
+			wg.Wait()
+		}
+
+		if hasMsg {
+			if cid == "" && mConvID != "" {
+				cid = mConvID
+				out.RefConvID = cid
+				if bin != "" && !hasConv {
+					convTitle, singleChat, hasConv = fetchDingTalkConversationInfo(ctx, bin, cid)
+				}
+			}
+			if mSenderID != "" {
+				out.RefSenderID = mSenderID
+			}
+			if mSenderNm != "" {
+				out.RefSenderName = mSenderNm
+			}
+			out.RefText = truncate(strings.TrimSpace(mText), 4000)
+		} else if linkedCtx != nil && out.RefText == "" {
+			out.RefText = truncate(strings.TrimSpace(firstNonEmptyStr(linkedCtx.Detail, linkedCtx.Summary)), 1200)
+		}
+
+		isDM := false
+		if hasConv {
+			isDM = singleChat
+		} else if !fromLinkedCtx && (strings.EqualFold(task.DingTalkConvType, "dm") || strings.EqualFold(task.DingTalkConvType, "direct")) {
+			isDM = true
+		} else if !fromLinkedCtx && strings.EqualFold(task.DingTalkConvType, "group") {
+			isDM = false
+		} else {
+			ch := strings.TrimSpace(task.SourceChannel)
+			req := strings.TrimSpace(task.SourceRequester)
+			if linkedCtx != nil {
+				ch = strings.TrimSpace(firstNonEmptyStr(linkedCtx.Channel, ch))
+				req = strings.TrimSpace(firstNonEmptyStr(linkedCtx.Author, req))
+			}
+			if ch == "" || ch == "单聊" || (req != "" && strings.EqualFold(ch, req)) {
+				isDM = true
 			}
 		}
-		if mSenderID != "" {
-			out.RefSenderID = mSenderID
+
+		out.CanQuote = msgID != ""
+		if isDM {
+			out.SourceMode = "dm"
+			out.TargetMode = "dm"
+			linkedCh := ""
+			if linkedCtx != nil {
+				linkedCh = strings.TrimSpace(linkedCtx.Channel)
+			}
+			out.TargetName = firstNonEmptyStr(out.RefSenderName, convTitle, task.SourceRequester, linkedCh, task.SourceChannel)
+			out.TargetID = out.RefSenderID
+			if fromLinkedCtx {
+				out.TargetReason = "来自关联钉钉单聊"
+			} else {
+				out.TargetReason = "来自原钉钉单聊"
+			}
+		} else {
+			out.SourceMode = "group"
+			out.TargetMode = "group"
+			linkedCh := ""
+			if linkedCtx != nil {
+				linkedCh = strings.TrimSpace(linkedCtx.Channel)
+			}
+			out.TargetName = firstNonEmptyStr(convTitle, linkedCh, task.SourceChannel, cid)
+			out.TargetID = cid
+			if fromLinkedCtx {
+				out.TargetReason = "来自关联钉钉群聊"
+			} else {
+				out.TargetReason = "来自原钉钉群消息"
+			}
+			if bin != "" && (cid != "" || out.TargetName != "") {
+				mCtx, mCancel := context.WithTimeout(ctx, 7*time.Second)
+				members, _ := ListDingTalkGroupMembers(mCtx, cfg, cid, out.TargetName)
+				mCancel()
+				out.GroupMembers = members
+			}
 		}
-		if mSenderNm != "" {
-			out.RefSenderName = mSenderNm
-		}
-		out.RefText = truncate(strings.TrimSpace(mText), 4000)
 	}
 
-	// Determine authoritative conversation type: DingTalk conversationInfo > persisted DingTalkConvType > heuristic.
-	isDM := false
-	if hasConv {
-		isDM = singleChat
-	} else if strings.EqualFold(task.DingTalkConvType, "dm") || strings.EqualFold(task.DingTalkConvType, "direct") {
-		isDM = true
-	} else if strings.EqualFold(task.DingTalkConvType, "group") {
-		isDM = false
-	} else {
-		ch := strings.TrimSpace(task.SourceChannel)
-		req := strings.TrimSpace(task.SourceRequester)
-		if ch == "" || ch == "单聊" || (req != "" && strings.EqualFold(ch, req)) {
-			isDM = true
+	// Start from instant in-memory cache + known store contacts; only wait on a live directory crawl when needed.
+	dir := cachedDir()
+	allPeople := mergeDingTalkPeopleLists(out.GroupMembers, dir.People)
+	unresolvedPersonHint := false
+	for _, ph := range extracted.PersonHints {
+		if matchPersonByName(allPeople, ph) == nil {
+			unresolvedPersonHint = true
+			break
 		}
 	}
-
-	out.CanQuote = msgID != ""
-	if isDM {
-		out.SourceMode = "dm"
-		out.TargetMode = "dm"
-		out.TargetName = firstNonEmptyStr(out.RefSenderName, convTitle, task.SourceRequester, task.SourceChannel)
-		out.TargetID = out.RefSenderID
-		return out, nil
+	unresolvedGroupHint := false
+	for _, gh := range extracted.GroupHints {
+		if matchGroupByName(dir.Groups, gh) == nil {
+			unresolvedGroupHint = true
+			break
+		}
+	}
+	needLiveDir := unresolvedGroupHint ||
+		(unresolvedPersonHint && (extracted.WantMode == "dm" || out.SourceMode != "group" || len(out.GroupMembers) == 0 || (extracted.Heading != "" && extracted.WantMode != "group"))) ||
+		(out.SourceMode == "none" && (strings.TrimSpace(task.SourceChannel) != "" || strings.TrimSpace(task.SourceRequester) != "") && (len(dir.Groups) == 0 || (strings.TrimSpace(task.SourceRequester) != "" && matchPersonByName(allPeople, task.SourceRequester) == nil))) ||
+		(out.TargetMode == "dm" && out.TargetID == "" && out.TargetName != "" && matchPersonByName(allPeople, out.TargetName) == nil)
+	if needLiveDir {
+		dir = loadDir()
+		allPeople = mergeDingTalkPeopleLists(out.GroupMembers, dir.People)
 	}
 
-	out.SourceMode = "group"
-	out.TargetMode = "group"
-	out.TargetName = firstNonEmptyStr(convTitle, task.SourceChannel, cid)
-	out.TargetID = cid
-
-	if bin != "" && (cid != "" || out.TargetName != "") {
-		mCtx, mCancel := context.WithTimeout(ctx, 7*time.Second)
-		members, _ := ListDingTalkGroupMembers(mCtx, cfg, cid, out.TargetName)
-		mCancel()
-		out.GroupMembers = members
-	}
-
-	// Resolve default @requester for group replies
-	if out.RefSenderID != "" {
-		nm := out.RefSenderName
-		for _, m := range out.GroupMembers {
-			if m.OpenDingTalkID == out.RefSenderID {
-				nm = firstNonEmptyStr(m.DisplayName, m.Name, nm)
+	switchedGroup := false
+	if len(extracted.GroupHints) > 0 {
+		for _, gh := range extracted.GroupHints {
+			if mg := matchGroupByName(dir.Groups, gh); mg != nil {
+				if mg.ID != out.TargetID {
+					switchedGroup = true
+					out.TargetMode = "group"
+					out.TargetName = mg.Name
+					out.TargetID = mg.ID
+					out.CanQuote = out.RefMsgID != "" && out.RefConvID != "" && out.RefConvID == mg.ID
+					out.TargetReason = "识别自最新回复草稿（群聊）"
+					if bin != "" {
+						mCtx, mCancel := context.WithTimeout(ctx, 5*time.Second)
+						members, _ := ListDingTalkGroupMembers(mCtx, cfg, mg.ID, mg.Name)
+						mCancel()
+						out.GroupMembers = members
+						allPeople = mergeDingTalkPeopleLists(out.GroupMembers, dir.People)
+					}
+				}
 				break
 			}
 		}
-		out.DefaultMention = &domain.DingTalkMention{
-			OpenDingTalkID: out.RefSenderID,
-			Name:           firstNonEmptyStr(nm, task.SourceRequester),
+	}
+
+	var unmatchedPersonFallback string
+	if len(extracted.PersonHints) > 0 {
+		primaryHint := extracted.PersonHints[0]
+		matchedInGroup := matchPersonByName(out.GroupMembers, primaryHint)
+		matchedAny := matchedInGroup
+		if matchedAny == nil {
+			matchedAny = matchPersonByName(allPeople, primaryHint)
 		}
-	} else if matched := matchPersonByName(out.GroupMembers, firstNonEmptyStr(out.RefSenderName, task.SourceRequester)); matched != nil {
-		out.RefSenderID = matched.OpenDingTalkID
-		out.DefaultMention = &domain.DingTalkMention{
-			OpenDingTalkID: matched.OpenDingTalkID,
-			Name:           firstNonEmptyStr(matched.DisplayName, matched.Name),
+
+		shouldSwitchToDM := false
+		if extracted.WantMode == "dm" {
+			shouldSwitchToDM = true
+		} else if out.SourceMode != "group" && extracted.WantMode != "group" {
+			if matchedAny != nil {
+				shouldSwitchToDM = true
+			} else {
+				// Defer unmatched hint until after SourceChannel/SourceRequester fallback runs.
+				unmatchedPersonFallback = primaryHint
+			}
+		} else if out.SourceMode == "group" && len(out.GroupMembers) > 0 && extracted.Heading != "" && extracted.WantMode != "group" && matchedInGroup == nil && matchedAny != nil {
+			shouldSwitchToDM = true
+		}
+
+		if shouldSwitchToDM {
+			out.TargetMode = "dm"
+			if matchedAny != nil {
+				out.TargetName = firstNonEmptyStr(matchedAny.Name, matchedAny.DisplayName, primaryHint)
+				out.TargetID = matchedAny.OpenDingTalkID
+			} else {
+				out.TargetName = primaryHint
+				out.TargetID = ""
+			}
+			origDMName := firstNonEmptyStr(out.RefSenderName, task.SourceRequester)
+			isSameDMName := out.SourceMode == "dm" && origDMName != "" && strings.EqualFold(strings.TrimSpace(out.TargetName), origDMName)
+			if out.TargetID == "" && isSameDMName && out.RefSenderID != "" {
+				out.TargetID = out.RefSenderID
+			}
+			sameDM := false
+			if out.SourceMode == "dm" && out.RefMsgID != "" {
+				if out.RefSenderID != "" && out.TargetID != "" {
+					sameDM = out.TargetID == out.RefSenderID
+				} else if isSameDMName {
+					sameDM = true
+					if out.RefSenderID == "" && out.TargetID != "" {
+						out.RefSenderID = out.TargetID
+					}
+				}
+			}
+			out.CanQuote = sameDM
+			out.TargetReason = "识别自最新回复草稿（单聊 · " + out.TargetName + "）"
 		}
 	}
+
+	if out.TargetName == "" && out.SourceMode == "none" {
+		if ch := strings.TrimSpace(task.SourceChannel); ch != "" {
+			if mg := matchGroupByName(dir.Groups, ch); mg != nil {
+				out.TargetMode = "group"
+				out.TargetName = mg.Name
+				out.TargetID = mg.ID
+				out.TargetReason = "匹配来源群聊"
+				if bin != "" {
+					mCtx, mCancel := context.WithTimeout(ctx, 5*time.Second)
+					members, _ := ListDingTalkGroupMembers(mCtx, cfg, mg.ID, mg.Name)
+					mCancel()
+					out.GroupMembers = members
+				}
+			}
+		}
+		if out.TargetName == "" {
+			if req := strings.TrimSpace(task.SourceRequester); req != "" {
+				if mp := matchPersonByName(allPeople, req); mp != nil {
+					out.TargetMode = "dm"
+					out.TargetName = firstNonEmptyStr(mp.Name, mp.DisplayName, req)
+					out.TargetID = mp.OpenDingTalkID
+					out.TargetReason = "匹配任务提出人（单聊）"
+				}
+			}
+		}
+		if out.TargetName == "" && unmatchedPersonFallback != "" {
+			out.TargetMode = "dm"
+			out.TargetName = unmatchedPersonFallback
+			out.TargetID = ""
+			out.TargetReason = "识别自最新回复草稿（单聊 · " + out.TargetName + "）"
+		}
+	}
+
+	if out.TargetMode == "dm" && out.TargetID == "" && out.TargetName != "" {
+		if mp := matchPersonByName(allPeople, out.TargetName); mp != nil && mp.OpenDingTalkID != "" {
+			out.TargetID = mp.OpenDingTalkID
+			if strings.TrimSpace(mp.Name) != "" {
+				out.TargetName = mp.Name
+			}
+			if out.SourceMode == "dm" && out.RefSenderID == "" && strings.EqualFold(strings.TrimSpace(out.TargetName), firstNonEmptyStr(out.RefSenderName, task.SourceRequester)) {
+				out.RefSenderID = mp.OpenDingTalkID
+			}
+		}
+	}
+
+	if out.TargetMode == "group" {
+		var mentions []domain.DingTalkMention
+		seenAt := map[string]bool{}
+		addMention := func(oid, name string) {
+			oid = strings.TrimSpace(oid)
+			if oid == "" || seenAt[oid] {
+				return
+			}
+			seenAt[oid] = true
+			mentions = append(mentions, domain.DingTalkMention{
+				OpenDingTalkID: oid,
+				Name:           strings.TrimSpace(name),
+			})
+		}
+		mentionPool := out.GroupMembers
+		if len(mentionPool) == 0 {
+			mentionPool = allPeople
+		}
+		for _, hint := range extracted.PersonHints {
+			if mp := matchPersonByName(mentionPool, hint); mp != nil {
+				addMention(mp.OpenDingTalkID, firstNonEmptyStr(mp.Name, mp.DisplayName, hint))
+			}
+		}
+		sameOrigGroup := !switchedGroup && out.SourceMode == "group" && (out.TargetID == "" || out.RefConvID == "" || out.TargetID == out.RefConvID)
+		if sameOrigGroup {
+			if out.RefSenderID != "" {
+				nm := out.RefSenderName
+				for _, m := range out.GroupMembers {
+					if m.OpenDingTalkID == out.RefSenderID {
+						nm = firstNonEmptyStr(m.Name, m.DisplayName, nm)
+						break
+					}
+				}
+				addMention(out.RefSenderID, firstNonEmptyStr(nm, task.SourceRequester))
+			} else if matched := matchPersonByName(out.GroupMembers, firstNonEmptyStr(out.RefSenderName, task.SourceRequester)); matched != nil {
+				out.RefSenderID = matched.OpenDingTalkID
+				addMention(matched.OpenDingTalkID, firstNonEmptyStr(matched.Name, matched.DisplayName))
+			}
+		}
+		if len(mentions) > 0 {
+			out.DefaultMentions = mentions
+			cp := mentions[0]
+			out.DefaultMention = &cp
+			if out.TargetReason != "" && len(extracted.PersonHints) > 0 && !strings.Contains(out.TargetReason, "@") {
+				out.TargetReason += " · 自动 @" + mentions[0].Name
+			}
+		}
+	}
+
 	return out, nil
 }
 
@@ -940,21 +2163,178 @@ func SearchDingTalkGroups(ctx context.Context, cfg domain.AppSettings, query str
 	return out, nil
 }
 
-func ensureMentionPlaceholders(content string, atIDs []string) string {
-	if len(atIDs) == 0 {
+func isASCIIIdentOrEmailChar(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+		r == '_' || r == '.' || r == '-' || r == '+' || r == '%'
+}
+
+func isMentionBoundaryBefore(s string, pos int) bool {
+	if pos <= 0 {
+		return true
+	}
+	r, _ := utf8.DecodeLastRuneInString(s[:pos])
+	return !isASCIIIdentOrEmailChar(r)
+}
+
+func isMentionBoundaryAfter(s string, end int, name string) bool {
+	if end >= len(s) {
+		return true
+	}
+	nextR, _ := utf8.DecodeRuneInString(s[end:])
+	lastNameR, _ := utf8.DecodeLastRuneInString(name)
+	// If the mention name ends with an ASCII letter/digit, only block adjacent ASCII ident chars
+	// (so "@Alice请看" matches while "@AliceSmith" does not).
+	if lastNameR < 128 {
+		return !((nextR >= 'a' && nextR <= 'z') || (nextR >= 'A' && nextR <= 'Z') || (nextR >= '0' && nextR <= '9') || nextR == '_')
+	}
+	return !(unicode.IsLetter(nextR) || unicode.IsDigit(nextR) || nextR == '_')
+}
+
+// matchPrefixFoldRuneAligned checks whether `s` begins with `needle` (case-insensitive via strings.EqualFold)
+// and returns the exact byte length consumed in `s`, avoiding byte-offset drift from Unicode case folding (e.g. 'İ').
+func matchPrefixFoldRuneAligned(s, needle string) (int, bool) {
+	nRunes := []rune(needle)
+	off := 0
+	for _, nr := range nRunes {
+		if off >= len(s) {
+			return 0, false
+		}
+		sr, sz := utf8.DecodeRuneInString(s[off:])
+		if sr == utf8.RuneError && sz == 1 {
+			return 0, false
+		}
+		if sr != nr && !strings.EqualFold(string(sr), string(nr)) {
+			return 0, false
+		}
+		off += sz
+	}
+	return off, true
+}
+
+func replaceMentionLiteralInPlace(text, name, tag string) (string, bool) {
+	if name == "" {
+		return text, false
+	}
+	// Try backtick-wrapped `@Name` first, then bare @Name, scanning directly over `text` so slice indices stay exact.
+	for _, wrapped := range []bool{true, false} {
+		var prefix, needle string
+		if wrapped {
+			prefix = "`@"
+			needle = "`@" + name + "`"
+		} else {
+			prefix = "@"
+			needle = "@" + name
+		}
+		searchFrom := 0
+		for searchFrom < len(text) {
+			rel := strings.Index(text[searchFrom:], prefix)
+			if rel < 0 {
+				break
+			}
+			pos := searchFrom + rel
+			if matchLen, ok := matchPrefixFoldRuneAligned(text[pos:], needle); ok {
+				end := pos + matchLen
+				okBefore := wrapped || isMentionBoundaryBefore(text, pos)
+				okAfter := wrapped || isMentionBoundaryAfter(text, end, name)
+				if okBefore && okAfter {
+					return text[:pos] + tag + text[end:], true
+				}
+			}
+			searchFrom = pos + len(prefix)
+		}
+	}
+	return text, false
+}
+
+func ensureMentionPlaceholders(content string, mentions []domain.DingTalkMention) string {
+	if len(mentions) == 0 {
 		return content
 	}
-	var missing []string
-	for _, id := range atIDs {
+	type mentionItem struct {
+		id       string
+		tag      string
+		variants []string
+		matched  bool
+	}
+	items := make([]*mentionItem, 0, len(mentions))
+	seenID := map[string]bool{}
+	for _, m := range mentions {
+		id := strings.TrimSpace(m.OpenDingTalkID)
+		if id == "" || seenID[id] {
+			continue
+		}
+		seenID[id] = true
 		tag := "<@" + id + ">"
-		if !strings.Contains(content, tag) {
-			missing = append(missing, tag)
+		it := &mentionItem{
+			id:      id,
+			tag:     tag,
+			matched: strings.Contains(content, tag),
+		}
+		cand := strings.TrimSpace(m.Name)
+		if cand != "" {
+			seenV := map[string]bool{}
+			addV := func(v string) {
+				v = strings.TrimSpace(v)
+				if v == "" || seenV[strings.ToLower(v)] {
+					return
+				}
+				seenV[strings.ToLower(v)] = true
+				it.variants = append(it.variants, v)
+			}
+			addV(cand)
+			if idx := strings.IndexAny(cand, "(（"); idx > 0 {
+				base := strings.TrimSpace(cand[:idx])
+				_, sz := utf8.DecodeRuneInString(cand[idx:])
+				inner := strings.Trim(strings.TrimSpace(cand[idx+sz:]), ")）")
+				if base != "" && inner != "" {
+					addV(base + "(" + inner + ")")
+					addV(base + "（" + inner + "）")
+				}
+				addV(base)
+				addV(inner)
+			}
+		}
+		items = append(items, it)
+	}
+
+	// Replace longest candidate names first across all mentions so "@张三丰" is matched before "@张三".
+	type candidate struct {
+		item *mentionItem
+		name string
+		rlen int
+	}
+	var cands []candidate
+	for _, it := range items {
+		if it.matched {
+			continue
+		}
+		for _, v := range it.variants {
+			cands = append(cands, candidate{item: it, name: v, rlen: utf8.RuneCountInString(v)})
+		}
+	}
+	sort.SliceStable(cands, func(i, j int) bool { return cands[i].rlen > cands[j].rlen })
+
+	out := content
+	for _, c := range cands {
+		if c.item.matched {
+			continue
+		}
+		if next, ok := replaceMentionLiteralInPlace(out, c.name, c.item.tag); ok {
+			out = next
+			c.item.matched = true
+		}
+	}
+
+	var missing []string
+	for _, it := range items {
+		if !it.matched {
+			missing = append(missing, it.tag)
 		}
 	}
 	if len(missing) == 0 {
-		return content
+		return out
 	}
-	return strings.Join(missing, " ") + " " + content
+	return strings.Join(missing, " ") + " " + out
 }
 
 func formatClipboardMentionPrefix(mentions []domain.DingTalkMention, atAll bool) string {
@@ -998,15 +2378,56 @@ func looksLikeMarkdown(s string) bool {
 		reDTReplyMdBullet.MatchString(s)
 }
 
+func cleanAttachmentExt(name string) string {
+	ext := filepath.Ext(strings.TrimSpace(name))
+	if idx := strings.IndexAny(ext, "?#"); idx >= 0 {
+		ext = ext[:idx]
+	}
+	return strings.ToLower(ext)
+}
+
+func isSVGAttachment(name, mimeType string) bool {
+	if strings.Contains(strings.ToLower(strings.TrimSpace(mimeType)), "svg") {
+		return true
+	}
+	ext := cleanAttachmentExt(name)
+	return ext == ".svg" || ext == ".svgz"
+}
+
+func looksLikeSVGBytes(data []byte) bool {
+	head := bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
+	if len(head) > 1024 {
+		head = head[:1024]
+	}
+	s := strings.ToLower(strings.TrimSpace(string(head)))
+	if strings.HasPrefix(s, "<svg") || strings.HasPrefix(s, "<!doctype svg") {
+		return true
+	}
+	return (strings.HasPrefix(s, "<?xml") || strings.HasPrefix(s, "<!--")) && strings.Contains(s, "<svg")
+}
+
+func localFileLooksLikeSVG(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	buf := make([]byte, 1024)
+	n, _ := f.Read(buf)
+	return n > 0 && looksLikeSVGBytes(buf[:n])
+}
+
 // IsDingTalkImageFile reports whether a filename or MIME type should be sent as an inline raster image in DingTalk.
 // SVG files are treated as regular file attachments because DingTalk's markdown image uploader expects raster formats.
 func IsDingTalkImageFile(name, mimeType string) bool {
+	if isSVGAttachment(name, mimeType) {
+		return false
+	}
 	mt := strings.ToLower(strings.TrimSpace(mimeType))
 	if strings.HasPrefix(mt, "image/") {
-		return !strings.Contains(mt, "svg")
+		return true
 	}
-	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(name)))
-	switch ext {
+	switch cleanAttachmentExt(name) {
 	case ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp":
 		return true
 	default:
@@ -1054,7 +2475,7 @@ func resolveMissingDingTalkTargetID(req *domain.DingTalkReplyRequest) {
 	if strings.EqualFold(req.TargetMode, "dm") {
 		if target != "" {
 			dtDirMu.Lock()
-			cachedPeople := append([]domain.DingTalkPersonOption(nil), dtDirCache.People...)
+			cachedPeople := mergeDingTalkPeopleLists(dtDirCache.People, dtKnownPeople)
 			dtDirMu.Unlock()
 			if p := matchPersonByName(cachedPeople, target); p != nil {
 				req.TargetID = p.OpenDingTalkID
@@ -1226,7 +2647,10 @@ func prepareDingTalkAttachments(atts []domain.DingTalkReplyAttachment) ([]prepar
 			if dispName == "" {
 				dispName = base
 			}
-			isImg := att.IsImage || IsDingTalkImageFile(dispName, att.MimeType) || IsDingTalkImageFile(base, att.MimeType)
+			isImg := !isSVGAttachment(dispName, att.MimeType) && !isSVGAttachment(base, att.MimeType) && (att.IsImage || IsDingTalkImageFile(dispName, att.MimeType) || IsDingTalkImageFile(base, att.MimeType))
+			if isImg && localFileLooksLikeSVG(localPath) {
+				isImg = false
+			}
 			if isImg && needsMarkdownImagePathCopy(base) {
 				dir, err := ensureTmpDir()
 				if err != nil {
@@ -1265,8 +2689,16 @@ func prepareDingTalkAttachments(atts []domain.DingTalkReplyAttachment) ([]prepar
 			continue
 		}
 
-		// Decode base64 bytes (strip optional data URL prefix)
+		// Decode base64 bytes (extract MIME from optional data URL prefix)
+		effMime := strings.TrimSpace(att.MimeType)
 		if idx := strings.Index(rawB64, ","); strings.HasPrefix(rawB64, "data:") && idx > 0 {
+			if effMime == "" {
+				hdr := rawB64[len("data:"):idx]
+				if semi := strings.Index(hdr, ";"); semi >= 0 {
+					hdr = hdr[:semi]
+				}
+				effMime = strings.TrimSpace(hdr)
+			}
 			rawB64 = rawB64[idx+1:]
 		}
 		if int64(len(rawB64))*3/4 > maxDingTalkReplyAttachmentBytes+1024 {
@@ -1290,10 +2722,13 @@ func prepareDingTalkAttachments(atts []domain.DingTalkReplyAttachment) ([]prepar
 			cleanup()
 			return nil, func() {}, err
 		}
-		isImg := att.IsImage || IsDingTalkImageFile(dispName, att.MimeType)
+		isSVG := isSVGAttachment(dispName, effMime) || looksLikeSVGBytes(data)
+		isImg := !isSVG && (att.IsImage || IsDingTalkImageFile(dispName, effMime))
 		defaultExt := ""
-		if isImg && filepath.Ext(dispName) == "" {
-			switch strings.ToLower(strings.TrimSpace(att.MimeType)) {
+		if isSVG && filepath.Ext(dispName) == "" {
+			defaultExt = ".svg"
+		} else if isImg && filepath.Ext(dispName) == "" {
+			switch strings.ToLower(strings.TrimSpace(effMime)) {
 			case "image/jpeg", "image/jpg":
 				defaultExt = ".jpg"
 			case "image/webp":
@@ -1502,7 +2937,7 @@ func BuildDWSReplyArgs(req domain.DingTalkReplyRequest) ([]string, string, error
 		if req.AtAll {
 			args = append(args, "--at-all")
 		}
-		textWithAt := ensureMentionPlaceholders(content, atIDs)
+		textWithAt := ensureMentionPlaceholders(content, req.Mentions)
 		bodyFlag := "--text"
 		if isMD {
 			bodyFlag = "--markdown"
@@ -1958,11 +3393,22 @@ func buildPolishPrompt(task *domain.Task, req domain.PolishReplyRequest, styleLa
 		if task.Description != "" {
 			b.WriteString("- 任务内容：" + truncate(task.Description, 420) + "\n")
 		}
-		if task.Summary != "" {
-			b.WriteString("- 执行结果摘要：" + truncate(task.Summary, 420) + "\n")
+		extracted := ExtractLatestAgentReplyDraft(task)
+		if extracted.Draft != "" && extracted.Source == "reply_block" {
+			b.WriteString("- 智能体最新起草的回复：" + truncate(extracted.Draft, 1200) + "\n")
+			if (req.Style == "tech_report" || len([]rune(extracted.Draft)) < 120) && strings.TrimSpace(task.Summary) != "" && !strings.Contains(extracted.Draft, strings.TrimSpace(task.Summary)) {
+				b.WriteString("- 补充背景摘要：" + truncate(task.Summary, 600) + "\n")
+			}
+		} else if extracted.LatestTurn != "" {
+			b.WriteString("- 智能体最新一轮输出：" + truncate(extracted.LatestTurn, 1400) + "\n")
+			if (req.Style == "tech_report" || len([]rune(extracted.LatestTurn)) < 120) && strings.TrimSpace(task.Summary) != "" && !strings.Contains(extracted.LatestTurn, strings.TrimSpace(task.Summary)) {
+				b.WriteString("- 补充背景摘要：" + truncate(task.Summary, 600) + "\n")
+			}
+		} else if task.Summary != "" {
+			b.WriteString("- 执行结果摘要：" + truncate(task.Summary, 1000) + "\n")
 		}
 		if task.VerifyResult != "" {
-			b.WriteString("- 验证结果：" + truncate(task.VerifyResult, 220) + "\n")
+			b.WriteString("- 验证结果：" + truncate(task.VerifyResult, 240) + "\n")
 		}
 	}
 	if strings.TrimSpace(req.Draft) != "" {

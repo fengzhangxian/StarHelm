@@ -46,20 +46,118 @@ const POLISH_STYLES = [
 ] as const;
 
 function formatDraftForDingTalk(raw: string): string {
-  let text = String(raw || '').replace(/\r\n/g, '\n').trim();
-  if (!text) return '';
-  const noticeMatch = text.match(/(?:^|\n)#{1,6}\s*[^\n]*(?:可直接发(?:群|钉钉)|钉钉回复|群内回复|复测通知|群通知)[^\n]*\n+([\s\S]+)$/);
-  if (noticeMatch && noticeMatch[1].trim().length >= 12) {
-    text = noticeMatch[1].trim();
+  const cleanBase = (s: string) =>
+    String(s || '')
+      .replace(/\r\n/g, '\n')
+      .replace(/\n*How's the CLI experience so far\?[\s\S]*$/i, '')
+      .replace(/```mermaid[\s\S]*?```/gi, '')
+      .replace(/【任务回写约束[^】]*】[^\n]*/g, '')
+      .replace(/^[^\n]*按硬禁写约束[^\n]*$/gm, '')
+      .replace(/^#{0,6}\s*建议评论草稿[^\n]*$/gm, '')
+      .replace(/\[([^\]]+)\]\((?:<file:\/\/\/[^>\n]+>|file:\/\/\/[^)\s]+)\)/gi, '$1')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+
+  const src = cleanBase(raw);
+  if (!src) return '';
+  const lines = src.split('\n');
+  const headerKw = /(?:可直接(?:复制)?(?:发群|发钉钉|发给|发送|回复)|建议(?:钉钉)?回复|钉钉回复(?:草稿|正文)?|群内回复|群里回复|私聊回复|单聊回复|沟通草稿|复测通知|群通知|直接发给)/;
+  const inlineRe = /^(?:[-*•]\s+)?(?:\*\*)?(?:可直接(?:复制)?(?:发群里?|发钉钉|发给[^\n：:]{1,24}|发送|回复)|建议(?:钉钉)?回复|钉钉回复(?:草稿|正文)?|群内回复|私聊回复|单聊回复|沟通草稿)(?:\*\*)?[：:]\s*(\S.*)$/;
+  const isQuote = (ln: string) => {
+    const tr = ln.trim();
+    if (tr === '>' || tr === '│') return { ok: true, inner: '' };
+    if (tr.startsWith('>')) return { ok: true, inner: tr.slice(1).replace(/^ /, '') };
+    if (tr.startsWith('│') && !tr.slice(1).includes('│')) return { ok: true, inner: tr.slice(1).replace(/^[ \t]+/, '') };
+    return { ok: false, inner: '' };
+  };
+  const nonReplyHeadRe = /(?:收到.*回复|拍板标准|下一步|后续(?:安排|建议|计划)|风险|回滚|验证结果|变更说明|改动清单|排查过程)/;
+  const isSectionStop = (tr: string) =>
+    /^#{1,6}\s+/.test(tr) ||
+    /^[-*_─━═]{3,}$/.test(tr) ||
+    (/^\*\*[^*\n]{2,64}\*\*[：:]?$/.test(tr) && (nonReplyHeadRe.test(tr) || !/[：:]$/.test(tr.replace(/\*+$/g, '').trim())));
+
+  let best = '';
+  let inFence = false;
+  for (let i = 0; i < lines.length; i++) {
+    const tr = lines[i].trim();
+    if (/^\s*```/.test(tr)) { inFence = !inFence; continue; }
+    if (inFence || !tr) continue;
+    const mIn = tr.match(inlineRe);
+    if (mIn) {
+      const buf = [mIn[1].trim()];
+      let endIdx = i;
+      for (let j = i + 1; j < lines.length; j++) {
+        const tj = lines[j].trim();
+        if (!tj || isSectionStop(tj)) break;
+        buf.push(lines[j].trimEnd());
+        endIdx = j;
+      }
+      const cand = cleanBase(buf.join('\n'));
+      if (cand.length >= 8) { best = cand; i = endIdx; }
+      continue;
+    }
+    const isPlainHdr = tr.length <= 48 && !/^[>│\-•*]/.test(tr) && !/^\d+[.、)）]\s*/.test(tr) && !/[，。？！；;]/.test(tr);
+    const isHdr =
+      (/^#{1,6}\s+/.test(tr) || /^\*\*[^*\n]{2,64}\*\*[：:]?$/.test(tr) || isPlainHdr) &&
+      headerKw.test(tr);
+    if (!isHdr) continue;
+    let j = i + 1;
+    while (j < lines.length && !lines[j].trim()) j++;
+    if (j >= lines.length) continue;
+    let extracted = '';
+    let endIdx = j;
+    if (isQuote(lines[j]).ok) {
+      const qBuf: string[] = [];
+      for (let k = j; k < lines.length; k++) {
+        const q = isQuote(lines[k]);
+        if (q.ok) { qBuf.push(q.inner); endIdx = k; continue; }
+        if (!lines[k].trim() && k + 1 < lines.length && isQuote(lines[k + 1]).ok) { qBuf.push(''); endIdx = k; continue; }
+        break;
+      }
+      extracted = cleanBase(qBuf.join('\n'));
+    } else if (/^\s*```/.test(lines[j].trim())) {
+      const cBuf: string[] = [];
+      for (let k = j + 1; k < lines.length; k++) {
+        endIdx = k;
+        if (/^\s*```/.test(lines[k].trim())) break;
+        cBuf.push(lines[k].trimEnd());
+      }
+      extracted = cleanBase(cBuf.join('\n'));
+    } else {
+      const pBuf: string[] = [];
+      for (let k = j; k < lines.length; k++) {
+        const tk = lines[k].trim();
+        if (k > j && isSectionStop(tk)) break;
+        pBuf.push(lines[k].trimEnd());
+        endIdx = k;
+      }
+      extracted = cleanBase(pBuf.join('\n'));
+    }
+    if (extracted.length >= 8) { best = extracted; i = endIdx; }
   }
-  return text
-    .replace(/```mermaid[\s\S]*?```/gi, '')
-    .replace(/【任务回写约束[^】]*】[^\n]*/g, '')
-    .replace(/^[^\n]*按硬禁写约束[^\n]*$/gm, '')
-    .replace(/^#{0,6}\s*建议评论草稿[^\n]*$/gm, '')
-    .replace(/\[([^\]]+)\]\((file:\/\/\/[^)\s]+)\)/gi, '$1')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+  return best || src;
+}
+
+function matchExactTargetId(
+  mode: 'group' | 'dm',
+  rawName: string,
+  dir: DingTalkDirectory,
+  members: DingTalkPersonOption[],
+  extraGroups: DingTalkGroupOption[] = [],
+): string {
+  const q = rawName.trim().toLowerCase();
+  if (!q) return '';
+  if (mode === 'group') {
+    const g = [...dir.groups, ...extraGroups].find(x => x.name.trim().toLowerCase() === q);
+    return g?.id || '';
+  }
+  const pool = [...members, ...dir.people];
+  const p = pool.find(
+    x =>
+      x.openDingTalkId &&
+      [x.name, x.nick, x.displayName].some(v => String(v || '').trim().toLowerCase() === q),
+  );
+  return p?.openDingTalkId || '';
 }
 
 interface DingTalkReplySheetProps {
@@ -132,7 +230,10 @@ export function DingTalkReplySheet({
 
   const userTouchedTargetRef = useRef(false);
   const userTouchedMentionsRef = useRef(false);
+  const userEditedTextRef = useRef(false);
   const openSeqRef = useRef(0);
+  const memberSeqRef = useRef(0);
+  const loadedOnlineSeqRef = useRef(-1);
   const mountedRef = useRef(true);
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
@@ -151,13 +252,93 @@ export function DingTalkReplySheet({
     };
   }, []);
 
+  const loadRemoteContext = (seq: number, initMode: 'group' | 'dm', initTarget: string) => {
+    loadedOnlineSeqRef.current = seq;
+    setLoadingCtx(true);
+    Promise.all([
+      onLoadContext(task.id).catch(() => null),
+      onLoadDirectory(false).catch(() => null),
+      onLoadVoiceProfile ? onLoadVoiceProfile().catch(() => null) : Promise.resolve(null),
+    ])
+      .then(([resolvedCtx, dir, vp]) => {
+        if (!mountedRef.current || openSeqRef.current !== seq) return;
+        if (vp) setVoiceProfile(vp);
+        const safeDir: DingTalkDirectory = dir
+          ? {
+              groups: Array.isArray(dir.groups) ? dir.groups : [],
+              people: Array.isArray(dir.people) ? dir.people : [],
+            }
+          : directory;
+        if (dir) {
+          setDirectory(safeDir);
+        }
+        if (resolvedCtx) {
+          setCtx(resolvedCtx);
+          const hasResolvedTarget = Boolean(
+            resolvedCtx.sourceMode === 'group' ||
+              resolvedCtx.sourceMode === 'dm' ||
+              resolvedCtx.targetName ||
+              resolvedCtx.targetId,
+          );
+          const nextMode: 'group' | 'dm' =
+            (resolvedCtx.targetMode || resolvedCtx.sourceMode) === 'dm' ? 'dm' : 'group';
+          if (!userTouchedTargetRef.current && hasResolvedTarget) {
+            const resolvedName = resolvedCtx.targetName || (nextMode === initMode ? initTarget : '');
+            const resolvedId =
+              resolvedCtx.targetId ||
+              matchExactTargetId(nextMode, resolvedName, safeDir, resolvedCtx.groupMembers || [], searchedGroups);
+            setTargetMode(nextMode);
+            setTargetName(resolvedName);
+            setTargetId(resolvedId);
+            setQuote(Boolean(resolvedCtx.canQuote || resolvedCtx.refMsgId));
+          } else if (!userTouchedTargetRef.current && dir) {
+            const backfilled = matchExactTargetId(initMode, initTarget, safeDir, resolvedCtx.groupMembers || [], searchedGroups);
+            if (backfilled) setTargetId(backfilled);
+          }
+          if (!userTouchedTargetRef.current && Array.isArray(resolvedCtx.groupMembers) && resolvedCtx.groupMembers.length > 0) {
+            setGroupMembers(resolvedCtx.groupMembers);
+          }
+          if (!userTouchedTargetRef.current && !userTouchedMentionsRef.current && nextMode === 'group') {
+            const list =
+              Array.isArray(resolvedCtx.defaultMentions) && resolvedCtx.defaultMentions.length > 0
+                ? resolvedCtx.defaultMentions.filter(m => m?.openDingTalkId)
+                : resolvedCtx.defaultMention?.openDingTalkId
+                  ? [resolvedCtx.defaultMention]
+                  : [];
+            if (list.length > 0) {
+              setMentions(list.map(m => ({ ...m })));
+            }
+          }
+          // Prefer backend's freshest latest-turn / reply-block draft over raw summary
+          if (!userEditedTextRef.current && resolvedCtx.suggestedDraft?.trim()) {
+            const fresh = resolvedCtx.suggestedDraft.trim();
+            setReplyText(fresh);
+            setOriginalText(fresh);
+            setPolishedText('');
+            setPolishBadge('');
+            setActiveVer('orig');
+            setBodyMode('preview');
+          }
+        } else if (!userTouchedTargetRef.current && dir && initTarget) {
+          const backfilled = matchExactTargetId(initMode, initTarget, safeDir, [], searchedGroups);
+          if (backfilled) setTargetId(backfilled);
+        }
+      })
+      .finally(() => {
+        if (mountedRef.current && openSeqRef.current === seq) setLoadingCtx(false);
+      });
+  };
+
   useEffect(() => {
     const seq = ++openSeqRef.current;
+    memberSeqRef.current++;
+    setLoadingCtx(false);
     setPolishing(false);
     setSending(false);
     if (!visible) return;
     userTouchedTargetRef.current = false;
     userTouchedMentionsRef.current = false;
+    userEditedTextRef.current = false;
     setFallbackResult(null);
     setTargetPickerOpen(false);
     setMentionPickerOpen(false);
@@ -198,46 +379,16 @@ export function DingTalkReplySheet({
     setGroupMembers([]);
 
     if (!online) return;
-    setLoadingCtx(true);
-    Promise.all([
-      onLoadContext(task.id).catch(() => null),
-      onLoadDirectory(false).catch(() => null),
-      onLoadVoiceProfile ? onLoadVoiceProfile().catch(() => null) : Promise.resolve(null),
-    ])
-      .then(([resolvedCtx, dir, vp]) => {
-        if (openSeqRef.current !== seq) return;
-        if (vp) setVoiceProfile(vp);
-        if (dir) {
-          setDirectory({
-            groups: Array.isArray(dir.groups) ? dir.groups : [],
-            people: Array.isArray(dir.people) ? dir.people : [],
-          });
-        }
-        if (resolvedCtx) {
-          setCtx(resolvedCtx);
-          if (!userTouchedTargetRef.current && (resolvedCtx.sourceMode === 'group' || resolvedCtx.sourceMode === 'dm')) {
-            const m = (resolvedCtx.targetMode || resolvedCtx.sourceMode) === 'dm' ? 'dm' : 'group';
-            setTargetMode(m);
-            if (resolvedCtx.targetId) setTargetId(resolvedCtx.targetId);
-            if (resolvedCtx.targetName) setTargetName(resolvedCtx.targetName);
-            setQuote(Boolean(resolvedCtx.canQuote));
-          }
-          if (Array.isArray(resolvedCtx.groupMembers) && resolvedCtx.groupMembers.length > 0) {
-            setGroupMembers(resolvedCtx.groupMembers);
-          }
-          if (
-            !userTouchedMentionsRef.current &&
-            resolvedCtx.sourceMode === 'group' &&
-            resolvedCtx.defaultMention?.openDingTalkId
-          ) {
-            setMentions([{ ...resolvedCtx.defaultMention }]);
-          }
-        }
-      })
-      .finally(() => {
-        if (openSeqRef.current === seq) setLoadingCtx(false);
-      });
+    loadRemoteContext(seq, initMode, initTarget);
   }, [visible, task.id]);
+
+  // If the sheet opened while offline and connectivity returns, load context/directory without wiping user edits.
+  useEffect(() => {
+    if (!visible || !online) return;
+    const seq = openSeqRef.current;
+    if (loadedOnlineSeqRef.current === seq) return;
+    loadRemoteContext(seq, targetMode, targetName);
+  }, [visible, online]);
 
   // Poll desktop voice profile while detached background learning is active so the sheet never stays stuck on "学习中…"
   useEffect(() => {
@@ -287,12 +438,23 @@ export function DingTalkReplySheet({
   }, [visible, online, targetMode, targetName, targetPickerOpen, onSearchGroups]);
 
   const canQuoteNow = useMemo(() => {
-    if (!ctx?.canQuote || !ctx.refMsgId) return false;
-    if (ctx.sourceMode && ctx.sourceMode !== targetMode) return false;
-    if (ctx.targetId && targetId && ctx.targetId !== targetId) return false;
-    if (ctx.targetName && targetName.trim() && ctx.targetName.trim() !== targetName.trim()) return false;
-    return true;
-  }, [ctx, targetMode, targetId, targetName]);
+    if (!ctx?.refMsgId || (ctx.sourceMode !== 'group' && ctx.sourceMode !== 'dm')) return false;
+    if (ctx.sourceMode !== targetMode) return false;
+    const trimmed = targetName.trim();
+    if (!trimmed && !targetId) return false;
+    if (targetMode === 'group') {
+      if (targetId && ctx.refConvId) return targetId === ctx.refConvId;
+      const ctxIsOrigGrp = ctx.targetMode === 'group' && Boolean(ctx.canQuote || (ctx.targetId && ctx.refConvId && ctx.targetId === ctx.refConvId));
+      const origGrp = (ctxIsOrigGrp ? ctx.targetName : '') || task.sourceChannel || '';
+      if (trimmed && origGrp) return trimmed === origGrp.trim();
+      return Boolean(targetId && targetId === ctx.refConvId);
+    }
+    if (targetId && ctx.refSenderId) return targetId === ctx.refSenderId;
+    const ctxIsOrigDm = ctx.targetMode === 'dm' && Boolean(ctx.canQuote || (ctx.targetId && ctx.refSenderId && ctx.targetId === ctx.refSenderId));
+    const origDm = ctx.refSenderName || (ctxIsOrigDm ? ctx.targetName : '') || task.sourceRequester || '';
+    if (trimmed && origDm) return trimmed === origDm.trim();
+    return Boolean(targetId && targetId === ctx.refSenderId);
+  }, [ctx, targetMode, targetId, targetName, task.sourceChannel, task.sourceRequester]);
 
   const filteredGroups = useMemo(() => {
     const q = targetName.trim().toLowerCase();
@@ -341,12 +503,21 @@ export function DingTalkReplySheet({
 
   const handlePickGroup = (g: DingTalkGroupOption) => {
     userTouchedTargetRef.current = true;
+    const changed = Boolean(g.id && g.id !== targetId) || g.name !== targetName;
     setTargetName(g.name);
     setTargetId(g.id);
     setTargetPickerOpen(false);
+    const seq = openSeqRef.current;
+    const mSeq = ++memberSeqRef.current;
+    if (changed) {
+      setMentions([]);
+      setAtAll(false);
+      setGroupMembers([]);
+    }
     if (online && g.id) {
       void onLoadGroupMembers(g.id, g.name)
         .then(list => {
+          if (!mountedRef.current || openSeqRef.current !== seq || memberSeqRef.current !== mSeq) return;
           if (Array.isArray(list)) setGroupMembers(list);
         })
         .catch(() => {});
@@ -411,6 +582,7 @@ export function DingTalkReplySheet({
     if (!originalText && curVal) {
       setOriginalText(curVal);
     }
+    userEditedTextRef.current = true;
     setPolishing(true);
     try {
       const res = await onPolish({
@@ -437,6 +609,7 @@ export function DingTalkReplySheet({
       }
       if (res?.reply) {
         if (!originalText) setOriginalText(sourceDraft);
+        userEditedTextRef.current = true;
         setPolishedText(res.reply);
         setReplyText(res.reply);
         setActiveVer('polished');
@@ -544,9 +717,55 @@ export function DingTalkReplySheet({
               <Pressable
                 key={m}
                 onPress={() => {
+                  if (m === targetMode) {
+                    setTargetPickerOpen(true);
+                    return;
+                  }
                   userTouchedTargetRef.current = true;
+                  memberSeqRef.current++;
                   setTargetMode(m);
-                  setTargetId('');
+                  if (m === 'dm') {
+                    setMentions([]);
+                    setAtAll(false);
+                    setGroupMembers([]);
+                    let dmName = '';
+                    let dmId = '';
+                    if (ctx?.targetMode === 'dm' && (ctx.targetName || ctx.targetId)) {
+                      dmName = ctx.targetName || '';
+                      dmId = ctx.targetId || matchExactTargetId('dm', dmName, directory, groupMembers);
+                    } else if (ctx?.sourceMode === 'dm') {
+                      dmName = ctx.refSenderName || task.sourceRequester || '';
+                      dmId = ctx.refSenderId || matchExactTargetId('dm', dmName, directory, groupMembers);
+                    } else {
+                      const firstMention = (ctx?.defaultMentions && ctx.defaultMentions[0]) || ctx?.defaultMention || null;
+                      dmName = firstMention?.name || ctx?.refSenderName || task.sourceRequester || '';
+                      dmId = firstMention?.openDingTalkId || ctx?.refSenderId || matchExactTargetId('dm', dmName, directory, groupMembers);
+                    }
+                    setTargetName(dmName);
+                    setTargetId(dmId);
+                  } else {
+                    let grpName = '';
+                    let grpId = '';
+                    if (ctx?.targetMode === 'group' && (ctx.targetName || ctx.targetId)) {
+                      grpName = ctx.targetName || '';
+                      grpId = ctx.targetId || matchExactTargetId('group', grpName, directory, [], searchedGroups);
+                    } else if (ctx?.sourceMode === 'group') {
+                      const grpById = ctx.refConvId
+                        ? [...directory.groups, ...searchedGroups].find(g => g.id === ctx.refConvId)
+                        : undefined;
+                      grpName = grpById?.name || task.sourceChannel || '';
+                      grpId = ctx.refConvId || matchExactTargetId('group', grpName, directory, [], searchedGroups);
+                    }
+                    setTargetName(grpName);
+                    setTargetId(grpId);
+                    if (!grpId) {
+                      setMentions([]);
+                      setAtAll(false);
+                      setGroupMembers([]);
+                    } else if (ctx?.groupMembers?.length) {
+                      setGroupMembers(ctx.groupMembers);
+                    }
+                  }
                   setTargetPickerOpen(true);
                 }}
                 style={[
@@ -581,8 +800,25 @@ export function DingTalkReplySheet({
             onFocus={() => setTargetPickerOpen(true)}
             onChangeText={v => {
               userTouchedTargetRef.current = true;
+              const nextId = matchExactTargetId(targetMode, v, directory, groupMembers, searchedGroups);
+              if (targetMode === 'group' && nextId !== targetId) {
+                memberSeqRef.current++;
+                setMentions([]);
+                setAtAll(false);
+                setGroupMembers([]);
+                if (online && nextId) {
+                  const seq = openSeqRef.current;
+                  const mSeq = memberSeqRef.current;
+                  void onLoadGroupMembers(nextId, v.trim())
+                    .then(list => {
+                      if (!mountedRef.current || openSeqRef.current !== seq || memberSeqRef.current !== mSeq) return;
+                      if (Array.isArray(list)) setGroupMembers(list);
+                    })
+                    .catch(() => {});
+                }
+              }
               setTargetName(v);
-              setTargetId('');
+              setTargetId(nextId);
               setTargetPickerOpen(true);
             }}
             placeholder={targetMode === 'group' ? '搜索或选择目标群聊' : '搜索或选择同事姓名'}
@@ -647,6 +883,32 @@ export function DingTalkReplySheet({
             )}
           </View>
         )}
+
+        {ctx?.targetReason || ctx?.draftSourceNote ? (
+          <View style={[styles.smartBanner, { backgroundColor: theme.sub, borderColor: theme.border }]}>
+            <Ionicons name="sparkles" size={12} color={theme.accent} style={{ marginTop: 1 }} />
+            <Text style={{ color: theme.text2, fontSize: 11.5, flex: 1, lineHeight: 16 }} numberOfLines={2}>
+              {[ctx?.targetReason, ctx?.draftSourceNote].filter(Boolean).join(' · ')}
+            </Text>
+            {ctx?.suggestedDraft?.trim() && replyText.trim() !== ctx.suggestedDraft.trim() ? (
+              <Pressable
+                onPress={() => {
+                  const fresh = ctx.suggestedDraft!.trim();
+                  userEditedTextRef.current = false;
+                  setReplyText(fresh);
+                  setOriginalText(fresh);
+                  setPolishedText('');
+                  setPolishBadge('');
+                  setActiveVer('orig');
+                  Haptics.selectionAsync().catch(() => {});
+                }}
+                style={[styles.verChip, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}
+              >
+                <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '600' }}>重取最新</Text>
+              </Pressable>
+            ) : null}
+          </View>
+        ) : null}
 
         {/* Quote & @mentions bar */}
         <View style={styles.chipRow}>
@@ -803,6 +1065,9 @@ export function DingTalkReplySheet({
               {pickingAtt ? '读取中…' : attachments.length ? `图片 (${attachments.length})` : '+ 图片'}
             </Text>
           </Pressable>
+          <Text style={{ color: theme.text3, fontSize: 11, fontVariant: ['tabular-nums'], marginLeft: 'auto' }}>
+            {replyText.trim().length} 字
+          </Text>
         </View>
 
         {/* Reply Markdown Preview or Textarea */}
@@ -813,6 +1078,18 @@ export function DingTalkReplySheet({
             }}
             style={[styles.replyPreviewBox, { backgroundColor: theme.sub, borderColor: theme.border }]}
           >
+            {targetMode === 'group' && (atAll || mentions.length > 0) ? (
+              <View style={styles.previewAtRow}>
+                {atAll ? (
+                  <Text style={{ color: theme.warn, fontSize: 12, fontWeight: '600' }}>@所有人</Text>
+                ) : null}
+                {mentions.map(m => (
+                  <Text key={m.openDingTalkId} style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>
+                    @{m.name}
+                  </Text>
+                ))}
+              </View>
+            ) : null}
             {replyText.trim() ? (
               <MarkdownView theme={theme} content={replyText} compact taskId={task.id} />
             ) : (
@@ -827,8 +1104,16 @@ export function DingTalkReplySheet({
             ]}
             value={replyText}
             onChangeText={v => {
+              userEditedTextRef.current = true;
               setReplyText(v);
-              if (activeVer === 'orig') setOriginalText(v);
+              if (!polishedText) {
+                setOriginalText(v);
+                setActiveVer('orig');
+              } else if (v === polishedText) {
+                setActiveVer('polished');
+              } else if (v === originalText) {
+                setActiveVer('orig');
+              }
             }}
             placeholder="输入回复内容（支持 Markdown），或直接点击下方 AI 润色生成…"
             placeholderTextColor={theme.text3}
@@ -1143,8 +1428,22 @@ const styles = StyleSheet.create({
   bodyBar: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
     gap: 8,
+  },
+  smartBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: RADIUS.md,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+  },
+  previewAtRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+    marginBottom: 6,
   },
   modeSeg: {
     flexDirection: 'row',

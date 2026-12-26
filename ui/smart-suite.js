@@ -7707,19 +7707,19 @@
      Event Delegation & Global Bindings (init)
      ======================================================================== */
 
-  function openFollowUpDingTalk(taskId, draftText) {
+  async function openFollowUpDingTalk(taskId, draftText) {
     const core = C();
     if (!core?.openDingTalkReplyModal) return;
     closeModal($('#dispatchModal'));
-    core.openDingTalkReplyModal(taskId);
-    setTimeout(() => {
-      const ta = $('#dtReplyText');
-      if (ta && draftText) {
-        ta.value = draftText;
-        ta.dispatchEvent(new Event('input', { bubbles: true }));
-        ta.focus();
-      }
-    }, 35);
+    await core.openDingTalkReplyModal(
+      taskId,
+      draftText ? { initialDraft: draftText, lockDraft: true, bodyMode: 'edit' } : {},
+    );
+    const ta = $('#dtReplyText');
+    if (ta && draftText && core.ui?.dtReplyTaskId === taskId) {
+      ta.focus();
+      try { ta.setSelectionRange(ta.value.length, ta.value.length); } catch {}
+    }
   }
 
   async function handleDocumentClick(e) {

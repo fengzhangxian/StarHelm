@@ -1260,21 +1260,28 @@ type DingTalkPersonOption struct {
 	GroupName      string `json:"groupName,omitempty"`
 }
 
-// DingTalkReplyContext provides auto-resolved defaults (group/dm, quote message, default @requester) for a task.
+// DingTalkReplyContext provides auto-resolved defaults (group/dm, quote message, default @mentions, latest draft) for a task.
 type DingTalkReplyContext struct {
-	TaskID         string                 `json:"taskId"`
-	SourceMode     string                 `json:"sourceMode"` // group | dm | none
-	TargetMode     string                 `json:"targetMode"` // group | dm
-	TargetName     string                 `json:"targetName,omitempty"`
-	TargetID       string                 `json:"targetId,omitempty"`
-	CanQuote       bool                   `json:"canQuote"`
-	RefConvID      string                 `json:"refConvId,omitempty"`
-	RefMsgID       string                 `json:"refMsgId,omitempty"`
-	RefSenderID    string                 `json:"refSenderId,omitempty"`
-	RefSenderName  string                 `json:"refSenderName,omitempty"`
-	RefText        string                 `json:"refText,omitempty"`
-	DefaultMention *DingTalkMention       `json:"defaultMention,omitempty"`
-	GroupMembers   []DingTalkPersonOption `json:"groupMembers,omitempty"`
+	TaskID          string                 `json:"taskId"`
+	SourceMode      string                 `json:"sourceMode"` // group | dm | none
+	TargetMode      string                 `json:"targetMode"` // group | dm
+	TargetName      string                 `json:"targetName,omitempty"`
+	TargetID        string                 `json:"targetId,omitempty"`
+	TargetReason    string                 `json:"targetReason,omitempty"`
+	CanQuote        bool                   `json:"canQuote"`
+	RefConvID       string                 `json:"refConvId,omitempty"`
+	RefMsgID        string                 `json:"refMsgId,omitempty"`
+	RefSenderID     string                 `json:"refSenderId,omitempty"`
+	RefSenderName   string                 `json:"refSenderName,omitempty"`
+	RefText         string                 `json:"refText,omitempty"`
+	DefaultMention  *DingTalkMention       `json:"defaultMention,omitempty"`
+	DefaultMentions []DingTalkMention      `json:"defaultMentions,omitempty"`
+	GroupMembers    []DingTalkPersonOption `json:"groupMembers,omitempty"`
+	SuggestedDraft  string                 `json:"suggestedDraft,omitempty"`
+	DraftSource     string                 `json:"draftSource,omitempty"`     // reply_block | latest_turn | summary
+	DraftSourceNote string                 `json:"draftSourceNote,omitempty"` // human-readable hint
+	DraftRevision   string                 `json:"draftRevision,omitempty"`   // deterministic hash for stale-draft detection
+	LatestAgentText string                 `json:"latestAgentText,omitempty"`
 }
 
 // DingTalkDirectory caches selectable DingTalk groups and colleagues for the reply modal.
