@@ -13041,6 +13041,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         </div>
         <div class="vp-scroll-wrap">
           <div class="term-body" id="termScreenBody" tabindex="0" data-term-interactive="${canInteract ? '1' : '0'}" data-main-sig="${esc(parts.mainSig)}" data-echo-sig="${esc(echoState.sig)}" data-hide-q="${hideInterceptedQuestion ? '1' : '0'}">${parts.lines.length ? safeBodyHtml : (echoState.html ? '' : safeBodyHtml)}${echoState.html}</div>
+          <div class="term-minimap" id="termMinimap" aria-label="终端内容导航缩略条"></div>
           <button type="button" class="scroll-bottom-btn" data-scroll-bottom="term" aria-label="回到底部">↓ 回到底部</button>
         </div>
         <div class="term-dock" id="termDock">
@@ -25026,6 +25027,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (shell) shell.classList.toggle('is-compact-term', ui.termCompactMode);
       const btn = $('#btnToggleTermCompact');
       if (btn) { btn.classList.toggle('is-active', ui.termCompactMode); btn.textContent = ui.termCompactMode ? '精简中' : '精简'; }
+      syncTermMinimap($('#termScreenBody'), { force: true });
       toast(ui.termCompactMode ? '已开启终端精简视图（隐藏思考与工具过程）' : '已恢复终端完整视图');
       return;
     }
@@ -38784,6 +38786,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       let btn = null;
       if (el.id === 'termScreenBody') {
         btn = el.closest('#termShell')?.querySelector('[data-scroll-bottom="term"]');
+        syncTermMinimap(el);
       } else if (el.id === 'streamScroll') {
         btn = el.closest('.stream-col')?.querySelector('[data-scroll-bottom="stream"]');
       } else if (el.classList?.contains('m-pane-body')) {
@@ -43709,6 +43712,326 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     removeSavedFilter(pill.dataset.savedFilter);
   });
 
+  // Live Terminal Navigation Minimap Rail (#termMinimap — Notion/Gemini-style centered bar stack + frosted outline popover)
+  const termMinimapState = {
+    sig: '',
+    allItems: [],
+    promptItems: [],
+    viewItems: [],
+    mode: (() => { try { return localStorage.getItem('starhelm_term_mm_mode') === 'outline' ? 'outline' : 'prompts'; } catch (_) { return 'prompts'; } })(),
+    effectiveMode: 'prompts',
+    activeIdx: -1,
+    lastRebuildAt: 0,
+    rebuildTimer: 0,
+    hideTimer: 0,
+  };
+
+  function collectTermMinimapAnchors(bodyEl) {
+    if (!bodyEl || !bodyEl.isConnected) return { allItems: [], promptItems: [] };
+    const scrollTop = bodyEl.scrollTop;
+    const scrollH = Math.max(1, bodyEl.scrollHeight);
+    const clientH = bodyEl.clientHeight;
+    if (scrollH <= clientH + 90) return { allItems: [], promptItems: [] };
+    const bodyTop = bodyEl.getBoundingClientRect().top;
+    const nodes = bodyEl.querySelectorAll('.term-line.t-prompt, .term-line.t-md-h1, .term-line.t-md-h2, .term-line.t-md-h3');
+    const allItems = [];
+    const promptItems = [];
+    let turnNo = 0;
+    for (let i = 0; i < nodes.length; i++) {
+      const el = nodes[i];
+      if (!el.offsetHeight) continue;
+      const isPrompt = el.classList.contains('t-prompt');
+      let label = '';
+      if (isPrompt) {
+        const txtEl = el.querySelector('.t-prompt-text') || el.querySelector('.t-prompt-body') || el;
+        label = String(txtEl.textContent || '').replace(/^[>❯]\s*/, '').replace(/\s+/g, ' ').trim();
+      } else {
+        label = String(el.textContent || '').replace(/\s+/g, ' ').trim();
+      }
+      if (!label) continue;
+      const fullLabel = label.length > 140 ? label.slice(0, 139) + '…' : label;
+      const shortLabel = label.length > 72 ? label.slice(0, 71) + '…' : label;
+      const top = Math.max(0, Math.round(el.getBoundingClientRect().top - bodyTop + scrollTop));
+      const item = {
+        el,
+        kind: isPrompt ? 'prompt' : 'heading',
+        turnNo: isPrompt ? ++turnNo : 0,
+        label: shortLabel,
+        fullLabel,
+        top,
+      };
+      allItems.push(item);
+      if (isPrompt) promptItems.push(item);
+    }
+    if (allItems.length < 2 && !(allItems.length === 1 && scrollH > clientH * 1.4)) {
+      return { allItems: [], promptItems: [] };
+    }
+    return { allItems, promptItems };
+  }
+
+  function getTermMinimapTickIndices(items) {
+    // Keep the resting bar stack crisp & geometric (max 20 evenly-spaced bars)
+    const maxBars = 20;
+    if (items.length <= maxBars) return items.map((_, i) => i);
+    const out = [];
+    for (let k = 0; k < maxBars; k++) {
+      const idx = Math.min(items.length - 1, Math.round((k * (items.length - 1)) / (maxBars - 1)));
+      if (!out.length || out[out.length - 1] !== idx) out.push(idx);
+    }
+    return out;
+  }
+
+  function updateTermMinimapViewport(bodyEl, mmEl, opts = {}) {
+    if (!bodyEl || !mmEl || !mmEl.classList.contains('is-ready')) return;
+    const items = termMinimapState.viewItems;
+    if (!items.length) return;
+    const scrollTop = bodyEl.scrollTop;
+    const scrollH = Math.max(1, bodyEl.scrollHeight);
+    const clientH = Math.max(1, bodyEl.clientHeight);
+    let activeIdx = 0;
+    const threshold = scrollTop + Math.min(120, clientH * 0.25);
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].top <= threshold) activeIdx = i;
+      else break;
+    }
+    if (scrollTop + clientH >= scrollH - 16) activeIdx = items.length - 1;
+
+    if (activeIdx !== termMinimapState.activeIdx || opts.forceActive) {
+      termMinimapState.activeIdx = activeIdx;
+      mmEl.querySelectorAll('.term-mm-tick.is-active, .term-mm-item.is-active').forEach(n => n.classList.remove('is-active'));
+      // Highlight exact matching tick (or nearest sampled bar on ultra-long sessions)
+      let bestTick = mmEl.querySelector(`.term-mm-tick[data-mm-idx="${activeIdx}"]`);
+      if (!bestTick) {
+        const ticks = mmEl.querySelectorAll('.term-mm-tick[data-mm-idx]');
+        let bestDist = Infinity;
+        for (const tk of ticks) {
+          const d = Math.abs(parseInt(tk.dataset.mmIdx || '0', 10) - activeIdx);
+          if (d < bestDist) { bestDist = d; bestTick = tk; }
+        }
+      }
+      bestTick?.classList.add('is-active');
+      const nextItem = mmEl.querySelector(`.term-mm-item[data-mm-idx="${activeIdx}"]`);
+      nextItem?.classList.add('is-active');
+      if (nextItem && mmEl.classList.contains('is-open') && !opts.skipScrollIntoView) {
+        nextItem.scrollIntoView({ block: 'nearest' });
+      }
+    }
+  }
+
+  function renderTermMinimapDOM(bodyEl, mmEl, opts = {}) {
+    const { allItems, promptItems } = termMinimapState;
+    if (!allItems.length) {
+      termMinimapState.viewItems = [];
+      termMinimapState.activeIdx = -1;
+      mmEl.classList.remove('is-ready', 'is-open');
+      mmEl.innerHTML = '';
+      return;
+    }
+    const hasPrompts = promptItems.length > 0;
+    const hasHeadings = allItems.length > promptItems.length;
+    const effMode = (termMinimapState.mode === 'prompts' && hasPrompts) ? 'prompts' : 'outline';
+    termMinimapState.effectiveMode = effMode;
+    const viewItems = effMode === 'prompts' ? promptItems : allItems;
+    termMinimapState.viewItems = viewItems;
+    termMinimapState.activeIdx = -1;
+
+    const tickIndices = getTermMinimapTickIndices(viewItems);
+    const ticksHtml = tickIndices.map(idx => {
+      const it = viewItems[idx];
+      return `<button type="button" class="term-mm-tick is-${it.kind}" data-mm-idx="${idx}" aria-label="${esc(it.label)}"><i></i></button>`;
+    }).join('');
+
+    const listHtml = viewItems.map((it, i) => {
+      if (it.kind === 'prompt') {
+        const numStr = String(it.turnNo || (i + 1)).padStart(2, '0');
+        return `<button type="button" class="term-mm-item is-prompt" data-mm-idx="${i}" title="${esc(it.fullLabel)}"><span class="term-mm-num">${numStr}</span><span class="term-mm-lbl">${esc(it.label)}</span></button>`;
+      }
+      return `<button type="button" class="term-mm-item is-heading" data-mm-idx="${i}" title="${esc(it.fullLabel)}"><span class="term-mm-lbl">${esc(it.label)}</span></button>`;
+    }).join('');
+
+    const tabsHtml = (hasPrompts && hasHeadings)
+      ? `<div class="term-mm-tabs" role="tablist">
+          <button type="button" class="term-mm-tab${effMode === 'prompts' ? ' is-active' : ''}" data-mm-mode="prompts">提问 <span>${promptItems.length}</span></button>
+          <button type="button" class="term-mm-tab${effMode === 'outline' ? ' is-active' : ''}" data-mm-mode="outline">大纲 <span>${allItems.length}</span></button>
+        </div>`
+      : `<span class="term-mm-pop-title">${effMode === 'prompts' ? `提问 · ${promptItems.length}` : `大纲 · ${allItems.length}`}</span>`;
+
+    const wasOpen = mmEl.classList.contains('is-open');
+    const prevPopScroll = (wasOpen && !opts.resetPopScroll) ? (mmEl.querySelector('.term-mm-pop-list')?.scrollTop || 0) : 0;
+    mmEl.innerHTML = `
+      <div class="term-mm-rail" role="presentation">
+        <div class="term-mm-ticks">${ticksHtml}</div>
+      </div>
+      <div class="term-mm-pop" role="navigation" aria-label="终端快速跳转目录">
+        <div class="term-mm-pop-hd">
+          ${tabsHtml}
+          <div class="term-mm-pop-acts">
+            <button type="button" class="term-mm-edge" data-mm-edge="top" title="回到顶部" aria-label="回到顶部"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg></button>
+            <button type="button" class="term-mm-edge" data-mm-edge="bottom" title="回到底部" aria-label="回到底部"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></svg></button>
+          </div>
+        </div>
+        <div class="term-mm-pop-list is-${effMode}">${listHtml}</div>
+      </div>`;
+    mmEl.classList.add('is-ready');
+    if (wasOpen) {
+      mmEl.classList.add('is-open');
+      const popList = mmEl.querySelector('.term-mm-pop-list');
+      if (popList && prevPopScroll > 0) popList.scrollTop = prevPopScroll;
+    }
+    updateTermMinimapViewport(bodyEl, mmEl, { forceActive: true, skipScrollIntoView: wasOpen && !opts.resetPopScroll });
+  }
+
+  function rebuildTermMinimapNow(bodyEl) {
+    if (!bodyEl || !bodyEl.isConnected) return;
+    const mmEl = bodyEl.closest('#termShell')?.querySelector('#termMinimap');
+    if (!mmEl) return;
+    const sig = `${bodyEl.dataset.mainSig || ''}|${bodyEl.scrollHeight}|${bodyEl.clientHeight}|${ui.termCompactMode ? '1' : '0'}|${ui.selectedId || ''}`;
+    termMinimapState.sig = sig;
+    termMinimapState.lastRebuildAt = performance.now();
+    const { allItems, promptItems } = collectTermMinimapAnchors(bodyEl);
+    termMinimapState.allItems = allItems;
+    termMinimapState.promptItems = promptItems;
+    renderTermMinimapDOM(bodyEl, mmEl);
+  }
+
+  function syncTermMinimap(bodyEl, opts = {}) {
+    if (!bodyEl || !bodyEl.isConnected) return;
+    const mmEl = bodyEl.closest('#termShell')?.querySelector('#termMinimap');
+    if (!mmEl) return;
+    const sig = `${bodyEl.dataset.mainSig || ''}|${bodyEl.scrollHeight}|${bodyEl.clientHeight}|${ui.termCompactMode ? '1' : '0'}|${ui.selectedId || ''}`;
+    const needRebuild = Boolean(opts.force || sig !== termMinimapState.sig || !mmEl.children.length);
+    if (!needRebuild) {
+      updateTermMinimapViewport(bodyEl, mmEl);
+      return;
+    }
+    const elapsed = performance.now() - termMinimapState.lastRebuildAt;
+    if (opts.force || !termMinimapState.sig || elapsed >= 240) {
+      clearTimeout(termMinimapState.rebuildTimer);
+      termMinimapState.rebuildTimer = 0;
+      rebuildTermMinimapNow(bodyEl);
+    } else if (!termMinimapState.rebuildTimer) {
+      termMinimapState.rebuildTimer = setTimeout(() => {
+        termMinimapState.rebuildTimer = 0;
+        rebuildTermMinimapNow($('#termScreenBody'));
+      }, 240 - elapsed);
+    } else {
+      updateTermMinimapViewport(bodyEl, mmEl);
+    }
+  }
+
+  function jumpToTermMinimapIdx(idx) {
+    const body = $('#termScreenBody');
+    const item = termMinimapState.viewItems[idx];
+    if (!body || !item) return;
+    const el = item.el?.isConnected ? item.el : null;
+    const targetTop = el
+      ? Math.max(0, Math.round(el.getBoundingClientRect().top - body.getBoundingClientRect().top + body.scrollTop) - 16)
+      : item.top;
+    delete body.dataset.autoScrollingBottom;
+    setScrollStickyBottom(body, false);
+    body.dataset.progScrollUntil = String(performance.now() + 500);
+    body.scrollTo({ top: targetTop, behavior: 'smooth' });
+    if (el) {
+      el.classList.remove('is-jump-flash');
+      void el.offsetWidth;
+      el.classList.add('is-jump-flash');
+      setTimeout(() => el.classList.remove('is-jump-flash'), 900);
+    }
+  }
+
+  document.addEventListener('pointerover', e => {
+    const mm = e.target?.closest?.('#termMinimap');
+    if (!mm || !mm.classList.contains('is-ready')) return;
+    clearTimeout(termMinimapState.hideTimer);
+    termMinimapState.hideTimer = 0;
+    const wasOpen = mm.classList.contains('is-open');
+    mm.classList.add('is-open');
+    if (!wasOpen && termMinimapState.activeIdx >= 0) {
+      const act = mm.querySelector(`.term-mm-item[data-mm-idx="${termMinimapState.activeIdx}"]`);
+      if (act) act.scrollIntoView({ block: 'center' });
+    }
+    const tick = e.target.closest?.('.term-mm-tick[data-mm-idx]');
+    if (tick) {
+      const idx = tick.dataset.mmIdx;
+      mm.querySelectorAll('.term-mm-item.is-hover').forEach(n => n.classList.remove('is-hover'));
+      const match = mm.querySelector(`.term-mm-item[data-mm-idx="${idx}"]`);
+      if (match) {
+        match.classList.add('is-hover');
+        match.scrollIntoView({ block: 'nearest' });
+      }
+    }
+  });
+
+  document.addEventListener('pointerout', e => {
+    const mm = e.target?.closest?.('#termMinimap');
+    if (!mm) return;
+    if (e.relatedTarget && mm.contains(e.relatedTarget)) return;
+    clearTimeout(termMinimapState.hideTimer);
+    termMinimapState.hideTimer = setTimeout(() => {
+      termMinimapState.hideTimer = 0;
+      const curMm = $('#termMinimap');
+      if (curMm) {
+        curMm.classList.remove('is-open');
+        curMm.querySelectorAll('.term-mm-item.is-hover').forEach(n => n.classList.remove('is-hover'));
+      }
+    }, 180);
+  });
+
+  document.addEventListener('click', e => {
+    const modeBtn = e.target?.closest?.('#termMinimap [data-mm-mode]');
+    if (modeBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const nextMode = modeBtn.dataset.mmMode === 'outline' ? 'outline' : 'prompts';
+      if (termMinimapState.mode !== nextMode) {
+        termMinimapState.mode = nextMode;
+        try { localStorage.setItem('starhelm_term_mm_mode', nextMode); } catch (_) {}
+        const body = $('#termScreenBody');
+        const mm = $('#termMinimap');
+        if (body && mm) {
+          renderTermMinimapDOM(body, mm, { resetPopScroll: true });
+          const act = mm.querySelector(`.term-mm-item[data-mm-idx="${termMinimapState.activeIdx}"]`);
+          if (act) act.scrollIntoView({ block: 'center' });
+        }
+      }
+      return;
+    }
+    const mmBtn = e.target?.closest?.('#termMinimap [data-mm-idx]');
+    if (mmBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const idx = parseInt(mmBtn.dataset.mmIdx || '-1', 10);
+      if (idx >= 0) jumpToTermMinimapIdx(idx);
+      return;
+    }
+    const edgeBtn = e.target?.closest?.('#termMinimap [data-mm-edge]');
+    if (edgeBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const body = $('#termScreenBody');
+      if (!body) return;
+      const edge = edgeBtn.dataset.mmEdge;
+      if (edge === 'top') {
+        delete body.dataset.autoScrollingBottom;
+        setScrollStickyBottom(body, false);
+        body.dataset.progScrollUntil = String(performance.now() + 500);
+        body.scrollTo({ top: 0, behavior: 'smooth' });
+      } else {
+        const maxScroll = Math.max(0, body.scrollHeight - body.clientHeight);
+        body.dataset.autoScrollingBottom = '1';
+        body.dataset.progScrollUntil = String(performance.now() + 500);
+        setScrollStickyBottom(body, true);
+        body.scrollTo({ top: maxScroll, behavior: 'smooth' });
+        body.closest('#termShell')?.querySelector('[data-scroll-bottom="term"]')?.classList.remove('is-visible');
+      }
+    }
+  });
+
+  window.addEventListener('resize', () => {
+    const tb = $('#termScreenBody');
+    if (tb) syncTermMinimap(tb);
+  });
+
   const RICH_COPY_SCOPE = [
     '#termScreenBody', '.term-body', '.m-pane-body.is-term',
     '.md-body', '.md-prose', '.auto-run-sum', '.term-md-preview',
@@ -43716,7 +44039,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     '.req-modal-body', '#taskReqModalBody', '.sm-md-compact', '.sm-rel-ctx-md', '.sm-rel-ana-md',
     '.cmt-body', '.comment-body',
   ].join(', ');
-  const RICH_COPY_EXCLUDE = 'input, textarea, select, [contenteditable="true"], .xterm';
+  const RICH_COPY_EXCLUDE = 'input, textarea, select, [contenteditable="true"], .xterm, #termMinimap';
   const RICH_COPY_SKIP_EL = '.term-code-hd, .term-code-copy, .md-code-copy, .t3-code-hd, .t3-code-copy, .term-md-acts, .term-tui-ft, .term-tui-actions, .t-prompt-state, .sel-act-pop, svg, style, script, [aria-hidden="true"]';
   const RICH_COPY_BLK_SEL = '.t-li, li, .term-line, .term-quote-line, p, h1, h2, h3, h4, h5, h6, tr, pre, blockquote';
   const RICH_COPY_STRUCT_TAGS = new Set(['UL', 'OL', 'TABLE', 'THEAD', 'TBODY', 'TFOOT', 'TR', 'BLOCKQUOTE', 'SECTION', 'ARTICLE']);
@@ -44087,7 +44410,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     '.t3-msg-body', '.review-md-body', '.outcome-card-body', '.cp-prompt-md',
     '.cmt-body', '.comment-body', '.step-raw',
   ].join(', ');
-  const SEL_EXCLUDE_SCOPE = 'input, textarea, select, [contenteditable="true"], #selActPop, #shQuickPop, #dtPickerPop, #taskCtxMenu, #globalCtxMenu';
+  const SEL_EXCLUDE_SCOPE = 'input, textarea, select, [contenteditable="true"], #selActPop, #shQuickPop, #dtPickerPop, #taskCtxMenu, #globalCtxMenu, #termMinimap';
   const selActState = { text: '', taskId: '', fromXterm: false, paneEl: null, timer: 0, creating: false };
 
   function hideSelActPop() {
