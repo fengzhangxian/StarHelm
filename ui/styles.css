@@ -1975,7 +1975,7 @@ pre code,
 .term-body::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.24); border-radius: 4px; }
 .term-body::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, 0.42); }
 .term-turn-blk {
-  contain: layout style paint;
+  contain: layout style;
 }
 .term-turn-blk.is-split-gap {
   margin-top: 0.7em;
@@ -2042,20 +2042,22 @@ pre code,
 
 /* Responsive Framed Callout Box inside Terminal (converts ╭───╮...╰───╯ CLI panels into clean adaptive cards) */
 .term-callout-box {
-  margin: 7px 0 9px; border-radius: 7px; overflow: hidden;
-  border: 1px solid rgba(148, 163, 184, 0.24);
-  background: rgba(255, 255, 255, 0.03);
+  margin: 10px 0 12px; border-radius: 9px; overflow: hidden;
+  border: 1px solid var(--line);
+  background: rgba(var(--panel-rgb), 0.36);
 }
 .term-callout-box.is-warn { border-color: rgba(251, 191, 36, 0.36); background: rgba(251, 191, 36, 0.05); }
 .term-callout-box.is-err  { border-color: rgba(248, 113, 113, 0.38); background: rgba(248, 113, 113, 0.06); }
 .term-callout-hd {
-  padding: 5px 11px; font-family: var(--font-sans); font-size: calc(11.6px * var(--font-scale, 1));
-  font-weight: 600; color: #e2e8f0; background: rgba(255, 255, 255, 0.045);
-  border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+  padding: 7px 14px; font-family: var(--font-sans); font-size: calc(11.8px * var(--font-scale, 1));
+  font-weight: 600; color: var(--text-1); background: rgba(255, 255, 255, 0.032);
+  border-bottom: 1px solid var(--line);
 }
 .term-callout-box.is-warn .term-callout-hd { color: #fde68a; border-bottom-color: rgba(251, 191, 36, 0.22); }
 .term-callout-box.is-err  .term-callout-hd { color: #fecaca; border-bottom-color: rgba(248, 113, 113, 0.24); }
-.term-callout-body { padding: 8px 12px; display: flex; flex-direction: column; gap: 1px; }
+.term-callout-body { padding: 10px 14px; display: flex; flex-direction: column; gap: 2px; }
+.term-callout-body > :first-child { margin-top: 0; }
+.term-callout-body > :last-child { margin-bottom: 0; }
 
 /* Native Interactive TUI Picker Panel (/resume, /model, /skills, /help) */
 .term-tui-panel {
@@ -2479,10 +2481,14 @@ pre code,
 .term-line.t-md-h:first-child { margin-top: 2px; }
 .term-line.is-blank + .term-line.t-md-h { margin-top: 12px; }
 .term-line.t-md-h + .term-line.is-blank { height: 0.04em; min-height: 0.04em; }
+.term-line.t-md-h + .term-quote-block,
+.term-line.t-md-h + .term-table-block,
+.term-line.t-md-h + .term-code-block,
+.term-line.t-md-h + .term-callout-box { margin-top: 6px; }
 .term-line.t-md-h1 { font-size: 1.24em; font-weight: 700; border-bottom: 1px solid var(--line); padding-bottom: 6px; margin-bottom: 10px; }
 .term-line.t-md-h2 { font-size: 1.15em; color: var(--text-1); border-bottom: 1px solid var(--line); padding-bottom: 5px; margin-bottom: 9px; }
-.term-line.t-md-h3 { font-size: 1.07em; color: var(--text-1); margin-top: 18px; margin-bottom: 8px; }
-.term-line.t-md-h4 { font-size: 1.01em; color: var(--text-2); margin-top: 14px; margin-bottom: 6px; }
+.term-line.t-md-h3 { font-size: 1.07em; color: var(--text-1); margin-top: 16px; margin-bottom: 7px; }
+.term-line.t-md-h4 { font-size: 1.01em; color: var(--text-2); margin-top: 13px; margin-bottom: 5px; }
 /* Structured Hanging-Indent Lists inside Terminal & Quote Blocks */
 .term-line.t-li,
 .term-quote-line.t-li {
@@ -2515,14 +2521,19 @@ pre code,
 :is(.term-line, .term-quote-line).t-li:is(.is-d1, .is-d2, .is-d3, .is-d4) .t-strong {
   color: var(--text-1); font-weight: 600;
 }
+.term-line.t-li + .term-line:not(.t-li):not(.is-blank):not(.t-md-h),
+.term-quote-line.t-li + .term-quote-line:not(.t-li) { margin-top: 6px; }
+.term-line:not(.is-blank):not(.t-md-h):not(.t-li):not(.t-tool-line):not(.t-thought-line) + .term-line.t-li.is-d0,
+.term-quote-line:not(.t-li) + .term-quote-line.t-li.is-d0 { margin-top: 4px; }
 .t-li-mark {
   flex: 0 0 auto; min-width: 11px; text-align: center;
   -webkit-user-select: text; user-select: text; line-height: inherit;
 }
 .t-li-mark.is-num {
-  min-width: 18px; text-align: left; font-family: var(--font-mono);
+  min-width: 22px; text-align: left; font-family: var(--font-mono);
   font-size: 0.89em; font-variant-numeric: tabular-nums;
 }
+.m-pane-body.is-term .t-li-mark.is-num { min-width: 19px; }
 .t-li-mark.is-chk { min-width: 14px; }
 .t-li-mark.is-chk .md-chk { margin-right: 0; }
 .t-li-body {
@@ -2545,6 +2556,8 @@ pre code,
   background: rgba(var(--accent-rgb), 0.045);
   color: var(--text-2); line-height: 1.66;
 }
+.term-quote-block > :first-child { margin-top: 0; }
+.term-quote-block > :last-child { margin-bottom: 0; }
 .term-quote-line { white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }
 .term-quote-gap { height: 0.72em; }
 .term-code-block {
@@ -2617,6 +2630,15 @@ pre code,
   padding: 1px 5px; margin: 0 0.5px; border-radius: 4px;
   vertical-align: baseline;
   overflow-wrap: break-word; word-break: normal;
+}
+.t-code.is-lead-chip {
+  margin-left: -5px;
+}
+.t-li-body .t-code.is-lead-chip,
+.term-table td .t-code.is-lead-chip,
+.term-table th .t-code.is-lead-chip {
+  margin-left: -4px;
+  padding-left: 4px;
 }
 .t-strong .t-code { font-weight: 500; color: var(--text-1); background: rgba(148, 163, 184, 0.11); }
 .t-http { color: #34d399; font-weight: 600; }

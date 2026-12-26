@@ -9604,6 +9604,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return Math.min(4, Math.floor(rel / 2));
   }
 
+  function markLeadingInlineChip(html) {
+    // When a line starts directly with a borderless `.t-code` span (zero preceding text),
+    // tag it so CSS can optically offset its left padding and align the first glyph flush with adjacent lines.
+    return String(html || '').replace(
+      /^((?:<(?:strong|em|del)\b[^>]*>)*)<(span|code)(\s+class="[^"]*\bt-code\b)/,
+      '$1<$2$3 is-lead-chip'
+    );
+  }
+
   function renderTermListLineWithDepth(depth, kind, markerHtml, bodyHtml, lineCls) {
     const d = Math.max(0, Math.min(4, Number(depth) || 0));
     let mark = markerHtml;
@@ -9612,7 +9621,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       mark = `<span class="t-bullet is-d${d}">${sym}</span>`;
     }
     const baseCls = lineCls || 'term-line';
-    return `<div class="${baseCls} t-li is-${kind} is-d${d}" style="--li-depth:${d}"><span class="t-li-mark is-${kind}">${mark}</span><span class="t-li-body">${bodyHtml}</span></div>`;
+    return `<div class="${baseCls} t-li is-${kind} is-d${d}" style="--li-depth:${d}"><span class="t-li-mark is-${kind}">${mark}</span><span class="t-li-body">${markLeadingInlineChip(bodyHtml)}</span></div>`;
   }
 
   function renderTermListLineHTML(indentStr, kind, markerHtml, bodyHtml, lineCls, baseCols = 0) {
@@ -9694,11 +9703,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (mRuleLbl && !/[┼╪╬┬┴│|]/.test(tr)) {
       return `<div class="term-line t-rule-label"><span>${highlightTermInline(esc(mRuleLbl[1].trim()))}</span></div>`;
     }
-    // Markdown ATX headings (# / ## / ### / ####) — style cleanly even when CLI wraps them in ANSI SGR color!
-    const mAtxH = tr.match(/^(#{1,4})\s+(.+?)\s*#*$/);
+    // Markdown ATX headings (# .. ######) — unified on canonical `.t-md-h.t-md-h1..4` styles even when CLI wraps ANSI color!
+    const mAtxH = tr.match(/^(#{1,6})\s+(.+?)\s*#*$/);
     if (mAtxH && !/^(?:#include|#define|#pragma|#if|#else|#endif)\b/.test(tr)) {
       const hLvl = Math.min(4, mAtxH[1].length);
-      return `<div class="term-line term-md-h is-h${hLvl}">${highlightTermInline(esc(mAtxH[2]), true)}</div>`;
+      return `<div class="term-line t-md-h t-md-h${hLvl}">${markLeadingInlineChip(highlightTermInline(esc(mAtxH[2])))}</div>`;
     }
     if (line.includes('\x1b')) {
       const ansiHtml = ansiToTermHTML(line);
@@ -9826,11 +9835,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return `<div class="term-line ${isAdd ? 't-add' : 't-del'}">${esc(mNumDiffPlain[1])}<span class="t-diff-ln">${esc(mNumDiffPlain[2])}</span>${esc(mNumDiffPlain[3] + mNumDiffPlain[4] + mNumDiffPlain[5])}</div>`;
     }
 
-    // Markdown headings inside transcript/terminal replies (e.g. "  #### 1. 根本原因...")
+    // Markdown headings inside transcript/terminal replies (fallback if line had non-trivial leading whitespace)
     const mHead = line.match(/^(\s*)(#{1,6})\s+(.+)$/);
     if (mHead) {
       const lvl = Math.min(4, mHead[2].length);
-      return `<div class="term-line t-md-h t-md-h${lvl}">${highlightTermInline(esc(mHead[3]))}</div>`;
+      return `<div class="term-line t-md-h t-md-h${lvl}">${markLeadingInlineChip(highlightTermInline(esc(mHead[3])))}</div>`;
     }
     // Standalone bold section label (e.g. "**交付结果**", "**自主技术决策**")
     // Never promote the actively-streaming final line while running so "**小标题**：正文" doesn't pop up
@@ -9838,18 +9847,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const isStreamingTailLine = Boolean(opts && opts.isStreamingTailLine);
     const mBoldHead = !isStreamingTailLine ? line.match(/^\s*\*\*([^*\n。！？!?]{2,40})\*\*\s*[：:]?\s*$/) : null;
     if (mBoldHead) {
-      return `<div class="term-line t-md-h t-md-h3">${highlightTermInline(esc(mBoldHead[1].trim()))}</div>`;
+      return `<div class="term-line t-md-h t-md-h3">${markLeadingInlineChip(highlightTermInline(esc(mBoldHead[1].trim())))}</div>`;
     }
 
     // Markdown blockquotes inside assistant replies:
     // - indented `  > ...` OR column-0 `> ` starting with inline code/bold/alert/nested quote (not a plain user prompt)
     const mQuote = line.match(/^(\s{2,})>\s+(.*)$/);
     if (mQuote) {
-      return `<div class="term-line t-md-quote">${esc(mQuote[1])}${highlightTermInline(esc(mQuote[2]))}</div>`;
+      return `<div class="term-line t-md-quote">${markLeadingInlineChip(highlightTermInline(esc(mQuote[2].replace(/^[ \t]+/, ''))))}</div>`;
     }
     const mMdQuote0 = line.match(/^>\s+((?:`|\*\*|\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]|>).*)$/);
     if (mMdQuote0) {
-      return `<div class="term-line t-md-quote">${highlightTermInline(esc(mMdQuote0[1]))}</div>`;
+      return `<div class="term-line t-md-quote">${markLeadingInlineChip(highlightTermInline(esc(mMdQuote0[1].replace(/^[ \t]+/, ''))))}</div>`;
     }
 
     // User prompt echo: > title / ❯ prompt
@@ -9892,7 +9901,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return `<div class="term-line"><span class="t-log-ts">${esc(mLog[1])}</span><span class="${lvlCls}">${esc(mLog[2])}</span>${highlightTermInline(esc(mLog[3]))}</div>`;
     }
 
-    return `<div class="term-line">${highlightTermInline(esc(line))}</div>`;
+    return `<div class="term-line">${markLeadingInlineChip(highlightTermInline(esc(line)))}</div>`;
   }
 
   function buildTermActivitySpec(activityLines, isRunning, hasPendingEcho) {
@@ -10654,8 +10663,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
     const aligns = detectTermTableAligns(hasExplicitSep ? plains[sepIdx] : '', colCount, bodyRows);
     const alignCls = c => aligns[c] === 'num' ? ' class="is-num"' : aligns[c] === 'right' ? ' class="is-right"' : aligns[c] === 'center' ? ' class="is-center"' : '';
-    const headHtml = `<thead><tr>${headerCells.map((c, idx) => `<th${alignCls(idx)}>${highlightTermInline(esc(c))}</th>`).join('')}</tr></thead>`;
-    const bodyHtml = `<tbody>${bodyRows.map(r => `<tr>${r.map((c, idx) => `<td${alignCls(idx)}>${highlightTermInline(esc(c))}</td>`).join('')}</tr>`).join('')}</tbody>`;
+    const renderCell = (c, idx) => {
+      const html = highlightTermInline(esc(c));
+      return (aligns[idx] === 'left' || aligns[idx] === 'center') ? markLeadingInlineChip(html) : html;
+    };
+    const headHtml = `<thead><tr>${headerCells.map((c, idx) => `<th${alignCls(idx)}>${renderCell(c, idx)}</th>`).join('')}</tr></thead>`;
+    const bodyHtml = `<tbody>${bodyRows.map(r => `<tr>${r.map((c, idx) => `<td${alignCls(idx)}>${renderCell(c, idx)}</td>`).join('')}</tr>`).join('')}</tbody>`;
     return saveCache(`<div class="term-table-block"><table class="term-table">${headHtml}${bodyHtml}</table></div>`);
   }
 
@@ -11225,18 +11238,32 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }
 
   function renderTermQuoteBlockHTML(quoteInnerLines) {
+    let baseCols = Infinity;
+    for (const ln of quoteInnerLines) {
+      if (!String(ln || '').trim()) continue;
+      const mLead = String(ln || '').match(/^([ \t]*)/);
+      const cols = calcTermIndentCols(mLead ? mLead[1] : '');
+      if (cols < baseCols) baseCols = cols;
+    }
+    if (!Number.isFinite(baseCols)) baseCols = 0;
+
     const body = quoteInnerLines.map(ln => {
       const tr = ln.trim();
       if (!tr) return '<div class="term-quote-gap"></div>';
+      const mChk = ln.match(/^(\s*)[-*]\s+\[([ xX])\]\s+(.*)$/);
+      if (mChk) {
+        const done = mChk[2].toLowerCase() === 'x';
+        return renderTermListLineHTML(mChk[1], 'chk', `<span class="md-chk${done ? ' is-done' : ''}">${done ? '☑' : '☐'}</span>`, highlightTermInline(esc(mChk[3])), 'term-quote-line', baseCols);
+      }
       const mBul = ln.match(/^(\s*)([-*•◦▪])\s+(.*)$/);
       if (mBul) {
-        return renderTermListLineHTML(mBul[1], 'bullet', '', highlightTermInline(esc(mBul[3])), 'term-quote-line');
+        return renderTermListLineHTML(mBul[1], 'bullet', '', highlightTermInline(esc(mBul[3])), 'term-quote-line', baseCols);
       }
       const mNum = ln.match(/^(\s*)(\d+\.)\s+(.*)$/);
       if (mNum) {
-        return renderTermListLineHTML(mNum[1], 'num', `<span class="t-num">${esc(mNum[2])}</span>`, highlightTermInline(esc(mNum[3])), 'term-quote-line');
+        return renderTermListLineHTML(mNum[1], 'num', `<span class="t-num">${esc(mNum[2])}</span>`, highlightTermInline(esc(mNum[3])), 'term-quote-line', baseCols);
       }
-      return `<div class="term-quote-line">${highlightTermInline(esc(ln))}</div>`;
+      return `<div class="term-quote-line">${markLeadingInlineChip(highlightTermInline(esc(ln.replace(/^[ \t]+/, ''))))}</div>`;
     }).join('');
     return `<div class="term-quote-block">${body}</div>`;
   }
