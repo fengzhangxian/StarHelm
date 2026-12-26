@@ -2517,7 +2517,7 @@ pre code,
 }
 .t-li-mark {
   flex: 0 0 auto; min-width: 11px; text-align: center;
-  -webkit-user-select: none; user-select: none; line-height: inherit;
+  -webkit-user-select: text; user-select: text; line-height: inherit;
 }
 .t-li-mark.is-num {
   min-width: 18px; text-align: left; font-family: var(--font-mono);

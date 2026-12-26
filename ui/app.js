@@ -36739,7 +36739,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (isEditable && typeof editEl.selectionStart === 'number' && typeof editEl.selectionEnd === 'number' && editEl.selectionEnd > editEl.selectionStart) {
       selText = String(editEl.value || '').slice(editEl.selectionStart, editEl.selectionEnd);
     } else {
-      selText = String(window.getSelection?.()?.toString() || '').trim();
+      const domSel = window.getSelection?.();
+      const richSel = domSel ? extractCleanSelectedText(domSel) : null;
+      selText = richSel != null ? richSel : String(domSel?.toString() || '').trim();
     }
 
     const linkEl = target?.closest?.('a[href], [data-open-url]');
@@ -43680,6 +43682,374 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     removeSavedFilter(pill.dataset.savedFilter);
   });
 
+  const RICH_COPY_SCOPE = [
+    '#termScreenBody', '.term-body', '.m-pane-body.is-term',
+    '.md-body', '.md-prose', '.auto-run-sum', '.term-md-preview',
+    '.t3-msg-body', '.review-md-body', '.outcome-card-body', '.cp-prompt-md',
+    '.req-modal-body', '#taskReqModalBody', '.sm-md-compact', '.sm-rel-ctx-md', '.sm-rel-ana-md',
+    '.cmt-body', '.comment-body',
+  ].join(', ');
+  const RICH_COPY_EXCLUDE = 'input, textarea, select, [contenteditable="true"], .xterm';
+  const RICH_COPY_SKIP_EL = '.term-code-hd, .term-code-copy, .md-code-copy, .t3-code-hd, .t3-code-copy, .term-md-acts, .term-tui-ft, .term-tui-actions, .t-prompt-state, .sel-act-pop, svg, style, script, [aria-hidden="true"]';
+  const RICH_COPY_BLK_SEL = '.t-li, li, .term-line, .term-quote-line, p, h1, h2, h3, h4, h5, h6, tr, pre, blockquote';
+  const RICH_COPY_STRUCT_TAGS = new Set(['UL', 'OL', 'TABLE', 'THEAD', 'TBODY', 'TFOOT', 'TR', 'BLOCKQUOTE', 'SECTION', 'ARTICLE']);
+
+  function isRichCopyElSkipped(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.hidden) return true;
+    if (el.matches?.(RICH_COPY_SKIP_EL)) return true;
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      const st = window.getComputedStyle(el);
+      if (st && (st.display === 'none' || st.visibility === 'hidden')) return true;
+    }
+    return false;
+  }
+
+  function compareNodeAgainstRange(range, node, doc) {
+    const nr = doc.createRange();
+    nr.selectNode(node);
+    // START_TO_END compares nr.end vs range.start (<= 0 means node ends at or before range start)
+    if (nr.compareBoundaryPoints(Range.START_TO_END, range) <= 0) return -1;
+    // END_TO_START compares nr.start vs range.end (>= 0 means node starts at or after range end)
+    if (nr.compareBoundaryPoints(Range.END_TO_START, range) >= 0) return 1;
+    return 0;
+  }
+
+  function findEdgeTextPoint(containerEl, fromEnd) {
+    if (!containerEl) return null;
+    const stack = [containerEl];
+    while (stack.length) {
+      const cur = stack.pop();
+      if (!cur) continue;
+      if (cur.nodeType === 1) {
+        if (cur !== containerEl && isRichCopyElSkipped(cur)) continue;
+        const ch = cur.childNodes;
+        if (fromEnd) {
+          for (let i = 0; i < ch.length; i++) stack.push(ch[i]);
+        } else {
+          for (let i = ch.length - 1; i >= 0; i--) stack.push(ch[i]);
+        }
+      } else if (cur.nodeType === 3) {
+        const val = cur.nodeValue || '';
+        if (fromEnd) {
+          const m = val.match(/\S\s*$/);
+          if (m) return { node: cur, offset: val.length - m[0].length + 1 };
+        } else {
+          const idx = val.search(/\S/);
+          if (idx >= 0) return { node: cur, offset: idx };
+        }
+      }
+    }
+    return null;
+  }
+
+  function rangeCoversContentStart(range, containerEl, doc) {
+    const nr = doc.createRange();
+    nr.selectNodeContents(containerEl);
+    if (nr.compareBoundaryPoints(Range.START_TO_START, range) >= 0) return true;
+    const firstPt = findEdgeTextPoint(containerEl, false);
+    if (!firstPt) return false;
+    const ptR = doc.createRange();
+    ptR.setStart(firstPt.node, firstPt.offset);
+    ptR.collapse(true);
+    return ptR.compareBoundaryPoints(Range.START_TO_START, range) >= 0;
+  }
+
+  function rangeCoversContentEnd(range, containerEl, doc) {
+    const nr = doc.createRange();
+    nr.selectNodeContents(containerEl);
+    if (nr.compareBoundaryPoints(Range.END_TO_END, range) <= 0) return true;
+    const lastPt = findEdgeTextPoint(containerEl, true);
+    if (!lastPt) return false;
+    const ptR = doc.createRange();
+    ptR.setStart(lastPt.node, lastPt.offset);
+    ptR.collapse(true);
+    return ptR.compareBoundaryPoints(Range.END_TO_END, range) <= 0;
+  }
+
+  function getTermListDepth(el) {
+    for (let d = 0; d <= 4; d++) {
+      if (el.classList?.contains(`is-d${d}`)) return d;
+    }
+    const raw = el.style?.getPropertyValue?.('--li-depth');
+    const n = parseInt(raw || '0', 10);
+    return Number.isFinite(n) && n > 0 ? Math.min(4, n) : 0;
+  }
+
+  function getHtmlListDepth(liEl) {
+    let depth = 0;
+    let p = liEl?.parentElement?.parentElement || null;
+    while (p) {
+      if (p.tagName === 'UL' || p.tagName === 'OL') depth++;
+      p = p.parentElement;
+    }
+    return Math.min(6, depth);
+  }
+
+  function getHtmlListMarker(liEl) {
+    const listEl = liEl?.parentElement;
+    if (!listEl) return '-';
+    if (listEl.tagName === 'OL') {
+      const startNum = parseInt(listEl.getAttribute?.('start') || '1', 10);
+      let idx = Number.isFinite(startNum) ? startNum : 1;
+      for (let sib = liEl.previousElementSibling; sib; sib = sib.previousElementSibling) {
+        if (sib.tagName === 'LI') idx++;
+      }
+      return `${idx}.`;
+    }
+    const chk = liEl.querySelector?.(':scope > .md-chk, :scope > p > .md-chk');
+    if (chk) {
+      return (chk.classList?.contains('is-done') || (chk.textContent || '').includes('☑')) ? '- [x]' : '- [ ]';
+    }
+    return '-';
+  }
+
+  function extractCleanSelectedText(sel) {
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return null;
+    const range = sel.getRangeAt(0);
+    const toEl = n => (n ? (n.nodeType === 1 ? n : n.parentElement) : null);
+    const startEl = toEl(range.startContainer);
+    const endEl = toEl(range.endContainer);
+    const ancEl = toEl(range.commonAncestorContainer);
+    if (!startEl || !endEl || !ancEl) return null;
+    if (startEl.closest?.(RICH_COPY_EXCLUDE) || endEl.closest?.(RICH_COPY_EXCLUDE)) return null;
+    const inScope = Boolean(
+      startEl.closest?.(RICH_COPY_SCOPE)
+      || endEl.closest?.(RICH_COPY_SCOPE)
+      || ancEl.closest?.(RICH_COPY_SCOPE)
+    );
+    if (!inScope) return null;
+
+    const doc = ancEl.ownerDocument || document;
+    const startBlk = startEl.closest?.(RICH_COPY_BLK_SEL) || null;
+    const endBlk = endEl.closest?.(RICH_COPY_BLK_SEL) || null;
+    const isMultiBlock = Boolean(startBlk && endBlk && startBlk !== endBlk);
+
+    const extractInline = (node, preserveWs) => {
+      if (!node) return '';
+      if (node.nodeType === 3) {
+        if (compareNodeAgainstRange(range, node, doc) !== 0) return '';
+        const raw = node.nodeValue || '';
+        const s = range.startContainer === node ? range.startOffset : 0;
+        const e = range.endContainer === node ? range.endOffset : raw.length;
+        if (e <= s) return '';
+        let chunk = raw.slice(s, e).replace(/\r\n?/g, '\n');
+        if (!preserveWs) chunk = chunk.replace(/[ \t]*\n[ \t]*/g, ' ');
+        return chunk;
+      }
+      if (node.nodeType !== 1) return '';
+      if (isRichCopyElSkipped(node)) return '';
+      if (compareNodeAgainstRange(range, node, doc) !== 0) return '';
+      if (node.tagName === 'BR') return '\n';
+      const nextPreserve = preserveWs || node.tagName === 'PRE' || node.classList?.contains('term-code-pre')
+        || node.classList?.contains('term-line') || node.classList?.contains('t-li-body') || node.classList?.contains('term-quote-line');
+      let out = '';
+      for (const ch of node.childNodes) {
+        out += extractInline(ch, nextPreserve);
+      }
+      return out;
+    };
+
+    const lines = [];
+    const pushBlank = () => {
+      if (lines.length > 0 && lines[lines.length - 1] !== '') lines.push('');
+    };
+    const pushLine = text => {
+      lines.push(text);
+    };
+
+    const walkBlocks = (node, insideMd) => {
+      if (!node) return;
+      if (node.nodeType === 3) {
+        const t = extractInline(node, !insideMd);
+        if (t && (t.trim().length > 0 || !insideMd)) {
+          if (lines.length && lines[lines.length - 1] !== '') lines[lines.length - 1] += t;
+          else if (t.trim().length > 0) pushLine(t);
+        }
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      if (isRichCopyElSkipped(node)) return;
+      if (compareNodeAgainstRange(range, node, doc) !== 0) return;
+
+      const tag = node.tagName;
+      const cls = node.classList;
+      const nowMd = insideMd || cls?.contains('md-body') || cls?.contains('md-prose') || cls?.contains('auto-run-sum') || cls?.contains('term-md-preview');
+
+      // 1. Explicit blank separator lines in live terminal / quotes
+      if (cls?.contains('is-blank') || cls?.contains('term-quote-gap')) {
+        const nr = doc.createRange();
+        nr.selectNode(node);
+        // Include blank line only when strictly between range start and range end
+        if (nr.compareBoundaryPoints(Range.START_TO_START, range) > 0 && nr.compareBoundaryPoints(Range.END_TO_END, range) < 0) {
+          pushBlank();
+        }
+        return;
+      }
+
+      // 2. Horizontal rules
+      if (tag === 'HR' || cls?.contains('t-rule')) {
+        if (isMultiBlock) pushLine('---');
+        return;
+      }
+
+      // 3. Terminal structured hanging-indent list items (.t-li)
+      if (cls?.contains('t-li')) {
+        const markEl = node.querySelector?.(':scope > .t-li-mark') || null;
+        const bodyEl = node.querySelector?.(':scope > .t-li-body') || null;
+        const markSel = markEl ? extractInline(markEl, true).trim() : '';
+        const bodySel = bodyEl ? extractInline(bodyEl, true) : extractInline(node, true);
+        if (!markSel && !bodySel) return;
+        const includeMark = Boolean(
+          markSel
+          || (bodyEl && isMultiBlock && rangeCoversContentStart(range, bodyEl, doc))
+        );
+        if (!includeMark) {
+          pushLine(bodySel);
+          return;
+        }
+        const depth = getTermListDepth(node);
+        let markText = '';
+        if (cls.contains('is-num')) {
+          markText = (markEl?.textContent || markSel || '').trim();
+        } else if (cls.contains('is-chk')) {
+          const isDone = Boolean(markEl?.querySelector?.('.md-chk.is-done') || (markEl?.textContent || '').includes('☑'));
+          markText = isDone ? '- [x]' : '- [ ]';
+        } else {
+          markText = '-';
+        }
+        const cleanBody = bodySel.replace(/^[ \t]+/, '');
+        pushLine(cleanBody ? `${'  '.repeat(depth)}${markText} ${cleanBody}` : `${'  '.repeat(depth)}${markText}`);
+        return;
+      }
+
+      // 4. Standard HTML Markdown <li> inside <ol> / <ul>
+      if (tag === 'LI') {
+        const depth = getHtmlListDepth(node);
+        const marker = getHtmlListMarker(node);
+        const hasChk = Boolean(node.querySelector?.(':scope > .md-chk, :scope > p > .md-chk'));
+        const ownParts = [];
+        const nestedLists = [];
+        for (const ch of node.childNodes) {
+          if (ch.nodeType === 1 && (ch.tagName === 'UL' || ch.tagName === 'OL')) {
+            nestedLists.push(ch);
+          } else if (ch.nodeType === 1 && ch.classList?.contains('md-chk')) {
+            continue;
+          } else {
+            const part = extractInline(ch, false);
+            if (part) ownParts.push(part);
+          }
+        }
+        const ownText = ownParts.join('').replace(/^[ \t]+/, '').replace(/[ \t]+$/, '');
+        if (ownText) {
+          const fullSingle = !isMultiBlock && rangeCoversContentStart(range, node, doc) && rangeCoversContentEnd(range, node, doc);
+          const includeMark = Boolean((isMultiBlock && rangeCoversContentStart(range, node, doc)) || fullSingle);
+          if (includeMark) {
+            const strippedOwn = hasChk ? ownText.replace(/^[☑☐]\s*/, '') : ownText;
+            pushLine(`${'  '.repeat(depth)}${marker} ${strippedOwn}`);
+          } else {
+            pushLine(ownText);
+          }
+        }
+        for (const nl of nestedLists) walkBlocks(nl, true);
+        return;
+      }
+
+      // 5. Table rows
+      if (tag === 'TR') {
+        const cells = [];
+        for (const ch of node.children) {
+          if (ch.tagName !== 'TD' && ch.tagName !== 'TH') continue;
+          if (compareNodeAgainstRange(range, ch, doc) !== 0) continue;
+          cells.push(extractInline(ch, false).replace(/\s*\n\s*/g, ' ').trim());
+        }
+        if (cells.length && cells.some(Boolean)) pushLine(cells.join('\t'));
+        return;
+      }
+
+      // 6. Code blocks (<pre> / .term-code-pre)
+      if (tag === 'PRE' || cls?.contains('term-code-pre')) {
+        const codeTxt = extractInline(node, true);
+        if (codeTxt) {
+          const splitLines = codeTxt.replace(/\n$/, '').split('\n');
+          for (const sl of splitLines) pushLine(sl);
+        }
+        return;
+      }
+
+      // 7. Single-line terminal blocks (.term-line / .term-quote-line)
+      if (cls?.contains('term-line') || cls?.contains('term-quote-line')) {
+        const txt = extractInline(node, true);
+        if (txt) pushLine(txt);
+        return;
+      }
+
+      // 8. Markdown prose blocks (<p>, <h1>..<h6>)
+      if (tag === 'P' || /^H[1-6]$/.test(tag)) {
+        const txt = extractInline(node, false).replace(/^[ \t]+|[ \t]+$/g, '');
+        if (txt) {
+          if (nowMd && lines.length > 0 && lines[lines.length - 1] !== '') pushBlank();
+          pushLine(txt);
+        }
+        return;
+      }
+
+      // 9. Structural containers (UL/OL/TABLE/DIV wrappers): recurse into child elements
+      const isStructWrap = RICH_COPY_STRUCT_TAGS.has(tag)
+        || cls?.contains('term-body') || cls?.contains('term-turn-blk')
+        || cls?.contains('term-table-block') || cls?.contains('term-code-block')
+        || cls?.contains('term-md-card') || cls?.contains('term-md-preview')
+        || cls?.contains('term-quote-block') || cls?.contains('term-callout-box') || cls?.contains('term-callout-body')
+        || cls?.contains('md-body') || cls?.contains('md-prose') || cls?.contains('auto-run-sum')
+        || cls?.contains('t3-code-wrap');
+      if (isStructWrap) {
+        const wantGapBefore = nowMd && (tag === 'UL' || tag === 'OL' || tag === 'TABLE' || tag === 'BLOCKQUOTE') && !node.parentElement?.closest?.('li');
+        const beforeLen = lines.length;
+        if (wantGapBefore && beforeLen > 0 && lines[beforeLen - 1] !== '') pushBlank();
+        const afterGapLen = lines.length;
+        for (const ch of node.children) {
+          walkBlocks(ch, nowMd);
+        }
+        // If nothing was added inside this container, undo the speculative blank line
+        if (lines.length === afterGapLen && afterGapLen > beforeLen) lines.pop();
+        return;
+      }
+
+      // 10. Generic container: if it has block children, walk children; otherwise extract inline text
+      const hasBlockChild = Array.from(node.children || []).some(c =>
+        c.matches?.(RICH_COPY_BLK_SEL) || RICH_COPY_STRUCT_TAGS.has(c.tagName) || c.tagName === 'DIV'
+      );
+      if (hasBlockChild) {
+        for (const ch of node.childNodes) {
+          if (ch.nodeType === 1) walkBlocks(ch, nowMd);
+          else if (ch.nodeType === 3 && (ch.nodeValue || '').trim()) walkBlocks(ch, nowMd);
+        }
+      } else {
+        const txt = extractInline(node, !nowMd);
+        if (txt) pushLine(txt);
+      }
+    };
+
+    const walkRoot = (!isMultiBlock && startBlk) ? startBlk : ancEl;
+    const initMd = Boolean(walkRoot.closest?.('.md-body, .md-prose, .auto-run-sum, .term-md-preview'));
+    walkBlocks(walkRoot, initMd);
+
+    while (lines.length && lines[0] === '') lines.shift();
+    while (lines.length && lines[lines.length - 1] === '') lines.pop();
+    if (!lines.length) return String(sel.toString() || '');
+    return lines.join('\n');
+  }
+
+  document.addEventListener('copy', e => {
+    const sel = window.getSelection?.();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
+    if (!e.clipboardData) return;
+    const clean = extractCleanSelectedText(sel);
+    if (clean == null) return;
+    e.preventDefault();
+    e.clipboardData.setData('text/plain', clean);
+  });
+
   // Output Selection Action Pill (#selActPop — Quote Follow-up / Split to Todo)
   const SEL_ACTION_SCOPE = [
     '#streamScroll', '#termScreenBody', '.term-body', '#xtermMount',
@@ -43856,7 +44226,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     // Path B: Standard DOM text selection across dialogue stream, DOM terminal, inbox, review, inspector & modals
     const sel = window.getSelection?.();
     if (!sel || sel.isCollapsed || sel.rangeCount === 0) { hideSelActPop(); return; }
-    const text = String(sel.toString() || '').trim();
+    const richSel = extractCleanSelectedText(sel);
+    const text = (richSel != null ? richSel : String(sel.toString() || '')).trim();
     if (text.length < 2) { hideSelActPop(); return; }
     const range = sel.getRangeAt(0);
     const toEl = n => (n ? (n.nodeType === 1 ? n : n.parentElement) : null);
