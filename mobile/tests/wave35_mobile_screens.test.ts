@@ -588,6 +588,8 @@ describe('W35-D2: DispatchSheet fresh refs on peer-offline fallback & synchronou
         isCrossHost: false,
         repoPath: '/repo',
         repoCanonicalId: '',
+        isGitWorkspace: true,
+        selectedPeerRepo: null,
         useWorktree: true,
         extraNotes: '',
         Haptics: {

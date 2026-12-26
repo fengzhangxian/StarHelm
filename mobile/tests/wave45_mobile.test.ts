@@ -209,6 +209,8 @@ describe('W45-9: DispatchSheet handleDispatch settles submittingRef on resolved 
         isCrossHost: false,
         repoPath: '/repo',
         repoCanonicalId: '',
+        isGitWorkspace: true,
+        selectedPeerRepo: null,
         useWorktree: true,
         extraNotes: '',
         Haptics: {
@@ -265,6 +267,8 @@ describe('W45-9: DispatchSheet handleDispatch settles submittingRef on resolved 
         isCrossHost: false,
         repoPath: '',
         repoCanonicalId: '',
+        isGitWorkspace: false,
+        selectedPeerRepo: null,
         useWorktree: true,
         extraNotes: '',
         Haptics: {

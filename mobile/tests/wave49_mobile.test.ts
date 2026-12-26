@@ -363,11 +363,12 @@ describe('Wave-49 Track 4.2: QuickCreateSheet openSeqRef guard & presetDue stale
     const aiBusyRef = { current: true };
     const targetHostIdRef = { current: 'old-host' };
 
+    const futurePresetDue = formatLocalYMD(addLocalDays(new Date(), 45));
     const runOpenEffect = compileInContext<() => void>(
       effectCbSrc,
       {
         visible: true,
-        presetDue: '2026-12-28',
+        presetDue: futurePresetDue,
         wasVisibleRef,
         openSeqRef,
         aiBusyRef,
@@ -405,7 +406,7 @@ describe('Wave-49 Track 4.2: QuickCreateSheet openSeqRef guard & presetDue stale
     );
 
     runOpenEffect();
-    assert.equal(state.customDue, '2026-12-28');
+    assert.equal(state.customDue, futurePresetDue);
     assert.equal(state.customStartAt, '', 'stale customStartAt must be cleared on presetDue open');
     assert.equal(state.dpTime, '', 'stale dpTime must be cleared on presetDue open');
     assert.equal(state.err, '', 'stale err must be cleared on presetDue open');
