@@ -176,6 +176,20 @@ const WIDGET_OVERDUE_BADGE_XML = `<?xml version="1.0" encoding="utf-8"?>
 </shape>
 `;
 
+const WIDGET_HOST_PILL_DARK_XML = `<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="#14FFFFFF" />
+    <corners android:radius="5dp" />
+</shape>
+`;
+
+const WIDGET_HOST_PILL_LIGHT_XML = `<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="#12161B26" />
+    <corners android:radius="5dp" />
+</shape>
+`;
+
 const makeCheckboxDrawable = (strokeColor, fillColor = '#00000000') => `<?xml version="1.0" encoding="utf-8"?>
 <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
     <solid android:color="${fillColor}" />
@@ -804,7 +818,7 @@ const WIDGET_ITEM_XML = `<?xml version="1.0" encoding="utf-8"?>
         android:id="@+id/widget_item_title"
         android:layout_width="0dp"
         android:layout_height="wrap_content"
-        android:layout_marginEnd="8dp"
+        android:layout_marginEnd="10dp"
         android:layout_weight="1"
         android:ellipsize="end"
         android:maxLines="1"
@@ -812,12 +826,31 @@ const WIDGET_ITEM_XML = `<?xml version="1.0" encoding="utf-8"?>
         android:textSize="16sp" />
 
     <TextView
+        android:id="@+id/widget_item_host"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginEnd="6dp"
+        android:background="@drawable/widget_host_pill_dark"
+        android:ellipsize="end"
+        android:maxLines="1"
+        android:paddingStart="6dp"
+        android:paddingEnd="6dp"
+        android:paddingTop="1.5dp"
+        android:paddingBottom="1.5dp"
+        android:singleLine="true"
+        android:textColor="#9CA3AF"
+        android:textSize="10.5sp"
+        android:visibility="gone" />
+
+    <TextView
         android:id="@+id/widget_item_due"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
+        android:fontFeatureSettings="tnum"
+        android:gravity="end"
         android:singleLine="true"
         android:textColor="#8C92A0"
-        android:textSize="13.5sp" />
+        android:textSize="12.5sp" />
 </LinearLayout>
 `;
 
@@ -3501,12 +3534,25 @@ object StarHelmWidgetStore {
         }
     }
 
+    fun shouldShowHostBadges(items: List<WidgetTaskItem>): Boolean {
+        val hosts = HashSet<String>(4)
+        for (it in items) {
+            val h = it.ownerHostName.ifBlank { it.targetHostName }.trim()
+            if (h.isNotBlank()) {
+                hosts.add(h)
+                if (hosts.size > 1) return true
+            }
+        }
+        return false
+    }
+
     fun buildItemRemoteViews(
         context: Context,
         item: WidgetTaskItem,
         view: String = "today",
         scaleComp: Float = 1f,
         cfg: WidgetAppearanceConfig = getConfig(context),
+        showHostBadge: Boolean = false,
     ): RemoteViews {
         val rv = RemoteViews(context.packageName, R.layout.widget_starhelm_item)
         val displayTitle = if (item.pinned) "★ \${item.title}" else item.title
@@ -3524,23 +3570,35 @@ object StarHelmWidgetStore {
             item.status == "shelved" -> "已搁置"
             else -> ""
         }
-        val hostBadge = when {
-            item.ownerHostName.isNotBlank() -> "🖥 \${item.ownerHostName.take(8)}"
-            item.targetHostName.isNotBlank() -> "→ \${item.targetHostName.take(8)}"
-            else -> ""
+        val rawHost = item.ownerHostName.ifBlank { item.targetHostName }.trim()
+        val hostLabel = if (showHostBadge && rawHost.isNotBlank()) {
+            if (rawHost.length > 6) rawHost.take(5) + "…" else rawHost
+        } else ""
+        if (hostLabel.isNotBlank()) {
+            rv.setTextViewText(R.id.widget_item_host, hostLabel)
+            rv.setTextViewTextSize(R.id.widget_item_host, TypedValue.COMPLEX_UNIT_SP, (cfg.dueSp() - 2.5f).coerceAtLeast(10f) * scaleComp)
+            rv.setTextColor(
+                R.id.widget_item_host,
+                if (cfg.isLight()) Color.parseColor("#64748B") else Color.parseColor("#9CA3AF")
+            )
+            rv.setInt(
+                R.id.widget_item_host,
+                "setBackgroundResource",
+                if (cfg.isLight()) R.drawable.widget_host_pill_light else R.drawable.widget_host_pill_dark
+            )
+            rv.setViewVisibility(R.id.widget_item_host, View.VISIBLE)
+        } else {
+            rv.setViewVisibility(R.id.widget_item_host, View.GONE)
         }
+
         val shownDue = if (cfg.showDueDate) baseRightText else ""
-        val rightText = listOf(hostBadge, shownDue).filter { it.isNotBlank() }.joinToString(" · ")
-        rv.setTextViewText(R.id.widget_item_due, rightText)
-        rv.setTextViewTextSize(R.id.widget_item_due, TypedValue.COMPLEX_UNIT_SP, cfg.dueSp() * scaleComp)
-        rv.setViewVisibility(R.id.widget_item_due, if (rightText.isNotBlank()) View.VISIBLE else View.GONE)
+        rv.setTextViewText(R.id.widget_item_due, shownDue)
+        rv.setTextViewTextSize(R.id.widget_item_due, TypedValue.COMPLEX_UNIT_SP, (cfg.dueSp() - 0.5f).coerceAtLeast(11f) * scaleComp)
+        rv.setViewVisibility(R.id.widget_item_due, if (shownDue.isNotBlank()) View.VISIBLE else View.GONE)
         val dueColor = when {
             shownDue.isNotBlank() && item.overdue -> Color.parseColor("#FF6B65")
-            shownDue.isNotBlank() && item.spanLabel.isNotBlank() -> if (cfg.isLight()) Color.parseColor("#4F46E5") else Color.parseColor("#A5B4FC")
-            shownDue.isNotBlank() && item.isToday -> if (cfg.isLight()) Color.parseColor("#2563EB") else Color.parseColor("#6EA8FE")
-            shownDue.isNotBlank() && item.dueLabel.isBlank() && (item.status == "review" || item.status == "needs_me") -> if (cfg.isLight()) Color.parseColor("#2563EB") else Color.parseColor("#6EA8FE")
             shownDue.isNotBlank() && item.dueLabel.isBlank() && item.status == "running" -> Color.parseColor("#22C55E")
-            shownDue.isBlank() && hostBadge.isNotBlank() -> if (cfg.isLight()) Color.parseColor("#2563EB") else Color.parseColor("#93C5FD")
+            shownDue.isNotBlank() && item.spanLabel.isNotBlank() -> if (cfg.isLight()) Color.parseColor("#4F46E5") else Color.parseColor("#A5B4FC")
             else -> cfg.mutedTextColor()
         }
         rv.setTextColor(R.id.widget_item_due, dueColor)
@@ -3553,6 +3611,7 @@ object StarHelmWidgetStore {
         }
         rv.setOnClickFillInIntent(R.id.widget_item_root, openFill)
         rv.setOnClickFillInIntent(R.id.widget_item_title, openFill)
+        rv.setOnClickFillInIntent(R.id.widget_item_host, openFill)
         rv.setOnClickFillInIntent(R.id.widget_item_due, openFill)
 
         val toggleFill = Intent().apply {
@@ -4365,7 +4424,8 @@ class StarHelmWidgetProvider : AppWidgetProvider() {
                 )
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    val styleKey = "\${cfg.fontSize}_\${cfg.theme}_\${cfg.showDueDate}_\${(comp * 100).toInt()}"
+                    val showHost = StarHelmWidgetStore.shouldShowHostBadges(items)
+                    val styleKey = "\${cfg.fontSize}_\${cfg.theme}_\${cfg.showDueDate}_\${(comp * 100).toInt()}_\$showHost"
                     val displayRows = StarHelmWidgetStore.buildDisplayRows(items, curView)
                     val builder = RemoteViews.RemoteCollectionItems.Builder()
                         .setHasStableIds(true)
@@ -4379,7 +4439,7 @@ class StarHelmWidgetProvider : AppWidgetProvider() {
                         } else if (row.task != null) {
                             builder.addItem(
                                 "\${row.task.id}_\$styleKey".hashCode().toLong(),
-                                StarHelmWidgetStore.buildItemRemoteViews(context, row.task, curView, comp, cfg)
+                                StarHelmWidgetStore.buildItemRemoteViews(context, row.task, curView, comp, cfg, showHost)
                             )
                         }
                     }
@@ -4820,14 +4880,15 @@ class StarHelmCalendarWidgetProvider : AppWidgetProvider() {
                 )
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    val styleKey = "\${cfg.fontSize}_\${cfg.theme}_\${cfg.showDueDate}_\${(comp * 100).toInt()}"
+                    val showHost = StarHelmWidgetStore.shouldShowHostBadges(selItems)
+                    val styleKey = "\${cfg.fontSize}_\${cfg.theme}_\${cfg.showDueDate}_\${(comp * 100).toInt()}_\$showHost"
                     val builder = RemoteViews.RemoteCollectionItems.Builder()
                         .setHasStableIds(true)
                         .setViewTypeCount(1)
                     for (item in selItems) {
                         builder.addItem(
                             "\${item.id}_\$styleKey".hashCode().toLong(),
-                            StarHelmWidgetStore.buildItemRemoteViews(context, item, "calendar", comp, cfg)
+                            StarHelmWidgetStore.buildItemRemoteViews(context, item, "calendar", comp, cfg, showHost)
                         )
                     }
                     views.setRemoteAdapter(R.id.cal_agenda_list, builder.build())
@@ -5252,6 +5313,9 @@ private class StarHelmWidgetFactory(private val context: Context) : RemoteViewsS
 
     override fun onCreate() {}
 
+    @Volatile
+    private var showHostBadges: Boolean = false
+
     override fun onDataSetChanged() {
         cachedCfg = StarHelmWidgetStore.getConfig(context)
         val curView = StarHelmWidgetStore.getCurrentView(context)
@@ -5262,6 +5326,7 @@ private class StarHelmWidgetFactory(private val context: Context) : RemoteViewsS
             StarHelmWidgetStore.getStatusFilter(context),
             50
         )
+        showHostBadges = StarHelmWidgetStore.shouldShowHostBadges(items)
         rows = StarHelmWidgetStore.buildDisplayRows(items, curView)
     }
 
@@ -5282,7 +5347,7 @@ private class StarHelmWidgetFactory(private val context: Context) : RemoteViewsS
             StarHelmWidgetStore.buildSectionRemoteViews(context, row.sectionTitle, row.isOverdueSection, 1f, cfg)
         } else {
             val task = row.task ?: return RemoteViews(context.packageName, R.layout.widget_starhelm_item)
-            StarHelmWidgetStore.buildItemRemoteViews(context, task, cachedView, 1f, cfg)
+            StarHelmWidgetStore.buildItemRemoteViews(context, task, cachedView, 1f, cfg, showHostBadges)
         }
     }
 
@@ -5307,12 +5372,17 @@ private class StarHelmCalendarWidgetFactory(private val context: Context) : Remo
     @Volatile
     private var cachedCfg: WidgetAppearanceConfig = WidgetAppearanceConfig()
 
+    @Volatile
+    private var showHostBadges: Boolean = false
+
     override fun onCreate() {}
 
     override fun onDataSetChanged() {
         cachedCfg = StarHelmWidgetStore.getConfig(context)
         val (_, _, selectedYmd) = StarHelmWidgetStore.getCalendarState(context)
-        items = StarHelmWidgetStore.loadItemsForDate(context, selectedYmd)
+        val loaded = StarHelmWidgetStore.loadItemsForDate(context, selectedYmd)
+        showHostBadges = StarHelmWidgetStore.shouldShowHostBadges(loaded)
+        items = loaded
     }
 
     override fun onDestroy() {
@@ -5326,7 +5396,7 @@ private class StarHelmCalendarWidgetFactory(private val context: Context) : Remo
         if (position < 0 || position >= snap.size) {
             return RemoteViews(context.packageName, R.layout.widget_starhelm_item)
         }
-        return StarHelmWidgetStore.buildItemRemoteViews(context, snap[position], "calendar", 1f, cachedCfg)
+        return StarHelmWidgetStore.buildItemRemoteViews(context, snap[position], "calendar", 1f, cachedCfg, showHostBadges)
     }
 
     override fun getLoadingView(): RemoteViews? = null
@@ -5546,6 +5616,8 @@ function writeAndroidWidgetFiles(platformProjectRoot) {
   fs.writeFileSync(path.join(drawableDir, 'widget_tag_span.xml'), WIDGET_TAG_SPAN_XML, 'utf8');
   fs.writeFileSync(path.join(drawableDir, 'widget_accent_circle.xml'), WIDGET_ACCENT_CIRCLE_XML, 'utf8');
   fs.writeFileSync(path.join(drawableDir, 'widget_overdue_badge.xml'), WIDGET_OVERDUE_BADGE_XML, 'utf8');
+  fs.writeFileSync(path.join(drawableDir, 'widget_host_pill_dark.xml'), WIDGET_HOST_PILL_DARK_XML, 'utf8');
+  fs.writeFileSync(path.join(drawableDir, 'widget_host_pill_light.xml'), WIDGET_HOST_PILL_LIGHT_XML, 'utf8');
   fs.writeFileSync(path.join(drawableDir, 'ic_widget_chevron.xml'), ICON_CHEVRON_XML, 'utf8');
   fs.writeFileSync(path.join(drawableDir, 'ic_widget_chevron_light.xml'), ICON_CHEVRON_LIGHT_XML, 'utf8');
   fs.writeFileSync(path.join(drawableDir, 'ic_widget_prev.xml'), ICON_PREV_XML, 'utf8');

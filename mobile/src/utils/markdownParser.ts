@@ -1097,9 +1097,14 @@ export interface TerminalChecklistItem {
   text: string;
 }
 
+export interface TerminalToolDetailItem {
+  name: string;
+  target?: string;
+}
+
 export type TerminalSegment =
   | { type: 'prompt'; text: string }
-  | { type: 'activity'; kind: 'thought' | 'tool' | 'error' | 'ok'; text: string }
+  | { type: 'activity'; kind: 'thought' | 'tool' | 'error' | 'ok'; text: string; details?: TerminalToolDetailItem[] }
   | { type: 'checklist'; title: string; items: TerminalChecklistItem[] }
   | { type: 'diff'; text: string }
   | { type: 'markdown'; text: string };
@@ -1151,10 +1156,246 @@ function isTerminalStatusFooterLine(tr: string): boolean {
   return false;
 }
 
+const B64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+function decodeBase64UrlUtf8(b64url: string): string {
+  const b64 = b64url.replace(/-/g, '+').replace(/_/g, '/');
+  const bytes: number[] = [];
+  let buf = 0;
+  let bits = 0;
+  for (let i = 0; i < b64.length; i++) {
+    const ch = b64[i];
+    if (ch === '=') break;
+    const val = B64_ALPHABET.indexOf(ch);
+    if (val < 0) continue;
+    buf = (buf << 6) | val;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes.push((buf >> bits) & 0xff);
+    }
+  }
+  if (typeof TextDecoder !== 'undefined') {
+    return new TextDecoder('utf-8').decode(new Uint8Array(bytes));
+  }
+  let pct = '';
+  for (let i = 0; i < bytes.length; i++) {
+    pct += '%' + bytes[i].toString(16).padStart(2, '0');
+  }
+  return decodeURIComponent(pct);
+}
+
+function stripTerminalAnsiLine(s: string): string {
+  if (s.indexOf('\x1b') === -1 && s.indexOf('\x07') === -1) return s;
+  return s
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+    .replace(/\x1b\[[0-9:;<=>?]*[ -/]*[@-~]/g, '')
+    .replace(/\x1b[()#%][A-Za-z0-9]|\x1b[=>M78c]/g, '')
+    .replace(/[\x1b\x07]/g, '');
+}
+
+function extractOscToolDetails(rawLine: string): { line: string; details?: TerminalToolDetailItem[] } {
+  const start = rawLine.indexOf('\x1b]777;sh-tools:');
+  if (start < 0) {
+    return { line: stripTerminalAnsiLine(rawLine) };
+  }
+  const end = rawLine.indexOf('\x07', start);
+  if (end < 0) {
+    return { line: stripTerminalAnsiLine(rawLine) };
+  }
+  const b64 = rawLine.slice(start + 15, end);
+  let details: TerminalToolDetailItem[] | undefined;
+  try {
+    const arr = JSON.parse(decodeBase64UrlUtf8(b64));
+    if (Array.isArray(arr) && arr.length > 0) {
+      const parsed: TerminalToolDetailItem[] = [];
+      for (const it of arr) {
+        const name = String(it?.n || it?.name || '').trim();
+        const target = String(it?.t || it?.target || '').trim();
+        if (name) parsed.push(target ? { name, target } : { name });
+      }
+      if (parsed.length > 0) details = parsed;
+    }
+  } catch {
+    // ignore malformed OSC payloads
+  }
+  const stripped = stripTerminalAnsiLine(rawLine.slice(0, start) + rawLine.slice(end + 1));
+  return { line: stripped, details };
+}
+
 /**
- * Segments ANSI-stripped live terminal text into clean semantic blocks so agent Markdown output
- * (headings, lists, tables, code blocks, checklists, links, file paths, images) renders cleanly
- * on mobile with CLI box chrome and status-bar clutter stripped out.
+ * Lightweight cross-turn pre-sanitizer mirroring desktop `computeCrossTurnSanitizeKeepMask`,
+ * so mobile renders cleanly even when connected to an older remote desktop host.
+ */
+function sanitizeTerminalLinesCrossTurn(
+  rawLines: string[],
+  detailsByLine: Array<TerminalToolDetailItem[] | undefined>,
+): { lines: string[]; details: Array<TerminalToolDetailItem[] | undefined> } {
+  const n = rawLines.length;
+  if (!n) return { lines: [], details: [] };
+  const norm = (s: string) => s.replace(/\u00a0/g, ' ').trim();
+  const isPrompt = (tr: string) =>
+    /^(?:[>❯›]\s+\S|›\S)/.test(tr) && !/^›\s*Ask Codex to do anything\b/i.test(tr) && tr.length >= 3;
+  const isSynthImg = (tr: string) =>
+    /^[>❯›]\s+\[Image(?::\s*(?:original\s+\d+x\d+|source:)|\s*#\d+|\s+")[^\]]*\]$/i.test(tr);
+  const isSynthMetaStart = (tr: string) =>
+    /^[>❯›]\s+(?:Base directory for this skill:|The following is a <SYSTEM_MESSAGE>|<(?:environment_context|turn_aborted|permissions instructions|collaboration_mode|SYSTEM_MESSAGE|CONTEXT_SUMMARY|subagent_notification|skills_instructions|apps_instructions|developer_instructions|memory_context|real_time_context)>)/i.test(tr);
+  const isSummarizedTool = (tr: string) => /^[●•]\s+(?:Called\s+\d+\s+tool\(s\)|Explored\s+\d+\s+files?)/i.test(tr);
+  const isCompletedTimer = (tr: string) => /^[·•*✢✳✶✻✽]\s+[A-Za-z][A-Za-z-]{2,24}\s+for\s+(?:\d+h\s*)?(?:\d+m\s*)?\d+s\b/i.test(tr);
+  const isRawToolHead = (arr: string[], idx: number, tr: string, allowGeneric: boolean): boolean => {
+    if (/^[●○•◦▸▾]\s+(?:Thought\s+for\s+\d|Thinking\s+for\s+\d|Worked\s+for\s+\d|(?:Read|Write|Edit|Update|Bash|Glob|Grep|Agent|Task|Skill|WebFetch|WebSearch|ToolSearch|NotebookEdit)\s*\(|mcp__[A-Za-z0-9_.-]+\(|(?:Ran|Explored|Edited|Read|Searched|Wrote|Created|Updated|Deleted|Listed|Called|Used|Reading|Writing|Editing|Searching|Exploring|Calling|Running|Listing|Executing)\s+\S)/i.test(tr)) {
+      return true;
+    }
+    if (/^(?:Thought\s+for\s+\d|Thinking\s+for\s+\d|Worked\s+for\s+\d|(?:Read|Write|Edit|Update|Bash|Glob|Grep|Agent|Task|Skill)\s*\(|mcp__[A-Za-z0-9_.-]+\(|(?:Called|Calling)\s+\d+\s+(?:MCP\s+)?tools?\b|Ran\s*\(|(?:Explored|Read|Searched)\s+\d+\s+(?:files?|matches?|patterns?)\b|…\s*\d+\s+more\s+actions?)/i.test(tr)) {
+      return true;
+    }
+    if (allowGeneric && !isPrompt(tr) && !/[。！？]/.test(tr) && /\s·\s+(?:(?:\d+h\s*)?(?:\d+m\s*)?\d+s\b|.*(?:…|\.{3}))$/.test(tr)) {
+      return true;
+    }
+    if (!isPrompt(tr) && !tr.startsWith('#') && !tr.startsWith('|') && !tr.startsWith('│')) {
+      for (let q = idx + 1; q < arr.length; q++) {
+        const qt = norm(arr[q]);
+        if (!qt) continue;
+        return /^[⎿└]/.test(qt);
+      }
+    }
+    return false;
+  };
+  const skipRedundantTools = (arr: string[], startIdx: number, allowGeneric: boolean): number => {
+    let m = startIdx;
+    let inTool = false;
+    while (m < arr.length) {
+      const rawM = arr[m] || '';
+      const mt = norm(rawM);
+      if (!mt) { m++; continue; }
+      if (isPrompt(mt)) break;
+      if (TERM_GLYPH_SPINNER_RE.test(mt) || isCompletedTimer(mt)) { m++; continue; }
+      if (isRawToolHead(arr, m, mt, allowGeneric)) { inTool = true; m++; continue; }
+      if (inTool) {
+        const plainM = rawM.replace(/\u00a0/g, ' ');
+        if (/^(?:[⎿└├╰∟]\s|\d+\s+\S|…\s*\+\d+\s+lines?|\(ctrl\+\w+\s+to\s+)/i.test(mt) ||
+            /^(?:  |\t)/.test(plainM) ||
+            (mt.length <= 120 && !/[\u4e00-\u9fff。！？：]/.test(mt) && !mt.startsWith('#') && !mt.startsWith('- ') && !mt.startsWith('│'))) {
+          m++;
+          continue;
+        }
+        inTool = false;
+      }
+      break;
+    }
+    return m;
+  };
+
+  // Pass 1: strip synthetic meta prompts & duplicate PTY blockquotes
+  const p1Lines: string[] = [];
+  const p1Details: Array<TerminalToolDetailItem[] | undefined> = [];
+  for (let i = 0; i < n; i++) {
+    const raw = rawLines[i];
+    const tr = norm(raw);
+    if (isSynthImg(tr)) continue;
+    if (isSynthMetaStart(tr)) {
+      let p = i + 1;
+      while (p < n) {
+        const rawP = rawLines[p].replace(/\u00a0/g, ' ');
+        if (!rawP.trim() || /^ {2,}/.test(rawP)) { p++; continue; }
+        break;
+      }
+      i = p - 1;
+      continue;
+    }
+    const isDupQuoteCand =
+      /^[▏▎▍▌▋▊]\s+\S/.test(tr) ||
+      /^\s{2,}>\s+\S/.test(raw.replace(/\u00a0/g, ' ')) ||
+      (/^│\s+\S/.test(tr) && tr.indexOf('│', 1) < 0 && !tr.includes('|'));
+    if (isDupQuoteCand) {
+      const bqBody = tr.replace(/^[│┃║>▏▎▍▌▋▊]\s+/, '').replace(/\s+/g, '');
+      if (bqBody.length >= 10) {
+        let dup = false;
+        for (let b = Math.max(0, p1Lines.length - 40); b < p1Lines.length; b++) {
+          const prevTr = norm(p1Lines[b]);
+          if (!/^[│┃║>▏▎▍▌▋▊]\s+\S/.test(prevTr)) continue;
+          const prevBq = prevTr.replace(/^[│┃║>▏▎▍▌▋▊]\s+/, '').replace(/\s+/g, '');
+          if (prevBq && (prevBq === bqBody || prevBq.includes(bqBody) || (bqBody.length >= 20 && prevBq.includes(bqBody.slice(0, 20))))) {
+            dup = true;
+            break;
+          }
+        }
+        if (dup) continue;
+      }
+    }
+    p1Lines.push(raw);
+    p1Details.push(detailsByLine[i]);
+  }
+
+  // Pass 2: cross-turn duplicate prompt & redundant PTY tool dump collapse
+  const collectSpan = (startIdx: number) => {
+    const firstTr = norm(p1Lines[startIdx]);
+    const parts = [firstTr.replace(/^(?:[>❯›]\s+|›(?=\S))/, '').trim()];
+    let endIdx = startIdx + 1;
+    while (endIdx < p1Lines.length) {
+      const nt = norm(p1Lines[endIdx]);
+      if (!nt || isPrompt(nt) || isCompletedTimer(nt) || /^[●○✓✔▸▾▏▎▍▌▋▊\u2800-\u28FF]/.test(nt) || /^(?:Thought\s+for\s+\d|Thinking\s+for\s+\d|Worked\s+for\s+\d|\(ctrl\+\w+\s+to\s+)/i.test(nt)) break;
+      parts.push(nt);
+      endIdx++;
+    }
+    return { endIdx, key: parts.join('').replace(/\s+/g, '') };
+  };
+
+  const outLines: string[] = [];
+  const outDetails: Array<TerminalToolDetailItem[] | undefined> = [];
+  for (let k = 0; k < p1Lines.length; k++) {
+    const tr = norm(p1Lines[k]);
+    if (isPrompt(tr)) {
+      const span1 = collectSpan(k);
+      let j = span1.endIdx;
+      let onlyTransient = true;
+      let sawTool = false;
+      let steps = 0;
+      while (j < p1Lines.length && steps < 48) {
+        const jt = norm(p1Lines[j]);
+        if (!jt) { j++; steps++; continue; }
+        if (isPrompt(jt)) break;
+        if (isSummarizedTool(jt)) { sawTool = true; j++; steps++; continue; }
+        if (TERM_GLYPH_SPINNER_RE.test(jt) || isCompletedTimer(jt)) { j++; steps++; continue; }
+        onlyTransient = false;
+        break;
+      }
+      if (onlyTransient && j < p1Lines.length && isPrompt(norm(p1Lines[j]))) {
+        const span2 = collectSpan(j);
+        const same = Boolean(span1.key && span2.key && (
+          span1.key === span2.key ||
+          (span1.key.length >= 6 && span2.key.startsWith(span1.key)) ||
+          (span2.key.length >= 6 && span1.key.startsWith(span2.key)) ||
+          (span1.key.length >= 12 && span2.key.length >= 12 && span1.key.slice(0, 12) === span2.key.slice(0, 12))
+        ));
+        if (same && (!sawTool || span1.key.length >= 16)) {
+          const keepEnd = sawTool ? j : span1.endIdx;
+          for (let p = k; p < keepEnd; p++) {
+            if (isCompletedTimer(norm(p1Lines[p]))) continue;
+            outLines.push(p1Lines[p]);
+            outDetails.push(p1Details[p]);
+          }
+          k = skipRedundantTools(p1Lines, span2.endIdx, true) - 1;
+          continue;
+        }
+      }
+    }
+    outLines.push(p1Lines[k]);
+    outDetails.push(p1Details[k]);
+    if (isSummarizedTool(tr)) {
+      let peek = k + 1;
+      while (peek < p1Lines.length && !norm(p1Lines[peek])) peek++;
+      if (peek < p1Lines.length && isRawToolHead(p1Lines, peek, norm(p1Lines[peek]), false)) {
+        k = skipRedundantTools(p1Lines, peek, false) - 1;
+      }
+    }
+  }
+  return { lines: outLines, details: outDetails };
+}
+
+/**
+ * Segments live terminal text (ANSI-stripped or containing StarHelm OSC tool metadata)
+ * into clean semantic blocks so agent Markdown output renders cleanly on mobile.
  */
 export function segmentTerminalOutput(
   cleanText: string,
@@ -1168,7 +1409,17 @@ export function segmentTerminalOutput(
   }
   const rawLines = input.replace(/\r\n/g, '\n').split('\n');
   const startIdx = Math.max(0, rawLines.length - 260);
-  const lines = startIdx > 0 ? rawLines.slice(startIdx) : rawLines;
+  const slicedRaw = startIdx > 0 ? rawLines.slice(startIdx) : rawLines;
+  const extractedLines: string[] = new Array(slicedRaw.length);
+  const extractedDetails: Array<TerminalToolDetailItem[] | undefined> = new Array(slicedRaw.length);
+  for (let idx = 0; idx < slicedRaw.length; idx++) {
+    const ex = extractOscToolDetails(slicedRaw[idx]);
+    extractedLines[idx] = ex.line;
+    extractedDetails[idx] = ex.details;
+  }
+  const sanitized = sanitizeTerminalLinesCrossTurn(extractedLines, extractedDetails);
+  const lines = sanitized.lines;
+  const lineDetails = sanitized.details;
   const segs: TerminalSegment[] = [];
   let mdBuf: string[] = [];
   let diffBuf: string[] = [];
@@ -1582,13 +1833,13 @@ export function segmentTerminalOutput(
       }
     }
 
-    // User prompt line (`❯ ...` / `› ...` / top-level SSOT `> ...`, normalizing NBSP and excluding Markdown blockquotes)
+    // User prompt line (`❯ ...` / `› ...` / Codex zero-space `›任务：...` / top-level SSOT `> ...`)
     const trNorm = tr.replace(/\u00a0/g, ' ');
     const isTopLevelPrompt =
-      /^[❯›]\s+\S/.test(trNorm) ||
+      /^(?:[❯›]\s+\S|›\S)/.test(trNorm) ||
       (/^>\s+\S/.test((lines[i] || '').replace(/\u00a0/g, ' ')) && !/^>\s+(?:`|\*\*|\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]|>)/.test(trNorm));
     if (isTopLevelPrompt && !/^›\s*Ask Codex to do anything\b/i.test(trNorm)) {
-      const promptBody = trNorm.replace(/^[>❯›]\s+/, '').replace(TERM_CLI_HINT_SUFFIX_RE, '').trim();
+      const promptBody = trNorm.replace(/^(?:[>❯›]\s+|›(?=\S))/, '').replace(TERM_CLI_HINT_SUFFIX_RE, '').trim();
       if (promptBody && !isTerminalStatusFooterLine(promptBody)) {
         flushMd();
         segs.push({ type: 'prompt', text: promptBody });
@@ -1601,6 +1852,7 @@ export function segmentTerminalOutput(
     // `Calling 1 MCP tool (magpie/\nyunxiao__...) (ctrl+o to\nexpand)`).
     if (isTerminalActivityStart(tr)) {
       flushMd();
+      const rowDetails = lineDetails[i];
       let combined = tr;
       let consumedCont = 0;
       while (
@@ -1636,7 +1888,7 @@ export function segmentTerminalOutput(
         : /\b(error|failed|fatal|panic)\b/i.test(body)
           ? 'error'
           : 'tool';
-      segs.push({ type: 'activity', kind, text: body });
+      segs.push(rowDetails && rowDetails.length > 0 ? { type: 'activity', kind, text: body, details: rowDetails } : { type: 'activity', kind, text: body });
       continue;
     }
 

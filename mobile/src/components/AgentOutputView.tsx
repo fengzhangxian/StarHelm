@@ -1084,6 +1084,7 @@ function TerminalActivityLine({
   taskId?: string;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const details = seg.details && seg.details.length > 0 ? seg.details : null;
   const isLong = seg.text.length > 100 || seg.text.includes('\n');
   const fg =
     seg.kind === 'error'
@@ -1105,6 +1106,56 @@ function TerminalActivityLine({
     fontSize: 12,
     lineHeight: 17.5,
   };
+
+  // Expandable tool summary (`Called N tool(s) (...)` carrying structured OSC tool details)
+  if (details) {
+    return (
+      <View style={{ gap: 5 }}>
+        <Pressable
+          onPress={() => {
+            Haptics.selectionAsync().catch(() => {});
+            setExpanded(v => !v);
+          }}
+          style={styles.termActCompactRow}
+        >
+          <Ionicons name={icon} size={13} color={fg} style={{ marginTop: 2.5 }} />
+          <View style={{ flex: 1 }} pointerEvents="none">
+            <InlineMarkdownText
+              theme={theme}
+              content={seg.text}
+              taskId={taskId}
+              numberOfLines={expanded ? undefined : 2}
+              style={textStyle}
+            />
+          </View>
+          <Ionicons
+            name={expanded ? 'chevron-up' : 'chevron-down'}
+            size={12.5}
+            color={expanded ? theme.accent : theme.text3}
+            style={{ marginTop: 2.5 }}
+          />
+        </Pressable>
+        {expanded ? (
+          <View style={[styles.termToolDetailBox, { borderLeftColor: theme.accentBorder, backgroundColor: theme.card }]}>
+            {details.map((it, idx) => (
+              <View key={`${idx}_${it.name}`} style={styles.termToolDetailRow}>
+                <View style={[styles.termToolDetailBadge, { backgroundColor: theme.accentSoft }]}>
+                  <Text style={[styles.termToolDetailName, { color: theme.accent }]} numberOfLines={1}>
+                    {it.name}
+                  </Text>
+                </View>
+                {it.target ? (
+                  <Text style={[styles.termToolDetailTarget, { color: theme.text2 }]} selectable>
+                    {it.target}
+                  </Text>
+                ) : null}
+              </View>
+            ))}
+          </View>
+        ) : null}
+      </View>
+    );
+  }
 
   // Collapsed long row: tap anywhere to expand (disable nested link presses while collapsed).
   if (isLong && !expanded) {
@@ -1501,16 +1552,20 @@ export const AgentTerminalView = React.memo(function AgentTerminalView({
   const effectiveText = useFrozen && frozenSnap ? frozenSnap.text : latestText;
   const effectiveUpdatedAt = useFrozen && frozenSnap ? frozenSnap.updatedAt : latestUpdatedAt;
 
-  const clean = useMemo(
-    () => stripAnsi(sliceTerminalTailForParse(effectiveText)).trim(),
+  const rawTail = useMemo(
+    () => sliceTerminalTailForParse(effectiveText),
     [effectiveText],
+  );
+  const clean = useMemo(
+    () => stripAnsi(rawTail).trim(),
+    [rawTail],
   );
   const groupedSegments = useMemo(
     () =>
       mode === 'rich' && clean
-        ? groupTerminalSegments(segmentTerminalOutput(clean, { skipCache: isRunning }))
+        ? groupTerminalSegments(segmentTerminalOutput(rawTail, { skipCache: isRunning }))
         : [],
-    [mode, clean, isRunning],
+    [mode, clean, rawTail, isRunning],
   );
   const prevSegsRef = useRef<GroupedTerminalItem[]>([]);
   const prevKeysRef = useRef<string[]>([]);
@@ -2145,5 +2200,36 @@ const styles = StyleSheet.create({
     fontFamily: MONO,
     fontSize: 11.5,
     lineHeight: 18.5,
+  },
+  termToolDetailBox: {
+    marginLeft: 14,
+    paddingLeft: 8,
+    paddingRight: 6,
+    paddingVertical: 5,
+    borderLeftWidth: 2,
+    borderRadius: 6,
+    gap: 4,
+  },
+  termToolDetailRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 6,
+  },
+  termToolDetailBadge: {
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+    borderRadius: 4,
+  },
+  termToolDetailName: {
+    fontFamily: MONO,
+    fontSize: 10.5,
+    fontWeight: '600',
+    lineHeight: 15,
+  },
+  termToolDetailTarget: {
+    flex: 1,
+    fontFamily: MONO,
+    fontSize: 10.5,
+    lineHeight: 15,
   },
 });

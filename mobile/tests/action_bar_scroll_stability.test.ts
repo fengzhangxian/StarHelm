@@ -612,4 +612,46 @@ describe('Mobile live terminal segmentation & streaming dedup', () => {
       assert.equal(segs[4].kind, 'thought');
     }
   });
+
+  it('decodes expandable OSC tool details, handles zero-space Codex prompt, and runs cross-turn sanitizer on mobile', () => {
+    const b64 = Buffer.from(JSON.stringify([
+      { n: 'Read', t: 'ui/app.js' },
+      { n: 'Bash', t: 'go test ./internal/agents/...' },
+    ])).toString('base64url');
+    const sample = [
+      '> 任务：《实测跨回合清洗与工具展开》',
+      `● Called 2 tool(s) (Read, Bash)\x1b]777;sh-tools:${b64}\x07`,
+      '> [Image: original 2000x1000, displayed at 1000x500. Multiply coordinates by 2 to map to original image.]',
+      '> Base directory for this skill: C:\\Users\\Admin\\.claude\\skills\\ego-browser',
+      '  # ego-browser',
+      '  Before any browser task, run:',
+      '❯\u00a0任务：《实测跨回合清洗与工具展开》',
+      '  Thought for 12s, read 2 files',
+      '● Write(round-01.mjs)',
+      '  ⎿ Wrote 6 lines',
+      '已完成分析，详细结论如下：',
+      '│ 引用结论：移动端与桌面端渲染保持一致。',
+      '  ▎ 引用结论：移动端与桌面端渲染保持一致。',
+      '›无空格Codex首帧提问',
+    ].join('\n');
+    const segs = segmentTerminalOutput(sample, { skipCache: true });
+    assert.equal(segs[0].type, 'prompt');
+    assert.equal(segs[1].type, 'activity');
+    if (segs[1].type === 'activity') {
+      assert.equal(segs[1].text, 'Called 2 tool(s) (Read, Bash)');
+      assert.equal(segs[1].details?.length, 2);
+      assert.equal(segs[1].details?.[0].name, 'Read');
+      assert.equal(segs[1].details?.[0].target, 'ui/app.js');
+    }
+    const allText = segs.map(s => ('text' in s ? s.text : '')).join('\n');
+    assert.ok(!allText.includes('Base directory for this skill'), 'injected skill block must be stripped on mobile');
+    assert.ok(!allText.includes('Write(round-01.mjs)'), 'redundant PTY tool block must be stripped on mobile');
+    assert.equal((allText.match(/实测跨回合清洗与工具展开/g) || []).length, 1, 'duplicate prompt must be collapsed');
+    assert.equal((allText.match(/引用结论：移动端与桌面端渲染保持一致/g) || []).length, 1, 'duplicate ▎ blockquote must be collapsed');
+    const lastSeg = segs[segs.length - 1];
+    assert.equal(lastSeg.type, 'prompt', 'zero-space Codex › prompt must render as prompt');
+    if (lastSeg.type === 'prompt') {
+      assert.equal(lastSeg.text, '无空格Codex首帧提问');
+    }
+  });
 });

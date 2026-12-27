@@ -3098,12 +3098,15 @@ export function TaskDetailScreen({
                   <Text style={[styles.secLbl, { color: theme.text3, flex: 1 }]}>
                     评论与备注（{commentsCount}）
                   </Text>
-                  {online && onFetchTaskMeta ? (
+                  {onFetchTaskMeta ? (
                     <Pressable
-                      disabled={loadingMeta}
+                      disabled={!online || loadingMeta}
                       hitSlop={6}
                       onPress={() => void onFetchTaskMeta(task.id, true)}
-                      style={[styles.splitMiniBtn, { backgroundColor: theme.sub, borderColor: theme.border }]}
+                      style={[
+                        styles.splitMiniBtn,
+                        { backgroundColor: theme.sub, borderColor: theme.border, opacity: online ? 1 : 0.45 },
+                      ]}
                     >
                       <Ionicons name="refresh-outline" size={12} color={theme.text2} />
                       <Text style={{ color: theme.text2, fontSize: 11, fontWeight: '600' }}>
@@ -3268,10 +3271,11 @@ export function TaskDetailScreen({
                           ) : (
                             <>
                               <MarkdownView theme={theme} content={cm.content} compact taskId={task.id} baseDir={taskBaseDir} />
-                              {online && (
-                                <View style={styles.commentActions}>
+                              {(onAddComment || (isYunxiaoCmt && cm.isMine && task.sourceUrl) || (canModify && (onEditComment || onDeleteComment))) && (
+                                <View style={[styles.commentActions, !online && { opacity: 0.4 }]}>
                                   {onAddComment && (
                                     <Pressable
+                                      disabled={!online}
                                       onPress={() => {
                                         setReplyTarget({
                                           id: cid || undefined,
@@ -3298,6 +3302,7 @@ export function TaskDetailScreen({
                                   ) : null}
                                   {canModify && onEditComment && (
                                     <Pressable
+                                      disabled={!online}
                                       onPress={() => {
                                         setEditingCommentId(cid);
                                         setEditingCommentText(cm.content);
@@ -3309,6 +3314,7 @@ export function TaskDetailScreen({
                                   )}
                                   {canModify && onDeleteComment && (
                                     <Pressable
+                                      disabled={!online}
                                       onPress={() => {
                                         Alert.alert('删除评论', '确定删除这条评论吗？', [
                                           { text: '取消', style: 'cancel' },

@@ -10071,6 +10071,9 @@ func collapseOrcaBlinkingToolLineDuplicates(lines []string) []string {
 				return strings.TrimSpace(strings.TrimPrefix(tr, pfx))
 			}
 		}
+		if strings.HasPrefix(tr, "›") && len(tr) > len("›") {
+			return strings.TrimSpace(strings.TrimPrefix(tr, "›"))
+		}
 		return ""
 	}
 	isPromptLine := func(tr string) bool {
@@ -12602,8 +12605,8 @@ func extractOrcaSearchAnchors(screen string) []string {
 		if tr == "" || isOrcaFooterOrChrome(tr) || isOrcaBootSplashAnchorNoise(tr) {
 			continue
 		}
-		for _, pfx := range []string{"> ", "❯ ", "› "} {
-			if strings.HasPrefix(tr, pfx) {
+		for _, pfx := range []string{"> ", "❯ ", "› ", "›"} {
+			if strings.HasPrefix(tr, pfx) && len(tr) > len(pfx) {
 				q := strings.TrimSpace(strings.TrimPrefix(tr, pfx))
 				if len([]rune(q)) >= 4 && !strings.HasPrefix(q, "/") && !strings.EqualFold(q, "Ask Codex to do anything") {
 					prompts = append(prompts, sliceRunesPlain(q, 48))

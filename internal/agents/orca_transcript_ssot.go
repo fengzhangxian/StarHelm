@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -26,16 +27,19 @@ var globalTranscriptMainRev atomic.Uint64
 const orcaTranscriptCacheMaxEntries = 24
 
 type transcriptFastToolCall struct {
-	Name     string `json:"name"`
+	Name     string          `json:"name"`
+	Args     json.RawMessage `json:"args"`
 	Function struct {
-		Name string `json:"name"`
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
 	} `json:"function"`
 }
 
 type transcriptFastContentBlock struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
-	Name string `json:"name"`
+	Type  string          `json:"type"`
+	Text  string          `json:"text"`
+	Name  string          `json:"name"`
+	Input json.RawMessage `json:"input"`
 }
 
 type transcriptFastEvent struct {
@@ -50,33 +54,43 @@ type transcriptFastEvent struct {
 		Content json.RawMessage `json:"content"`
 	} `json:"message"`
 	Payload *struct {
-		Type    string          `json:"type"`
-		Name    string          `json:"name"`
-		Role    string          `json:"role"`
-		Content json.RawMessage `json:"content"`
+		Type      string          `json:"type"`
+		Name      string          `json:"name"`
+		Role      string          `json:"role"`
+		Arguments string          `json:"arguments"`
+		Action    json.RawMessage `json:"action"`
+		Content   json.RawMessage `json:"content"`
 	} `json:"payload"`
 }
+
+type transcriptToolDetailItem struct {
+	Name   string `json:"n"`
+	Target string `json:"t,omitempty"`
+}
+
+const maxPendingToolDetailItems = 36
 
 // transcriptIncrementalParser maintains byte-offset streaming state for a single local JSONL
 // transcript file (Antigravity / Claude Code / Codex). On each append, it seeks directly to the
 // previously parsed byte offset and decodes ONLY newly written complete lines — turning O(N)
 // multi-MB re-parses into O(delta) <0.1ms updates (200x–500x faster on long sessions).
 type transcriptIncrementalParser struct {
-	filePath          string
-	offset            int64
-	lines             []string
-	outBytes          int
-	pendingToolTotal  int
-	pendingToolCounts map[string]int
-	pendingToolOrder  []string
-	committedMain     string
-	committedLinesLen int
-	needFullFormat    bool
-	mainStr           string
-	mainHash          string
-	mainRev           uint64
-	readBuf           []byte
-	linePending       []byte
+	filePath           string
+	offset             int64
+	lines              []string
+	outBytes           int
+	pendingToolTotal   int
+	pendingToolCounts  map[string]int
+	pendingToolOrder   []string
+	pendingToolDetails []transcriptToolDetailItem
+	committedMain      string
+	committedLinesLen  int
+	needFullFormat     bool
+	mainStr            string
+	mainHash           string
+	mainRev            uint64
+	readBuf            []byte
+	linePending        []byte
 }
 
 func newTranscriptIncrementalParser() *transcriptIncrementalParser {
@@ -93,6 +107,7 @@ func (p *transcriptIncrementalParser) reset(filePath string) {
 	p.pendingToolTotal = 0
 	clear(p.pendingToolCounts)
 	p.pendingToolOrder = p.pendingToolOrder[:0]
+	p.pendingToolDetails = p.pendingToolDetails[:0]
 	p.committedMain = ""
 	p.committedLinesLen = 0
 	p.needFullFormat = true
@@ -137,6 +152,64 @@ func stripInlineTranscriptSystemTags(s string) string {
 	return strings.TrimSpace(s)
 }
 
+var transcriptToolSecretRe = regexp.MustCompile(`(?i)(\b[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|AUTH)[A-Z0-9_]*\s*[=:]\s*['"]?)([^'"\s;,)]{6,})(['"]?)`)
+
+func summarizeTranscriptToolTarget(rawArgs []byte, actionRaw []byte) string {
+	var m map[string]any
+	if trimmed := bytes.TrimSpace(rawArgs); len(trimmed) > 0 {
+		if trimmed[0] == '{' {
+			_ = json.Unmarshal(trimmed, &m)
+		} else if trimmed[0] == '"' {
+			var inner string
+			if json.Unmarshal(trimmed, &inner) == nil {
+				_ = json.Unmarshal([]byte(strings.TrimSpace(inner)), &m)
+			}
+		}
+	}
+	if len(m) == 0 && len(bytes.TrimSpace(actionRaw)) > 0 {
+		_ = json.Unmarshal(bytes.TrimSpace(actionRaw), &m)
+	}
+	if len(m) == 0 {
+		return ""
+	}
+	// Check Codex local_shell_call action.command array first
+	if cmdArr, ok := m["command"].([]any); ok && len(cmdArr) > 0 {
+		parts := make([]string, 0, len(cmdArr))
+		for _, el := range cmdArr {
+			if s, okS := el.(string); okS && s != "" {
+				parts = append(parts, s)
+			}
+		}
+		if len(parts) > 0 {
+			return cleanToolDetailTarget(strings.Join(parts, " "))
+		}
+	}
+	// Ordered priority keys across Claude Code, Codex, Antigravity, and MCP tools
+	for _, k := range []string{
+		"file_path", "Path", "path", "TargetFile", "AbsolutePath", "filePath",
+		"command", "CommandLine", "cmd",
+		"pattern", "query", "Query", "url", "Url", "description", "Role", "role",
+		"skill", "taskId", "task_id", "title", "toolSummary",
+	} {
+		if v, ok := m[k]; ok {
+			if s, okS := v.(string); okS && strings.TrimSpace(s) != "" {
+				return cleanToolDetailTarget(s)
+			}
+		}
+	}
+	return ""
+}
+
+func cleanToolDetailTarget(s string) string {
+	s = strings.ReplaceAll(strings.ReplaceAll(s, "\r", " "), "\n", " ")
+	s = strings.Join(strings.Fields(s), " ")
+	s = transcriptToolSecretRe.ReplaceAllString(s, "${1}***${3}")
+	if r := []rune(s); len(r) > 76 {
+		return string(r[:75]) + "…"
+	}
+	return s
+}
+
 func (p *transcriptIncrementalParser) formatPendingToolsLine() string {
 	if p.pendingToolTotal == 0 {
 		return ""
@@ -153,7 +226,22 @@ func (p *transcriptIncrementalParser) formatPendingToolsLine() string {
 			parts = append(parts, name)
 		}
 	}
-	return fmt.Sprintf("● Called %d tool(s) (%s)", p.pendingToolTotal, strings.Join(parts, ", "))
+	base := fmt.Sprintf("● Called %d tool(s) (%s)", p.pendingToolTotal, strings.Join(parts, ", "))
+	if len(p.pendingToolDetails) > 0 {
+		items := p.pendingToolDetails
+		for len(items) > 0 {
+			raw, err := json.Marshal(items)
+			if err != nil {
+				break
+			}
+			if len(raw) <= 3072 {
+				base += "\x1b]777;sh-tools:" + base64.RawURLEncoding.EncodeToString(raw) + "\x07"
+				break
+			}
+			items = items[:len(items)-max(1, len(items)/4)]
+		}
+	}
+	return base
 }
 
 func (p *transcriptIncrementalParser) flushPendingTools() {
@@ -164,21 +252,35 @@ func (p *transcriptIncrementalParser) flushPendingTools() {
 	p.pendingToolTotal = 0
 	clear(p.pendingToolCounts)
 	p.pendingToolOrder = p.pendingToolOrder[:0]
+	p.pendingToolDetails = p.pendingToolDetails[:0]
 }
 
 func (p *transcriptIncrementalParser) recordTools(names []string, total int) {
+	items := make([]transcriptToolDetailItem, 0, len(names))
+	for _, n := range names {
+		if n != "" {
+			items = append(items, transcriptToolDetailItem{Name: n})
+		}
+	}
+	p.recordToolDetails(items, total)
+}
+
+func (p *transcriptIncrementalParser) recordToolDetails(items []transcriptToolDetailItem, total int) {
 	if total <= 0 {
 		return
 	}
 	p.pendingToolTotal += total
-	for _, name := range names {
-		if name == "" {
+	for _, it := range items {
+		if it.Name == "" {
 			continue
 		}
-		if _, ok := p.pendingToolCounts[name]; !ok {
-			p.pendingToolOrder = append(p.pendingToolOrder, name)
+		if _, ok := p.pendingToolCounts[it.Name]; !ok {
+			p.pendingToolOrder = append(p.pendingToolOrder, it.Name)
 		}
-		p.pendingToolCounts[name]++
+		p.pendingToolCounts[it.Name]++
+		if len(p.pendingToolDetails) < maxPendingToolDetailItems {
+			p.pendingToolDetails = append(p.pendingToolDetails, it)
+		}
 	}
 }
 
@@ -267,17 +369,24 @@ func (p *transcriptIncrementalParser) processJSONLine(raw []byte) {
 			p.lines = append(p.lines, formatAssistantTranscriptLines(respTxt)...)
 		}
 		if len(ev.ToolCalls) > 0 {
-			names := make([]string, 0, len(ev.ToolCalls))
+			details := make([]transcriptToolDetailItem, 0, len(ev.ToolCalls))
 			for _, tc := range ev.ToolCalls {
 				name := tc.Name
 				if name == "" {
 					name = tc.Function.Name
 				}
 				if name != "" {
-					names = append(names, name)
+					rawArg := tc.Args
+					if len(rawArg) == 0 && tc.Function.Arguments != "" {
+						rawArg = []byte(tc.Function.Arguments)
+					}
+					details = append(details, transcriptToolDetailItem{
+						Name:   name,
+						Target: summarizeTranscriptToolTarget(rawArg, nil),
+					})
 				}
 			}
-			p.recordTools(names, len(ev.ToolCalls))
+			p.recordToolDetails(details, len(ev.ToolCalls))
 		}
 	case "user", "assistant":
 		if ev.Message == nil || ev.IsSidechain {
@@ -295,7 +404,7 @@ func (p *transcriptIncrementalParser) processJSONLine(raw []byte) {
 			return
 		}
 		var texts []string
-		var tools []string
+		var toolDetails []transcriptToolDetailItem
 		hasToolResult := false
 		cRaw := bytes.TrimSpace(ev.Message.Content)
 		if len(cRaw) > 0 && cRaw[0] == '"' {
@@ -314,7 +423,10 @@ func (p *transcriptIncrementalParser) processJSONLine(raw []byte) {
 							texts = append(texts, tx)
 						}
 					} else if blk.Type == "tool_use" && blk.Name != "" {
-						tools = append(tools, blk.Name)
+						toolDetails = append(toolDetails, transcriptToolDetailItem{
+							Name:   blk.Name,
+							Target: summarizeTranscriptToolTarget(blk.Input, nil),
+						})
 					}
 				}
 			}
@@ -353,8 +465,8 @@ func (p *transcriptIncrementalParser) processJSONLine(raw []byte) {
 				p.lines = append(p.lines, "")
 				p.lines = append(p.lines, formatAssistantTranscriptLines(strings.Join(texts, "\n"))...)
 			}
-			if len(tools) > 0 {
-				p.recordTools(tools, len(tools))
+			if len(toolDetails) > 0 {
+				p.recordToolDetails(toolDetails, len(toolDetails))
 			}
 		}
 	case "response_item":
@@ -375,7 +487,14 @@ func (p *transcriptIncrementalParser) processJSONLine(raw []byte) {
 				}
 			}
 			if name != "" {
-				p.recordTools([]string{name}, 1)
+				var rawArg []byte
+				if pl.Arguments != "" {
+					rawArg = []byte(pl.Arguments)
+				}
+				p.recordToolDetails([]transcriptToolDetailItem{{
+					Name:   name,
+					Target: summarizeTranscriptToolTarget(rawArg, pl.Action),
+				}}, 1)
 			}
 			return
 		}
@@ -996,13 +1115,20 @@ func stripRedundantPTYToolBlocksFromDelta(out []string) []string {
 			continue
 		}
 		if inToolBlock {
-			if orcaPTYSummarizedToolBodyLineRe.MatchString(tr) ||
+			if orcaPTYSummarizedToolBodyLineRe.MatchString(tr) && (!strings.HasPrefix(plain, "│ ") || strings.HasPrefix(plain, "  ")) ||
 				strings.HasPrefix(plain, "  ") ||
 				strings.HasPrefix(plain, "\t") {
 				continue
 			}
-			// Short wrapped code/command continuation line inside a tool preview (e.g. `from PIL import Image` / `lines)`)
-			if len([]rune(tr)) <= 120 && !strings.ContainsAny(tr, "。！？") && !strings.HasPrefix(tr, "#") && !strings.HasPrefix(tr, "- ") {
+			// Short wrapped ASCII code/command continuation line inside a tool preview (never swallow col-0 CJK prose!)
+			hasCJK := false
+			for _, r := range tr {
+				if r >= 0x4E00 && r <= 0x9FFF {
+					hasCJK = true
+					break
+				}
+			}
+			if !hasCJK && len([]rune(tr)) <= 120 && !strings.ContainsAny(tr, "。！？：") && !strings.HasPrefix(tr, "#") && !strings.HasPrefix(tr, "- ") && !strings.HasPrefix(tr, "│") {
 				continue
 			}
 			inToolBlock = false
@@ -1093,7 +1219,9 @@ func extractUnflushedLiveDeltaWithIndex(mainStr string, curMain []string, trimTa
 			continue
 		}
 		isQueuedPrompt := isOrcaQueuedPromptLine(tr)
-		isPrompt := strings.HasPrefix(tr, "> ") || strings.HasPrefix(tr, "❯ ") || strings.HasPrefix(tr, "› ") || isQueuedPrompt
+		// Support Codex zero-space first-frame prompt (`›任务：...`) alongside spaced `> `/`❯ `/`› `
+		isCodexTightPrompt := strings.HasPrefix(tr, "›") && len(tr) > len("›") && !strings.EqualFold(strings.TrimSpace(strings.TrimPrefix(tr, "›")), "Ask Codex to do anything")
+		isPrompt := strings.HasPrefix(tr, "> ") || strings.HasPrefix(tr, "❯ ") || strings.HasPrefix(tr, "› ") || isCodexTightPrompt || isQueuedPrompt
 		matchSrc := ln
 		if isQueuedPrompt {
 			stripped := strings.TrimSpace(strings.TrimPrefix(tr, "▸"))

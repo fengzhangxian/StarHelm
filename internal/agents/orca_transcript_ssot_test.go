@@ -962,6 +962,45 @@ func TestCodexAndAntigravityTranscriptLiveConsistency(t *testing.T) {
 	}
 }
 
+func TestExpandableToolDetailsOSCAndCodexZeroSpacePrompt(t *testing.T) {
+	// 1. Tool details are embedded as invisible OSC metadata with secrets redacted,
+	//    while visible plain text stays clean `● Called 2 tool(s) (Read, Bash)`.
+	jsonl := strings.Join([]string{
+		`{"type":"user","message":{"role":"user","content":"检查工具折叠展开明细"}}`,
+		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Read","input":{"file_path":"D:\\mywork\\StarHelm\\ui\\app.js"}},{"type":"tool_use","name":"Bash","input":{"command":"API_KEY=sk-secret-value-999999 go test ./internal/agents/..."}}]}}`,
+	}, "\n") + "\n"
+	p := newTranscriptIncrementalParser()
+	p.feedDeltaBytes(context.Background(), []byte(jsonl), true)
+	p.rebuildFormattedMain()
+
+	if !strings.Contains(p.mainStr, "\x1b]777;sh-tools:") {
+		t.Fatalf("expected OSC tool details metadata in mainStr:\n%q", p.mainStr)
+	}
+	plain := orcaAnsiRe.ReplaceAllString(p.mainStr, "")
+	if !strings.Contains(plain, "● Called 2 tool(s) (Read, Bash)") {
+		t.Fatalf("expected clean visible summary after stripping ANSI/OSC, got:\n%s", plain)
+	}
+	if strings.Contains(p.mainStr, "sk-secret-value-999999") {
+		t.Fatalf("secret leaked into OSC tool details metadata!")
+	}
+
+	// 2. Codex zero-space first-frame prompt (`›检查工具折叠展开明细`) deduplicates cleanly against `> 检查工具折叠展开明细`.
+	codexTightLive := strings.Join([]string{
+		"›检查工具折叠展开明细",
+		"• Working (8s • esc to interrupt)",
+		strings.Repeat("─", 80),
+		"›",
+		strings.Repeat("─", 80),
+	}, "\n")
+	full, dock, dockSafe, _ := composePreformattedTranscriptWithLiveDockPartsEx(p.mainStr, codexTightLive)
+	if cnt := strings.Count(orcaAnsiRe.ReplaceAllString(full, ""), "检查工具折叠展开明细"); cnt != 1 {
+		t.Fatalf("Codex zero-space prompt duplicated (%d copies):\n%s", cnt, orcaAnsiRe.ReplaceAllString(full, ""))
+	}
+	if !strings.Contains(dock, "Working (8s") || !dockSafe {
+		t.Fatalf("expected Codex Working spinner extracted to dockOnly, dockSafe=%v dock=%q", dockSafe, dock)
+	}
+}
+
 
 
 

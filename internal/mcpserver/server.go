@@ -1480,6 +1480,20 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 		if scr == "" && s.store != nil {
 			scr, _ = s.store.GetTaskScreen(ctx, tid)
 		}
+		// Strip embedded invisible OSC tool-summary metadata (`\x1b]777;sh-tools:...\x07`) so MCP callers receive clean text.
+		if strings.Contains(scr, "\x1b]777;sh-tools:") {
+			for {
+				sIdx := strings.Index(scr, "\x1b]777;sh-tools:")
+				if sIdx < 0 {
+					break
+				}
+				eIdx := strings.IndexByte(scr[sIdx:], '\x07')
+				if eIdx < 0 {
+					break
+				}
+				scr = scr[:sIdx] + scr[sIdx+eIdx+1:]
+			}
+		}
 		if r := []rune(scr); len(r) > p.MaxChars {
 			scr = "…\n" + string(r[len(r)-p.MaxChars:])
 		}

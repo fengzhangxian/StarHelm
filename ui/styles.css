@@ -1990,10 +1990,31 @@ pre code,
   word-break: break-word;
 }
 /* Rendered Native HTML Table inside Terminal (converts wobbly CJK/ASCII PTY tables into crisp full-width tables) */
+.term-table-shell {
+  position: relative; margin: 10px 0 14px; border-radius: 10px;
+}
+.term-table-shell::before,
+.term-table-shell::after {
+  content: ""; position: absolute; top: 1px; bottom: 7px; width: 28px;
+  pointer-events: none; z-index: 2; opacity: 0; transition: opacity 0.18s ease;
+}
+.term-table-shell::before {
+  left: 1px; border-radius: 9px 0 0 9px;
+  background: linear-gradient(90deg, rgba(var(--panel-rgb), 0.92), rgba(var(--panel-rgb), 0));
+}
+.term-table-shell::after {
+  right: 1px; border-radius: 0 9px 9px 0;
+  background: linear-gradient(270deg, rgba(var(--panel-rgb), 0.92), rgba(var(--panel-rgb), 0));
+}
+.term-table-shell.is-scroll-left::before { opacity: 1; }
+.term-table-shell.is-scroll-right::after { opacity: 1; }
 .term-table-block {
   overflow-x: auto; margin: 10px 0 14px; padding: 0;
   border-radius: 10px; border: 1px solid var(--line);
   background: rgba(var(--panel-rgb), 0.36);
+}
+.term-table-shell > .term-table-block {
+  margin: 0;
 }
 .term-table-block.is-raw-fallback {
   margin: 4px -4px; padding: 3px 4px; border: none;
@@ -2477,6 +2498,45 @@ pre code,
 }
 .term-line.t-tool-line .t-verb { color: var(--text-2); font-weight: 500; }
 .term-line.t-tool-line .t-dot-ok { opacity: 0.72; }
+.term-line.t-tool-expandable { padding: 1px 0; opacity: 1; }
+.t-tool-toggle {
+  display: inline-flex; align-items: baseline; gap: 6px; max-width: 100%;
+  padding: 2px 8px 2px 3px; margin: 0 -3px; border: none; border-radius: 6px;
+  background: transparent; color: var(--text-3); font: inherit; line-height: inherit;
+  text-align: left; cursor: pointer; opacity: 0.88; list-style: none;
+  transition: background 0.14s ease, color 0.14s ease, opacity 0.14s ease;
+}
+.t-tool-toggle::-webkit-details-marker { display: none; }
+.t-tool-toggle:hover { background: var(--hover-rgba); color: var(--text-2); opacity: 1; }
+.t-tool-summary-txt { white-space: pre-wrap; overflow-wrap: anywhere; }
+.t-tool-chev {
+  display: inline-block; margin-left: 2px; font-size: 0.9em; color: var(--text-3); opacity: 0.6;
+  transition: transform 0.16s ease, opacity 0.14s ease;
+}
+.t-tool-toggle:hover .t-tool-chev { opacity: 1; }
+.t-tool-expandable[open] > .t-tool-toggle .t-tool-chev { transform: rotate(90deg); opacity: 0.92; color: var(--accent-text, var(--accent)); }
+.t-tool-details {
+  margin: 4px 0 6px 10px; padding: 6px 10px;
+  border-left: 2px solid rgba(var(--accent-rgb), 0.32);
+  border-radius: 0 7px 7px 0;
+  background: rgba(var(--panel-rgb), 0.42);
+  display: flex; flex-direction: column; gap: 3px;
+}
+.t-tool-details[hidden] { display: none; }
+.t-tool-item {
+  display: flex; align-items: baseline; gap: 8px; min-width: 0;
+  font-size: 0.95em; line-height: 1.5; color: var(--text-2);
+}
+.t-tool-item-name {
+  flex-shrink: 0; padding: 0 5px; border-radius: 4px;
+  background: rgba(var(--accent-rgb), 0.10); color: var(--accent-text, var(--accent));
+  font-family: var(--font-mono); font-size: 0.86em; font-weight: 550;
+}
+.t-tool-item-target {
+  min-width: 0; overflow-wrap: anywhere; word-break: break-word;
+  font-family: var(--font-mono); font-size: 0.88em; color: var(--text-3);
+}
+[data-mode="light"] .t-tool-details { background: rgba(15, 23, 42, 0.03); }
 .term-line:not(.t-tool-line):not(.t-thought-line):not(.t-subnote):not(.is-blank) + .term-line.t-tool-line,
 .term-line:not(.t-tool-line):not(.t-thought-line):not(.t-subnote):not(.is-blank) + .term-line.t-thought-line {
   margin-top: 8px;
@@ -2493,6 +2553,7 @@ pre code,
 .term-line.is-blank + .term-line.t-md-h { margin-top: 16px; }
 .term-line.t-md-h + .term-line.is-blank { height: 0.04em; min-height: 0.04em; }
 .term-line.t-md-h + .term-quote-block,
+.term-line.t-md-h + .term-table-shell,
 .term-line.t-md-h + .term-table-block,
 .term-line.t-md-h + .term-code-block,
 .term-line.t-md-h + .term-callout-box { margin-top: 6px; }

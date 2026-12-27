@@ -9695,8 +9695,41 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return `${a} ${b}`;
   }
 
+  function parseTermToolDetailsOSC(rawLine) {
+    const s = String(rawLine ?? '');
+    const start = s.indexOf('\x1b]777;sh-tools:');
+    if (start < 0) return { line: s, details: null };
+    const end = s.indexOf('\x07', start);
+    if (end < 0) return { line: s, details: null };
+    const b64 = s.slice(start + 15, end).replace(/-/g, '+').replace(/_/g, '/');
+    const pad = b64.length % 4 ? '='.repeat(4 - (b64.length % 4)) : '';
+    let details = null;
+    try {
+      const bin = atob(b64 + pad);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const decoded = new TextDecoder('utf-8').decode(bytes);
+      const arr = JSON.parse(decoded);
+      if (Array.isArray(arr) && arr.length > 0) details = arr;
+    } catch {}
+    return { line: s.slice(0, start) + s.slice(end + 1), details };
+  }
+
+  function renderTermToolDetailsListHTML(details) {
+    if (!Array.isArray(details) || !details.length) return '';
+    return details.map(it => {
+      const name = String(it?.n || it?.name || '').trim();
+      const target = String(it?.t || it?.target || '').trim();
+      if (!name) return '';
+      const targetHtml = target ? `<span class="t-tool-item-target">${highlightTermInline(esc(target), true)}</span>` : '';
+      return `<div class="t-tool-item"><span class="t-tool-item-name">${esc(name)}</span>${targetHtml}</div>`;
+    }).filter(Boolean).join('');
+  }
+
   function formatTermLineHTML(rawLine, opts) {
-    let line = String(rawLine ?? '');
+    const extractedTool = parseTermToolDetailsOSC(rawLine);
+    let line = extractedTool.line;
+    const toolDetails = extractedTool.details;
     // Strip trivial reset-only ANSI sequences (`\x1b[0m` / `\x1b[m` / `\x1b[39m` / `\x1b[49m`) so Markdown rendering isn't bypassed!
     if (line.includes('\x1b') && !/\x1b(?:\[(?!(?:0|39|49)?m)|[^\[])/.test(line)) {
       line = line.replace(/\x1b\[(?:0|39|49)?m/g, '');
@@ -9735,7 +9768,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return `<div class="term-line"><span class="t-logo">${esc(line)}</span></div>`;
     }
 
-    // Completed milestone bullet: ● Explored 4 files (...) / ● Used ... / ● Ran ...
+    // Completed milestone bullet: ● Explored 4 files (...) / ● Used ... / ● Ran ... / ● Called N tool(s) (...)
     const mOk = line.match(/^(\s*)([●✓✔])\s+(\S+)(\s*.*)$/);
     if (mOk) {
       const [, indent, sym, verb, rest] = mOk;
@@ -9744,6 +9777,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const bodyHtml = isAsciiVerb
         ? `<span class="t-verb">${esc(verb)}</span>${highlightTermInline(esc(rest), true)}`
         : highlightTermInline(esc(verb + rest), true);
+      if (isToolLine && toolDetails && toolDetails.length > 0) {
+        const toolKey = fastHashStr(plain + '|' + toolDetails.length + '|' + (toolDetails[0]?.t || ''));
+        const isOpen = Boolean(ui.expandedToolSummaries && ui.expandedToolSummaries.has(toolKey));
+        const listHtml = renderTermToolDetailsListHTML(toolDetails);
+        return `<details class="term-line t-tool-line t-tool-expandable" data-tool-key="${esc(toolKey)}"${isOpen ? ' open' : ''}><summary class="t-tool-toggle" data-toggle-tool-details="1" title="点击展开/收起工具调用明细">${esc(indent)}<span class="t-dot-ok">${esc(sym)}</span><span class="t-tool-summary-txt">${bodyHtml}</span><span class="t-tool-chev" aria-hidden="true">▸</span></summary><div class="t-tool-details">${listHtml}</div></details>`;
+      }
       return `<div class="term-line${isToolLine ? ' t-tool-line' : ''}">${esc(indent)}<span class="t-dot-ok">${esc(sym)}</span> ${bodyHtml}</div>`;
     }
 
@@ -10676,7 +10715,47 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     };
     const headHtml = `<thead><tr>${headerCells.map((c, idx) => `<th${alignCls(idx)}>${renderCell(c, idx)}</th>`).join('')}</tr></thead>`;
     const bodyHtml = `<tbody>${bodyRows.map(r => `<tr>${r.map((c, idx) => `<td${alignCls(idx)}>${renderCell(c, idx)}</td>`).join('')}</tr>`).join('')}</tbody>`;
-    return saveCache(`<div class="term-table-block"><table class="term-table">${headHtml}${bodyHtml}</table></div>`);
+    return saveCache(`<div class="term-table-shell"><div class="term-table-block"><table class="term-table">${headHtml}${bodyHtml}</table></div></div>`);
+  }
+
+  function syncTermTableScrollState(shell) {
+    if (!shell) return;
+    const scroller = shell.querySelector(':scope > .term-table-block');
+    if (!scroller) return;
+    const maxScroll = scroller.scrollWidth - scroller.clientWidth;
+    if (maxScroll <= 4) {
+      shell.classList.remove('is-scroll-left', 'is-scroll-right');
+      return;
+    }
+    shell.classList.toggle('is-scroll-left', scroller.scrollLeft > 4);
+    shell.classList.toggle('is-scroll-right', scroller.scrollLeft < maxScroll - 4);
+  }
+
+  function syncTermDecorations(root = document) {
+    if (!root || !root.querySelectorAll) return;
+    // 1. Restore expanded tool summary state across LRU/incremental DOM refreshes
+    if (ui.expandedToolSummaries && ui.expandedToolSummaries.size > 0) {
+      root.querySelectorAll('details.t-tool-expandable[data-tool-key]').forEach(el => {
+        const key = el.dataset.toolKey;
+        el.open = Boolean(key && ui.expandedToolSummaries.has(key));
+      });
+    }
+    // 2. Sync horizontal scroll fade indicators on wide tables
+    root.querySelectorAll('.term-table-shell').forEach(shell => {
+      syncTermTableScrollState(shell);
+      const scroller = shell.querySelector(':scope > .term-table-block');
+      if (scroller && !scroller.dataset.scrollBound) {
+        scroller.dataset.scrollBound = '1';
+        let raf = 0;
+        scroller.addEventListener('scroll', () => {
+          if (raf) return;
+          raf = requestAnimationFrame(() => {
+            raf = 0;
+            syncTermTableScrollState(shell);
+          });
+        }, { passive: true });
+      }
+    });
   }
 
   // Fast FNV-1a 32-bit string hash (replaces storing 100KB full scrollback inside DOM data-main-sig attributes!)
@@ -11185,8 +11264,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   function isTermPromptStartLine(rawLine) {
     const line = String(rawLine ?? '');
     if (line.includes('\x1b')) return false;
-    const tr = line.trim();
-    if (!/^[>❯›]\s+\S/.test(tr)) return false;
+    const tr = line.replace(/\u00a0/g, ' ').trim();
+    // Support standard spaced prompts (`> `, `❯ `, `› `) AND Codex zero-space first-frame prompts (`›任务：...`)
+    if (!/^(?:[>❯›]\s+\S|›\S)/.test(tr)) return false;
     // Exclude Codex idle placeholder & Markdown blockquotes
     if (/^›\s*Ask Codex to do anything\b/i.test(tr)) return false;
     if (/^\s{2,}>\s+/.test(line)) return false;
@@ -11580,9 +11660,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                   if (isTermActivityLine(mt) || isBrailleSpinnerLine(mt)) { m++; continue; }
                   if (isRedundantPTYToolBlockStart(dedupedSrc, m, mt)) { inRedundantTool = true; m++; continue; }
                   if (inRedundantTool) {
-                    if (/^(?:[⎿└├│╰∟]\s|\d+\s+\S|…\s*\+\d+\s+lines?|\(ctrl\+\w+\s+to\s+)/.test(mt) ||
-                        /^(?:  |\t)/.test(stripAnsiPlain(rawM).replace(/\u00a0/g, ' ')) ||
-                        (mt.length <= 120 && !/[。！？]/.test(mt) && !mt.startsWith('#') && !mt.startsWith('- '))) {
+                    const plainM0 = stripAnsiPlain(rawM).replace(/\u00a0/g, ' ');
+                    if ((/^(?:[⎿└├╰∟]\s|\d+\s+\S|…\s*\+\d+\s+lines?|\(ctrl\+\w+\s+to\s+)/i.test(mt)) ||
+                        /^(?:  |\t)/.test(plainM0) ||
+                        (mt.length <= 120 && !/[\u4e00-\u9fff。！？：]/.test(mt) && !mt.startsWith('#') && !mt.startsWith('- ') && !mt.startsWith('│'))) {
                       m++;
                       continue;
                     }
@@ -12129,7 +12210,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const n = Array.isArray(rawLines) ? rawLines.length : 0;
     if (!n) return { keptIndices: [], changed: false };
     const normLn = raw => stripAnsiPlain(raw || '').replace(/\u00a0/g, ' ').trim();
-    const isPromptLn = tr => /^[>❯›]\s+\S/.test(tr) && tr.length >= 3;
+    const isPromptLn = tr => /^(?:[>❯›]\s+\S|›\S)/.test(tr) && !/^›\s*Ask Codex to do anything\b/i.test(tr) && tr.length >= 3;
     const isSynthImgMeta = tr => /^[>❯›]\s+\[Image(?::\s*(?:original\s+\d+x\d+|source:)|\s*#\d+|\s+")[^\]]*\]$/i.test(tr);
     const isSynthSkillStart = tr => /^[>❯›]\s+(?:Base directory for this skill:|The following is a <SYSTEM_MESSAGE>|<(?:environment_context|turn_aborted|permissions instructions|collaboration_mode|SYSTEM_MESSAGE|CONTEXT_SUMMARY|subagent_notification|skills_instructions|apps_instructions|developer_instructions|memory_context|real_time_context)>)/i.test(tr);
     const isSummarizedTool = tr => /^[●•]\s+(?:Called\s+\d+\s+tool\(s\)|Explored\s+\d+\s+files?)/i.test(tr);
@@ -12183,9 +12264,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (isClaudeRawToolHead(arr, m, mt, allowGenericRunning)) { inTool = true; m++; continue; }
         if (inTool) {
           const plainM = stripAnsiPlain(rawM).replace(/\u00a0/g, ' ');
-          if (/^(?:[⎿└├│╰∟]\s|\d+\s+\S|…\s*\+\d+\s+lines?|\(ctrl\+\w+\s+to\s+)/i.test(mt) ||
+          if (/^(?:[⎿└├╰∟]\s|\d+\s+\S|…\s*\+\d+\s+lines?|\(ctrl\+\w+\s+to\s+)/i.test(mt) ||
               /^(?:  |\t)/.test(plainM) ||
-              (mt.length <= 120 && !/[。！？]/.test(mt) && !mt.startsWith('#') && !mt.startsWith('- '))) {
+              (mt.length <= 120 && !/[\u4e00-\u9fff。！？：]/.test(mt) && !mt.startsWith('#') && !mt.startsWith('- ') && !mt.startsWith('│'))) {
             m++;
             continue;
           }
@@ -12258,7 +12339,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     // Pass 2: cross-turn dedup of duplicate `> `/`❯ ` user prompts + redundant Claude Code raw PTY tool dumps
     const collectSpan = startIdx => {
       const firstTr = normLn(p1Lines[startIdx]);
-      const parts = [firstTr.replace(/^[>❯›]\s+/, '').trim()];
+      const parts = [firstTr.replace(/^(?:[>❯›]\s+|›(?=\S))/, '').trim()];
       let endIdx = startIdx + 1;
       while (endIdx < p1Lines.length) {
         const nt = normLn(p1Lines[endIdx]);
@@ -13815,7 +13896,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const cleanLines = [];
     rawLines.forEach((ln, idx) => {
       const s = String(ln || '');
-      const cleaned = idx === 0 ? s.replace(/^\s*[>❯›]\s+/, '') : s.replace(/^ {1,2}/, '');
+      const cleaned = idx === 0 ? s.replace(/^\s*(?:[>❯›]\s+|›(?=\S))/, '') : s.replace(/^ {1,2}/, '');
       const mIso = cleaned.trim().match(/^🛡\s*已启用写隔离：(.+)$/);
       if (mIso) {
         isoLabel = mIso[1].trim();
@@ -17332,6 +17413,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           </aside>
         </div>`;
       hydrateInlineImages($('#mainStage') || document);
+      syncTermDecorations($('#mainStage') || document);
       const nextInboxSc = $('#mainStage .inbox-stream-col .stream-scroll');
       if (nextInboxSc && prevInboxSc > 0) nextInboxSc.scrollTop = prevInboxSc;
       if (nextInboxSc) {
@@ -18500,6 +18582,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         termBody._prevScrollHeight = termBody.scrollHeight;
       }
       syncScrollBottomBtn(termBody);
+      syncTermDecorations(termBody);
     } else if (!userSelectingInTerm) {
       delete termBody.dataset.pendingSelFlush;
       termBody.dataset.rawSig = rawHash;
@@ -27645,7 +27728,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       e.stopPropagation();
       const tid = copyTermBtn.dataset.copyTerm;
       const t = (ui.snap?.tasks || []).find(x => x.id === tid);
-      const copyTxt = window.StarHelmPTY?.getPlainText(tid) || getTaskLiveScreenText(t) || '';
+      const copyTxt = stripAnsiPlain(window.StarHelmPTY?.getPlainText(tid) || getTaskLiveScreenText(t) || '');
       if (copyTxt) {
         copyTextSafe(copyTxt)
           .then(() => toast('已复制终端画面'))
@@ -27741,9 +27824,25 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
       return;
     }
+    const toggleToolBtn = e.target.closest?.('[data-toggle-tool-details]');
+    if (toggleToolBtn) {
+      const wrap = toggleToolBtn.closest('details.t-tool-expandable');
+      if (wrap) {
+        const key = wrap.dataset.toolKey;
+        // Native <details> toggles `open` right after click; persist next state on microtask!
+        if (key) {
+          queueMicrotask(() => {
+            if (!ui.expandedToolSummaries) ui.expandedToolSummaries = new Set();
+            if (wrap.open) ui.expandedToolSummaries.add(key);
+            else ui.expandedToolSummaries.delete(key);
+          });
+        }
+      }
+      return;
+    }
     // Click inside terminal viewport (Focus or Matrix) without selecting text -> auto-focus its zero-lag prompt input!
     const clickedTermBody = e.target.closest?.('#termScreenBody, [data-m-term-body]');
-    if (clickedTermBody && !e.target.closest?.('[data-open-url], [data-open-local-file], [data-open-local-image], [data-tui-pick-idx], [data-tui-kbd], [data-tui-act-delta], [data-copy-code], [data-toggle-mermaid-src], [data-toggle-md-src]')) {
+    if (clickedTermBody && !e.target.closest?.('[data-open-url], [data-open-local-file], [data-open-local-image], [data-tui-pick-idx], [data-tui-kbd], [data-tui-act-delta], [data-copy-code], [data-toggle-mermaid-src], [data-toggle-md-src], [data-toggle-tool-details], .t-tool-details')) {
       const selTxt = window.getSelection?.()?.toString() || '';
       if (!selTxt) {
         const inp = clickedTermBody.id === 'termScreenBody'
