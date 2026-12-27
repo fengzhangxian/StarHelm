@@ -588,4 +588,28 @@ describe('Mobile live terminal segmentation & streaming dedup', () => {
       clearTaskScreen();
     }
   });
+
+  it('segments Codex/AGY prompts, Codex spinners, and bullet tool calls consistently with Claude Code', () => {
+    const sample = [
+      '> 检查 Codex 与 Antigravity 渲染一致性',
+      '• Working (12s • esc to interrupt)',
+      '• Ran git status',
+      '  └ M ui/app.js',
+      '• 这是一条正常的中文要点说明，不是工具调用。',
+      '▸ Thought for 3s',
+    ].join('\n');
+    const segs = segmentTerminalOutput(sample, { skipCache: true });
+    assert.equal(segs[0].type, 'prompt');
+    assert.equal(segs[1].type, 'activity');
+    assert.equal(segs[2].type, 'activity');
+    if (segs[2].type === 'activity') {
+      assert.ok(segs[2].text.includes('Ran git status'));
+      assert.ok(segs[2].text.includes('M ui/app.js'));
+    }
+    assert.equal(segs[3].type, 'markdown', 'normal Chinese bullet prose must stay markdown');
+    assert.equal(segs[4].type, 'activity');
+    if (segs[4].type === 'activity') {
+      assert.equal(segs[4].kind, 'thought');
+    }
+  });
 });

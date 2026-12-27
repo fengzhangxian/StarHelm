@@ -2017,8 +2017,9 @@ func (s *ptySession) persistScreenSnapshot(force bool) {
 					s.lastSlashCmdAt = time.Time{}
 					s.mu.Unlock()
 				}
-				// Fast zero-alloc skip when both mainHash and live dock string are completely identical!
-				if !force && mHash != "" && mHash == prevMainHash && dStr == prevDock {
+				// Fast zero-alloc skip ONLY when dockSafe=true (no unflushed streaming prose outside mHash/dStr)
+				// and both mainHash and live dock string are completely identical!
+				if !force && dSafe && mHash != "" && mHash == prevMainHash && dStr == prevDock {
 					return
 				}
 				composed = ssotScr

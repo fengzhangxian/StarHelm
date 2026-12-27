@@ -1104,10 +1104,10 @@ export type TerminalSegment =
   | { type: 'diff'; text: string }
   | { type: 'markdown'; text: string };
 
-const TERM_GLYPH_SPINNER_RE = /^[\u2801-\u28FF✶✻✽✢✳◐◑◒◓◌]\s+\S/;
+const TERM_GLYPH_SPINNER_RE = /^(?:[\u2801-\u28FF✶✻✽✢✳◐◑◒◓◌]\s+\S|[•*◦]\s+(?:\S.{0,80}(?:…|\.{2,})\s*\((?:(?:\d+h\s*)?(?:\d+m\s*)?\d+s\b|[^)]*(?:tokens?|thinking|esc to))|(?:Working|Thinking|Running|Exploring|Reading|Editing|Searching|Planning|Executing|Waiting)\b[^。！？]{0,80}(?:\(\s*(?:\d+h\s*)?(?:\d+m\s*)?\d+s\b|\.{2,}|…)|\S.{0,80}\(\s*(?:\d+h\s*)?(?:\d+m\s*)?\d+s\s*[·•]\s*esc to interrupt))/i;
 const TERM_BARE_ACTIVITY_RE = /^(?:(?:Called|Calling)\s+\d+\s+(?:MCP\s+)?tools?\b|(?:Calling|Using)\s+(?:MCP\s+)?tools?\b|Thought\s+for\s+\d|Ran\s+\(|Explored\s+(?:\d+\s+file|[\w./\\~-]+\/[\w./\\~-]*)|Read\s+\d+\s+file|(?:Edited|Wrote|Created|Updated|Deleted)\s+(?:[\w./\\~-]+\/[\w./\\~-]*|[^\s`'"()[\]{}]+\.[a-zA-Z0-9]{1,8}(?=[\s,;:]|$))|Searched\s+(?:\d+\s+|for\s+(?:["'`]|\d+\s+patterns?\b)|[\w./\\~-]+\/)|(?:Searching|Reading|Editing|Writing|Exploring|Executing)\s+(?:\d+\s+(?:files?|matches?|tools?|commands?)|[\w./\\~-]+\/[\w./\\~-]*|\(|`[^`]+`|\S+(?:\.{2,}|…))|…\s*\d+\s+more\s+actions?)/;
-const TERM_BULLET_TOOL_CALL_RE = /^[●○◯]\s+(?:[A-Z][A-Za-z0-9_.-]*(?:\s*-\s*[A-Za-z0-9_.-]+)?(?:\s*\(MCP\))?\(|[a-z][A-Za-z0-9_.-]*\s*-\s*[A-Za-z0-9_.-]+(?:\s*\(MCP\))?\(|[a-z][A-Za-z0-9_.-]*\s*\(MCP\)\(|mcp__[A-Za-z0-9_.-]+\(|(?:Thought\s+for\s+\d|(?:Called|Calling)\s+\d+\s+(?:MCP\s+)?tools?\b|(?:Calling|Using)\s+(?:MCP\s+)?tools?\b|Ran\s+\(|Explored\s+(?:\d+\s+file|[\w./\\~-]+\/[\w./\\~-]*)|Read\s+\d+\s+file|(?:Edited|Wrote|Created|Updated|Deleted)\s+(?:[\w./\\~-]+\/[\w./\\~-]*|[^\s`'"()[\]{}]+\.[a-zA-Z0-9]{1,8}(?=[\s,;:]|$))|Searched\s+(?:\d+\s+|for\s+(?:["'`]|\d+\s+patterns?\b)|[\w./\\~-]+\/)|(?:Searching|Reading|Editing|Writing|Exploring|Executing|Running|Thinking|Waiting|Fetching|Checking|Building|Testing|Installing)\s*(?:\.{2,}|…|\(|\d+\s+|\s+(?:[\w./\\~-]+\/[\w./\\~-]*|`[^`]+`|\S+(?:\.{2,}|…)))))/;
-const TERM_SUB_TREE_RE = /^[└├│╰∟]\s+/;
+const TERM_BULLET_TOOL_CALL_RE = /^[●○◯•◦▸▾]\s+(?:[A-Z][A-Za-z0-9_.-]*(?:\s*-\s*[A-Za-z0-9_.-]+)?(?:\s*\(MCP\))?\(|[a-z][A-Za-z0-9_.-]*\s*-\s*[A-Za-z0-9_.-]+(?:\s*\(MCP\))?\(|[a-z][A-Za-z0-9_.-]*\s*\(MCP\)\(|mcp__[A-Za-z0-9_.-]+\(|(?:Thought\s+for\s+\d|(?:Called|Calling)\s+\d+\s+(?:MCP\s+)?tools?\b|(?:Calling|Using)\s+(?:MCP\s+)?tools?\b|Ran\s+(?:\(|\S)|Explored\s+(?:\d+\s+file|[\w./\\~-]+\/[\w./\\~-]*|\S)|Read\s+\d+\s+file|(?:Edited|Wrote|Created|Updated|Deleted)\s+(?:[\w./\\~-]+\/[\w./\\~-]*|[^\s`'"()[\]{}]+\.[a-zA-Z0-9]{1,8}(?=[\s,;:]|$))|Searched\s+(?:\d+\s+|for\s+(?:["'`]|\d+\s+patterns?\b)|[\w./\\~-]+\/)|(?:Searching|Reading|Editing|Writing|Exploring|Executing|Running|Thinking|Waiting|Fetching|Checking|Building|Testing|Installing)\s*(?:\.{2,}|…|\(|\d+\s+|\s+(?:[\w./\\~-]+\/[\w./\\~-]*|`[^`]+`|\S+(?:\.{2,}|…)))))/;
+const TERM_SUB_TREE_RE = /^[⎿└├│╰∟]\s+/;
 const TERM_STATUS_CHROME_RE = /^(?:[─━═▀▄█▌▐░▒▓\s]{3,}$|[╭╮╰╯┌┐└┘├┤┬┴┼─│┃\s]+$|[❯›>$#\s│┃]+$|[⏵▸]{1,2}\s+.*\(shift\+tab\b|\(?(?:\?\s+for\s+shortcuts|esc\s+to\s+(?:cancel|interrupt)|ctrl\+\w+\s+to\s+|shift\+tab\s+to\s+|press\s+(?:esc|ctrl\+c)\s+again|double-tap\s+esc))/i;
 const TERM_CLI_HINT_SUFFIX_RE = /\s*\((?:ctrl\+\w+\s+to\s+expand|esc\s+to\s+(?:cancel|interrupt)[^)]*|shift\+tab[^)]*)\)\s*/gi;
 const TERM_SECRET_ASSIGN_RE = /(\b[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|AUTH)[A-Z0-9_]*\s*=\s*['"]?)([^'"\s;,)]{6,})(['"]?)/gi;
@@ -1134,6 +1134,7 @@ export function redactTerminalSecrets(raw: string): string {
 function isTerminalStatusFooterLine(tr: string): boolean {
   if (!tr) return false;
   if (TERM_STATUS_CHROME_RE.test(tr)) return true;
+  if (/queued follow-up inputs|shift\+(?:←|<-)\s+to\s+answer|^permissions:\s+(?:yolo|full-auto|auto|read-only|workspace-write|danger-full-access)(?:\s+mode)?$/i.test(tr)) return true;
   // Powerline PUA glyphs or garbled box glyphs (`⬟`/`⬠`/`召`/`囱`) flanking emoji status lines
   const strippedGlyphs = tr.replace(/[\uE000-\uF8FF⬟⬠⮀⮂]/g, '').trim();
   if (!strippedGlyphs) return true;
@@ -1581,9 +1582,13 @@ export function segmentTerminalOutput(
       }
     }
 
-    // User prompt line (`❯ ...` with real non-box text)
-    if (/^[❯›]\s+\S/.test(tr)) {
-      const promptBody = tr.replace(/^[❯›]\s+/, '').replace(TERM_CLI_HINT_SUFFIX_RE, '').trim();
+    // User prompt line (`❯ ...` / `› ...` / top-level SSOT `> ...`, normalizing NBSP and excluding Markdown blockquotes)
+    const trNorm = tr.replace(/\u00a0/g, ' ');
+    const isTopLevelPrompt =
+      /^[❯›]\s+\S/.test(trNorm) ||
+      (/^>\s+\S/.test((lines[i] || '').replace(/\u00a0/g, ' ')) && !/^>\s+(?:`|\*\*|\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]|>)/.test(trNorm));
+    if (isTopLevelPrompt && !/^›\s*Ask Codex to do anything\b/i.test(trNorm)) {
+      const promptBody = trNorm.replace(/^[>❯›]\s+/, '').replace(TERM_CLI_HINT_SUFFIX_RE, '').trim();
       if (promptBody && !isTerminalStatusFooterLine(promptBody)) {
         flushMd();
         segs.push({ type: 'prompt', text: promptBody });
@@ -1621,7 +1626,7 @@ export function segmentTerminalOutput(
         consumedCont++;
       }
       const body = combined
-        .replace(/^[●○◯◌◐◑◒◓\u2801-\u28FF✶✻✽✢✳]\s+/, '')
+        .replace(/^[●○◯•◦▸▾◌◐◑◒◓\u2801-\u28FF✶✻✽✢✳]\s+/, '')
         .replace(TERM_CLI_HINT_SUFFIX_RE, ' ')
         .replace(TERM_SECRET_ASSIGN_RE, '$1***$3')
         .replace(/\s{2,}/g, ' ')

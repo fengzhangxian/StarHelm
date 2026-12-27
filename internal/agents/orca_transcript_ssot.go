@@ -39,10 +39,13 @@ type transcriptFastContentBlock struct {
 }
 
 type transcriptFastEvent struct {
-	Type      string                   `json:"type"`
-	Content   json.RawMessage          `json:"content"`
-	ToolCalls []transcriptFastToolCall `json:"tool_calls"`
-	Message   *struct {
+	Type            string                   `json:"type"`
+	IsMeta          bool                     `json:"isMeta"`
+	IsSidechain     bool                     `json:"isSidechain"`
+	SourceToolUseID string                   `json:"sourceToolUseID"`
+	Content         json.RawMessage          `json:"content"`
+	ToolCalls       []transcriptFastToolCall `json:"tool_calls"`
+	Message         *struct {
 		Role    string          `json:"role"`
 		Content json.RawMessage `json:"content"`
 	} `json:"message"`
@@ -98,17 +101,38 @@ func (p *transcriptIncrementalParser) reset(filePath string) {
 	p.linePending = p.linePending[:0]
 }
 
+var transcriptInlineSystemWrapperTags = [][2]string{
+	{"<system-reminder>", "</system-reminder>"},
+	{"<SYSTEM_MESSAGE>", "</SYSTEM_MESSAGE>"},
+	{"<CONTEXT_SUMMARY>", "</CONTEXT_SUMMARY>"},
+	{"<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>"},
+	{"<EPHEMERAL_MESSAGE>", "</EPHEMERAL_MESSAGE>"},
+	{"<environment_context>", "</environment_context>"},
+	{"<collaboration_mode>", "</collaboration_mode>"},
+	{"<permissions instructions>", "</permissions instructions>"},
+	{"<turn_aborted>", "</turn_aborted>"},
+	{"<subagent_notification>", "</subagent_notification>"},
+	{"<skills_instructions>", "</skills_instructions>"},
+	{"<apps_instructions>", "</apps_instructions>"},
+	{"<developer_instructions>", "</developer_instructions>"},
+	{"<memory_context>", "</memory_context>"},
+	{"<real_time_context>", "</real_time_context>"},
+}
+
 func stripInlineTranscriptSystemTags(s string) string {
-	for {
-		start := strings.Index(s, "<system-reminder>")
-		if start < 0 {
-			break
+	for _, pair := range transcriptInlineSystemWrapperTags {
+		openTag, closeTag := pair[0], pair[1]
+		for {
+			start := strings.Index(s, openTag)
+			if start < 0 {
+				break
+			}
+			end := strings.Index(s[start:], closeTag)
+			if end < 0 {
+				break
+			}
+			s = strings.TrimSpace(s[:start] + "\n" + s[start+end+len(closeTag):])
 		}
-		end := strings.Index(s[start:], "</system-reminder>")
-		if end < 0 {
-			break
-		}
-		s = strings.TrimSpace(s[:start] + "\n" + s[start+end+len("</system-reminder>"):])
 	}
 	return strings.TrimSpace(s)
 }
@@ -256,15 +280,23 @@ func (p *transcriptIncrementalParser) processJSONLine(raw []byte) {
 			p.recordTools(names, len(ev.ToolCalls))
 		}
 	case "user", "assistant":
-		if ev.Message == nil {
+		if ev.Message == nil || ev.IsSidechain {
 			return
 		}
 		role := ev.Message.Role
 		if role == "" {
 			role = ev.Type
 		}
+		// Claude Code marks injected skill definitions (`Base directory for this skill: ...`),
+		// tool-result image coordinate notes (`[Image: original ...]`), and slash-command system
+		// wrappers as `type: "user"` with `isMeta: true` or non-empty `sourceToolUseID`.
+		// Skip them so they never render as fake user prompts or split `● Called N tool(s)`.
+		if role == "user" && (ev.IsMeta || strings.TrimSpace(ev.SourceToolUseID) != "") {
+			return
+		}
 		var texts []string
 		var tools []string
+		hasToolResult := false
 		cRaw := bytes.TrimSpace(ev.Message.Content)
 		if len(cRaw) > 0 && cRaw[0] == '"' {
 			var cs string
@@ -275,7 +307,9 @@ func (p *transcriptIncrementalParser) processJSONLine(raw []byte) {
 			var blocks []transcriptFastContentBlock
 			if json.Unmarshal(cRaw, &blocks) == nil {
 				for _, blk := range blocks {
-					if blk.Type == "text" {
+					if blk.Type == "tool_result" {
+						hasToolResult = true
+					} else if blk.Type == "text" {
 						if tx := strings.TrimSpace(blk.Text); tx != "" {
 							texts = append(texts, tx)
 						}
@@ -286,6 +320,18 @@ func (p *transcriptIncrementalParser) processJSONLine(raw []byte) {
 			}
 		}
 		if role == "user" && len(texts) > 0 {
+			if hasToolResult {
+				filtered := texts[:0]
+				for _, tx := range texts {
+					if !isTranscriptSyntheticImageMetaLine(tx) {
+						filtered = append(filtered, tx)
+					}
+				}
+				texts = filtered
+				if len(texts) == 0 {
+					return
+				}
+			}
 			joined := stripInlineTranscriptSystemTags(strings.Join(texts, "\n"))
 			if isTranscriptSystemWrapperOnly(joined) {
 				return
@@ -316,8 +362,19 @@ func (p *transcriptIncrementalParser) processJSONLine(raw []byte) {
 			return
 		}
 		pl := ev.Payload
-		if pl.Type == "function_call" || pl.Type == "custom_tool_call" {
-			if name := strings.TrimSpace(pl.Name); name != "" {
+		if pl.Type == "function_call" || pl.Type == "custom_tool_call" || pl.Type == "local_shell_call" || pl.Type == "web_search_call" || pl.Type == "mcp_tool_call" {
+			name := strings.TrimSpace(pl.Name)
+			if name == "" {
+				switch pl.Type {
+				case "local_shell_call":
+					name = "shell"
+				case "web_search_call":
+					name = "web_search"
+				case "mcp_tool_call":
+					name = "mcp"
+				}
+			}
+			if name != "" {
 				p.recordTools([]string{name}, 1)
 			}
 			return
@@ -738,8 +795,8 @@ func (idx *ssotMainIndex) hasPrompt(mainStr, needle string) bool {
 	idx.mu.Lock()
 	if !idx.promptsDone {
 		for _, mln := range strings.Split(mainStr, "\n") {
-			mtr := strings.TrimSpace(mln)
-			if strings.HasPrefix(mtr, "> ") || strings.HasPrefix(mtr, "❯ ") {
+			mtr := strings.TrimSpace(strings.ReplaceAll(mln, "\u00a0", " "))
+			if strings.HasPrefix(mtr, "> ") || strings.HasPrefix(mtr, "❯ ") || strings.HasPrefix(mtr, "› ") {
 				if mn := normalizeTranscriptMatchText(mtr); mn != "" {
 					idx.prompts = append(idx.prompts, mn)
 				}
@@ -855,6 +912,111 @@ func isDockOnlySafeLines(lines []string) bool {
 	return true
 }
 
+var (
+	orcaClaudeSpinnerGlyphRe       = regexp.MustCompile(`^[·✶✻✽✢✳◐◑◒◓]\s+[A-Za-z][A-Za-z-]{2,24}(?:…|\.{3})(?:\s*\([^)]{1,140}\))?$`)
+	orcaClaudeBulletSpinnerRe      = regexp.MustCompile(`(?i)^[•*◦·✶✻✽✢✳◐◑◒◓]\s+(?:\S.{0,80}(?:…|\.{2,})\s*\((?:(?:\d+h\s*)?(?:\d+m\s*)?\d+s\b|[^)]*(?:tokens?|thinking|esc to))|(?:Working|Thinking|Running|Exploring|Reading|Editing|Searching|Planning|Executing|Waiting)\b[^。！？]{0,80}(?:\(\s*(?:\d+h\s*)?(?:\d+m\s*)?\d+s\b|\.{2,}|…)|\S.{0,80}\(\s*(?:\d+h\s*)?(?:\d+m\s*)?\d+s\s*[·•]\s*esc to interrupt)`)
+	orcaClaudeCompletedTimerRe     = regexp.MustCompile(`(?i)^[·•*✢✳✶✻✽]\s+[A-Za-z][A-Za-z-]{2,24}\s+for\s+(?:\d+h\s*)?(?:\d+m\s*)?\d+s\b`)
+	orcaPTYSummarizedToolStartRe   = regexp.MustCompile(`(?i)^(?:(?:(?:●|○|•|◦|▸|▾)\s+)(?:Thought\s+for\s+\d|Thinking\s+for\s+\d|Worked\s+for\s+\d|(?:Read|Write|Edit|Update|Bash|Glob|Grep|Agent|Task|Skill|WebFetch|WebSearch|ToolSearch|NotebookEdit)\s*\(|[a-z][A-Za-z0-9_.-]*\s*-\s*[A-Za-z0-9_.-]+(?:\s*\(MCP\))?\(|mcp__[A-Za-z0-9_.-]+\(|(?:Ran|Explored|Edited|Read|Searched|Wrote|Created|Updated|Deleted|Listed|Called|Used|Waited|Spawned|Reading|Writing|Editing|Searching|Exploring|Calling|Running|Listing|Executing)\s+\S)|(?:Thought\s+for\s+\d|Thinking\s+for\s+\d|Worked\s+for\s+\d|(?:Read|Write|Edit|Update|Bash|Glob|Grep|Agent|Task|Skill|WebFetch|WebSearch|ToolSearch|NotebookEdit)\s*\(|[a-z][A-Za-z0-9_.-]*\s*-\s*[A-Za-z0-9_.-]+(?:\s*\(MCP\))?\(|mcp__[A-Za-z0-9_.-]+\(|(?:Called|Calling)\s+\d+\s+(?:MCP\s+)?tools?\b|Ran\s*\(|(?:Explored|Read|Searched)\s+\d+\s+(?:files?|matches?|patterns?)\b|…\s*\d+\s+more\s+actions?))`)
+	orcaPTYSummarizedToolBodyLineRe = regexp.MustCompile(`^(?:[⎿└├│╰∟]\s|\d+\s+\S|…\s*\+\d+\s+lines?|\(ctrl\+\w+\s+to\s+)`)
+	orcaPTYTimedToolHeadlineRe     = regexp.MustCompile(`\s·\s+(?:(?:\d+h\s*)?(?:\d+m\s*)?\d+s\b|.*(?:…|\.{3}))$`)
+	orcaPTYActiveStatusBulletRe    = regexp.MustCompile(`(?i)^[●○•◦]\s+(?:Reading|Editing|Writing|Searching|Exploring|Thinking|Executing|Running|Calling|Waiting)\s+\S`)
+	orcaPTYPastePlaceholderPromptRe = regexp.MustCompile(`(?i)^[>❯›]\s+\[(?:Pasted Content\s+\d+\s+chars?|pasted_content[^\]]*|Image\s*#\d+)\]$`)
+	orcaMainEndsCalledToolsRe      = regexp.MustCompile(`^●\s+Called\s+\d+\s+tool\(s\)`)
+)
+
+// isOrcaClaudeSpinnerStatusLine detects Claude Code's animated thinking/activity spinner row across ALL
+// cycle glyphs (`· ✢ ✳ ✶ ✻ ✽ • *`, e.g. `✢ Doodling… (4m 4s · ↓ 11.5k tokens)` or `• Doodling… (3m 48s · ↓ 11.5k tokens)`).
+// For `•`/`*`, requires the unambiguous ellipsis + timer/tokens signature so real Markdown bullets are never matched.
+func isOrcaClaudeSpinnerStatusLine(tr string) bool {
+	tr = strings.TrimSpace(strings.ReplaceAll(orcaAnsiRe.ReplaceAllString(tr, ""), "\u00a0", " "))
+	if tr == "" || len([]rune(tr)) > 160 || strings.ContainsAny(tr, "。！？") {
+		return false
+	}
+	return orcaClaudeBulletSpinnerRe.MatchString(tr) || orcaClaudeSpinnerGlyphRe.MatchString(tr)
+}
+
+func mainStrEndsWithCalledToolsSummary(mainStr string) bool {
+	lines := strings.Split(strings.TrimSpace(mainStr), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		tr := strings.TrimSpace(lines[i])
+		if tr == "" {
+			continue
+		}
+		return orcaMainEndsCalledToolsRe.MatchString(tr)
+	}
+	return false
+}
+
+// stripRedundantPTYToolBlocksFromDelta removes leading Claude Code raw PTY tool-call / thought-summary
+// blocks (`Thought for 1m 4s...`, `● Write(...)`, `⎿ Wrote 6 lines...`, numbered code previews,
+// `● Thinking for 3m 4s...`, `● Click ... · 4s`) when JSONL `mainStr` ALREADY ends with `● Called N tool(s)`.
+// Keeps any genuinely new user prompt (`> `/`❯ `/`› `) or streaming assistant prose paragraph intact!
+func stripRedundantPTYToolBlocksFromDelta(out []string) []string {
+	if len(out) == 0 {
+		return nil
+	}
+	inToolBlock := false
+	firstKeep := len(out)
+	for i, raw := range out {
+		plain := raw
+		if strings.IndexByte(plain, 0x1b) >= 0 {
+			plain = orcaAnsiRe.ReplaceAllString(plain, "")
+		}
+		if strings.Contains(plain, "\u00a0") {
+			plain = strings.ReplaceAll(plain, "\u00a0", " ")
+		}
+		tr := strings.TrimSpace(plain)
+		if tr == "" {
+			continue
+		}
+		if isOrcaClaudeSpinnerStatusLine(tr) || isOrcaTransientStreamingLine(tr) || isOrcaBrailleSpinnerLine(tr) || orcaClaudeCompletedTimerRe.MatchString(tr) {
+			continue
+		}
+		// Never drop a genuinely new user prompt
+		if strings.HasPrefix(tr, "> ") || strings.HasPrefix(tr, "❯ ") || strings.HasPrefix(tr, "› ") {
+			firstKeep = i
+			break
+		}
+		// Tool-call headline or Thought summary or Claude Code in-flight named tool (`● Click ... · 4s`,
+		// blinking-bullet-off `连续十秒每秒输出一次测试进度 · 4s`, or any line whose next line starts with `⎿`/`└`)
+		isActiveTimedBullet := orcaPTYTimedToolHeadlineRe.MatchString(tr) && !strings.ContainsAny(tr, "。！？")
+		nextIsToolSubtree := false
+		if !strings.HasPrefix(tr, "#") && !strings.HasPrefix(tr, "|") && !strings.HasPrefix(tr, "│") {
+			for k := i + 1; k < len(out); k++ {
+				nk := strings.TrimSpace(strings.ReplaceAll(orcaAnsiRe.ReplaceAllString(out[k], ""), "\u00a0", " "))
+				if nk == "" {
+					continue
+				}
+				nextIsToolSubtree = strings.HasPrefix(nk, "⎿") || strings.HasPrefix(nk, "└")
+				break
+			}
+		}
+		if orcaPTYSummarizedToolStartRe.MatchString(tr) || isActiveTimedBullet || nextIsToolSubtree || isOrcaActiveRunningCmdLine(tr) || isOrcaActiveCallingToolLine(tr) {
+			inToolBlock = true
+			continue
+		}
+		if inToolBlock {
+			if orcaPTYSummarizedToolBodyLineRe.MatchString(tr) ||
+				strings.HasPrefix(plain, "  ") ||
+				strings.HasPrefix(plain, "\t") {
+				continue
+			}
+			// Short wrapped code/command continuation line inside a tool preview (e.g. `from PIL import Image` / `lines)`)
+			if len([]rune(tr)) <= 120 && !strings.ContainsAny(tr, "。！？") && !strings.HasPrefix(tr, "#") && !strings.HasPrefix(tr, "- ") {
+				continue
+			}
+			inToolBlock = false
+		}
+		// Reached genuine assistant prose!
+		firstKeep = i
+		break
+	}
+	if firstKeep >= len(out) {
+		return nil
+	}
+	return out[firstKeep:]
+}
+
 func isStaleQuestionBodyLine(tr string) bool {
 	if orcaTUIQuestionHeaderRe.MatchString(tr) || orcaTUIQuestionNavHintRe.MatchString(tr) || strings.EqualFold(tr, "Question") {
 		return true
@@ -894,6 +1056,9 @@ func extractUnflushedLiveDeltaWithIndex(mainStr string, curMain []string, trimTa
 		if strings.IndexByte(s, 0x1b) >= 0 {
 			s = orcaAnsiRe.ReplaceAllString(s, "")
 		}
+		if strings.Contains(s, "\u00a0") {
+			s = strings.ReplaceAll(s, "\u00a0", " ")
+		}
 		return strings.TrimSpace(s)
 	}
 
@@ -905,7 +1070,7 @@ func extractUnflushedLiveDeltaWithIndex(mainStr string, curMain []string, trimTa
 
 	for i, ln := range body {
 		tr := plainTrim(ln)
-		if tr == "" || tr == "●" || tr == "○" || isOrcaBoxBorderLine(tr) || isOrcaFooterOrChrome(tr) || isOrcaBootSplashAnchorNoise(tr) || isOrcaTransientStreamingLine(ln) || isOrcaBrailleSpinnerLine(tr) {
+		if tr == "" || tr == "●" || tr == "○" || isOrcaBoxBorderLine(tr) || isOrcaFooterOrChrome(tr) || isOrcaBootSplashAnchorNoise(tr) || isOrcaTransientStreamingLine(ln) || isOrcaBrailleSpinnerLine(tr) || isOrcaClaudeSpinnerStatusLine(tr) {
 			continue
 		}
 		if isStaleQuestionBodyLine(tr) {
@@ -921,6 +1086,11 @@ func extractUnflushedLiveDeltaWithIndex(mainStr string, curMain []string, trimTa
 				continue
 			}
 			inStaleQuestion = false
+		}
+		// Skip Codex/AGY collapsed paste placeholder prompt lines (`› [Pasted Content 1234 chars]`)
+		// when mainStr already has the real prompt text so they never duplicate the user turn!
+		if orcaPTYPastePlaceholderPromptRe.MatchString(tr) {
+			continue
 		}
 		isQueuedPrompt := isOrcaQueuedPromptLine(tr)
 		isPrompt := strings.HasPrefix(tr, "> ") || strings.HasPrefix(tr, "❯ ") || strings.HasPrefix(tr, "› ") || isQueuedPrompt
@@ -941,6 +1111,11 @@ func extractUnflushedLiveDeltaWithIndex(mainStr string, curMain []string, trimTa
 		covered := false
 		if isPrompt {
 			covered = hasPromptInMain(normLn)
+			// Codex/AGY PTY renders assistant Markdown blockquotes as `> text`, while JSONL formats
+			// them as `│ text`; check mainStr text coverage before treating a `> ` blockquote as a new prompt!
+			if !covered && strings.HasPrefix(tr, "> ") && rLen >= 10 {
+				covered = containsInMain(normLn)
+			}
 		} else {
 			covered = lineCoveredInNormalizedTranscript(ln, normLn, containsInMain)
 		}
@@ -1001,7 +1176,7 @@ func extractUnflushedLiveDeltaWithIndex(mainStr string, curMain []string, trimTa
 				continue
 			}
 		}
-		if tr == "●" || tr == "○" || isOrcaFooterOrChrome(tr) || isOrcaBootSplashAnchorNoise(tr) || isOrcaTransientStreamingLine(ln) || isOrcaBrailleSpinnerLine(tr) {
+		if tr == "●" || tr == "○" || isOrcaFooterOrChrome(tr) || isOrcaBootSplashAnchorNoise(tr) || isOrcaTransientStreamingLine(ln) || isOrcaBrailleSpinnerLine(tr) || isOrcaClaudeSpinnerStatusLine(tr) {
 			continue
 		}
 		if isStaleQuestionBodyLine(tr) {
@@ -1023,6 +1198,16 @@ func extractUnflushedLiveDeltaWithIndex(mainStr string, curMain []string, trimTa
 	out = stripOrcaTransientStreamingLines(out)
 	for len(out) > 0 && plainTrim(out[len(out)-1]) == "" {
 		out = out[:len(out)-1]
+	}
+	// When JSONL `mainStr` already summarizes this turn's tools (`● Called N tool(s)`) and we matched
+	// the turn's prompt/body (`!diverged`), strip raw PTY tool-call expansion blocks (`Thought for ...`,
+	// `● Write(...)`, `⎿ Wrote ...`, `● Thinking for ...`) so the 25ms JSONL fast-lane and 200ms Orca
+	// poll emit the exact same stable body without 30-line tool logs flashing in and out!
+	if !diverged && len(out) > 0 && mainStrEndsWithCalledToolsSummary(mainStr) {
+		out = stripRedundantPTYToolBlocksFromDelta(out)
+		for len(out) > 0 && plainTrim(out[len(out)-1]) == "" {
+			out = out[:len(out)-1]
+		}
 	}
 	if len(out) == 0 {
 		return nil, false
@@ -1251,6 +1436,9 @@ func extractOrcaTrailingLiveStatus(curMain []string) []string {
 		if strings.IndexByte(s, 0x1b) >= 0 {
 			s = orcaAnsiRe.ReplaceAllString(s, "")
 		}
+		if strings.Contains(s, "\u00a0") {
+			s = strings.ReplaceAll(s, "\u00a0", " ")
+		}
 		return strings.TrimSpace(s)
 	}
 	end := len(curMain)
@@ -1262,7 +1450,7 @@ func extractOrcaTrailingLiveStatus(curMain []string) []string {
 	}
 	lastIdx := end - 1
 	lastTr := plainTrim(curMain[lastIdx])
-	if isOrcaBrailleSpinnerLine(lastTr) || isOrcaActiveRunningCmdLine(lastTr) || isOrcaActiveCallingToolLine(lastTr) || isOrcaLiveStepsHeaderLine(lastTr) {
+	if isOrcaBrailleSpinnerLine(lastTr) || isOrcaClaudeSpinnerStatusLine(lastTr) || isOrcaActiveRunningCmdLine(lastTr) || isOrcaActiveCallingToolLine(lastTr) || isOrcaLiveStepsHeaderLine(lastTr) || (len([]rune(lastTr)) <= 240 && !strings.ContainsAny(lastTr, "。！？") && orcaPTYActiveStatusBulletRe.MatchString(lastTr)) {
 		return []string{curMain[lastIdx]}
 	}
 	// Handle 2-line wrapped Braille spinner (e.g. `⠇ Analyzing...\n  across target items.... 6s`)

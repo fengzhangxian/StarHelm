@@ -9697,20 +9697,16 @@ func cleanOrcaExpandSuffix(ln string) string {
 
 func normalizeOrcaBlinkingLineKey(ln string) (key string, cleanLine string, ok bool) {
 	cleanLine = cleanOrcaExpandSuffix(ln)
-	tr := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(cleanLine, ""))
+	tr := strings.TrimSpace(strings.ReplaceAll(orcaAnsiRe.ReplaceAllString(cleanLine, ""), "\u00a0", " "))
 	if tr == "" {
 		return "", cleanLine, false
 	}
-	if strings.HasPrefix(tr, "● ") {
-		body := strings.TrimSpace(strings.TrimPrefix(tr, "● "))
-		if body != "" {
-			return body, cleanLine, true
-		}
-	}
-	if strings.HasPrefix(tr, "○ ") {
-		body := strings.TrimSpace(strings.TrimPrefix(tr, "○ "))
-		if body != "" {
-			return body, cleanLine, true
+	for _, pfx := range []string{"● ", "○ ", "• ", "◦ "} {
+		if strings.HasPrefix(tr, pfx) {
+			body := strings.TrimSpace(strings.TrimPrefix(tr, pfx))
+			if body != "" {
+				return body, cleanLine, true
+			}
 		}
 	}
 	return "", cleanLine, false
@@ -9866,22 +9862,43 @@ func isOrcaThoughtFinalLine(tr string) bool {
 }
 
 func isOrcaActiveRunningCmdLine(tr string) bool {
-	return strings.HasPrefix(tr, "● Running (") || strings.HasPrefix(tr, "○ Running (") ||
-		strings.HasPrefix(tr, "● Running(") || strings.HasPrefix(tr, "○ Running(")
+	tr = strings.ReplaceAll(tr, "\u00a0", " ")
+	for _, pfx := range []string{"● Running (", "○ Running (", "● Running(", "○ Running(", "• Running (", "◦ Running (", "• Running ", "◦ Running "} {
+		if strings.HasPrefix(tr, pfx) {
+			return true
+		}
+	}
+	return false
 }
 
 func isOrcaFinalRanCmdLine(tr string) bool {
-	return strings.HasPrefix(tr, "● Ran (") || strings.HasPrefix(tr, "● Ran(") ||
-		strings.HasPrefix(tr, "○ Ran (") || strings.HasPrefix(tr, "○ Ran(") ||
-		strings.HasPrefix(tr, "● Ran ") || strings.HasPrefix(tr, "○ Ran ")
+	tr = strings.ReplaceAll(tr, "\u00a0", " ")
+	for _, pfx := range []string{"● Ran (", "● Ran(", "○ Ran (", "○ Ran(", "● Ran ", "○ Ran ", "• Ran ", "◦ Ran ", "• Ran(", "◦ Ran("} {
+		if strings.HasPrefix(tr, pfx) {
+			return true
+		}
+	}
+	return false
 }
 
 func isOrcaActiveCallingToolLine(tr string) bool {
-	return strings.HasPrefix(tr, "● Calling ") || strings.HasPrefix(tr, "○ Calling ")
+	tr = strings.ReplaceAll(tr, "\u00a0", " ")
+	for _, pfx := range []string{"● Calling ", "○ Calling ", "• Calling ", "◦ Calling "} {
+		if strings.HasPrefix(tr, pfx) {
+			return true
+		}
+	}
+	return false
 }
 
 func isOrcaFinalCalledToolLine(tr string) bool {
-	return strings.HasPrefix(tr, "● Called ") || strings.HasPrefix(tr, "○ Called ")
+	tr = strings.ReplaceAll(tr, "\u00a0", " ")
+	for _, pfx := range []string{"● Called ", "○ Called ", "• Called ", "◦ Called "} {
+		if strings.HasPrefix(tr, pfx) {
+			return true
+		}
+	}
+	return false
 }
 
 func isOrcaWrappedSpinnerCont(tr string) bool {
@@ -10045,30 +10062,43 @@ func collapseOrcaBlinkingToolLineDuplicates(lines []string) []string {
 	}
 
 	// 4. Collapse duplicated short-prompt + live-spinner redraw stacks (`> 可以，补上。\n[spinner]\n> 可以，补上。\n[spinner 2s]` -> keep ONLY the latest copy!)
+	normPromptTr := func(s string) string {
+		return strings.TrimSpace(strings.ReplaceAll(s, "\u00a0", " "))
+	}
+	stripPromptGlyph := func(tr string) string {
+		for _, pfx := range []string{"> ", "❯ ", "› "} {
+			if strings.HasPrefix(tr, pfx) {
+				return strings.TrimSpace(strings.TrimPrefix(tr, pfx))
+			}
+		}
+		return ""
+	}
 	isPromptLine := func(tr string) bool {
-		return (strings.HasPrefix(tr, "> ") || strings.HasPrefix(tr, "❯ ")) && len([]rune(tr)) >= 3
+		t := normPromptTr(tr)
+		return stripPromptGlyph(t) != "" && len([]rune(t)) >= 3
 	}
 	dedupPrompt := make([]string, 0, len(out))
 	for i := 0; i < len(out); i++ {
-		tr := plainTrim(out[i])
+		tr := normPromptTr(plainTrim(out[i]))
 		if isPromptLine(tr) {
-			// Scan forward over ONLY blanks and Braille spinner lines (including 1 wrapped continuation line)
-			// to see if the EXACT SAME prompt repeats immediately with zero real assistant output in between!
+			pBody := stripPromptGlyph(tr)
+			// Scan forward over ONLY blanks and transient spinner lines (Braille, Claude, or Codex `• Working (...)`)
+			// to see if the SAME prompt repeats immediately with zero real assistant output in between!
 			j := i + 1
 			sawOnlyTransient := true
 			steps := 0
 			for j < len(out) && steps < 10 {
-				jt := plainTrim(out[j])
+				jt := normPromptTr(plainTrim(out[j]))
 				if jt == "" {
 					j++
 					steps++
 					continue
 				}
-				if jt == tr {
+				if jb := stripPromptGlyph(jt); jb != "" && jb == pBody {
 					// Duplicate prompt stack detected: skip the earlier transient copy [i .. j-1]!
 					break
 				}
-				if isOrcaBrailleSpinnerLine(jt) {
+				if isOrcaBrailleSpinnerLine(jt) || isOrcaClaudeSpinnerStatusLine(jt) {
 					j++
 					steps++
 					if j < len(out) && !orcaWrappedEllipsisEnd.MatchString(jt) && isOrcaWrappedSpinnerCont(plainTrim(out[j])) {
@@ -10080,7 +10110,7 @@ func collapseOrcaBlinkingToolLineDuplicates(lines []string) []string {
 				sawOnlyTransient = false
 				break
 			}
-			if sawOnlyTransient && j < len(out) && plainTrim(out[j]) == tr {
+			if sawOnlyTransient && j < len(out) && stripPromptGlyph(normPromptTr(plainTrim(out[j]))) == pBody {
 				i = j - 1 // loop i++ lands on j (the newer copy)
 				continue
 			}
@@ -10305,25 +10335,25 @@ func stripOrcaInputBoxFooter(lines []string, cut int, sawBottomRule bool) int {
 	}
 	firstInner := -1
 	for k := topRuleIdx + 1; k < cut; k++ {
-		tr := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(lines[k], ""))
+		tr := strings.TrimSpace(strings.ReplaceAll(orcaAnsiRe.ReplaceAllString(lines[k], ""), "\u00a0", " "))
 		if tr == "" {
 			continue
 		}
 		if firstInner < 0 {
 			firstInner = k
-			if !strings.HasPrefix(tr, ">") && !strings.HasPrefix(tr, "❯") {
+			if !strings.HasPrefix(tr, ">") && !strings.HasPrefix(tr, "❯") && !strings.HasPrefix(tr, "›") {
 				return cut
 			}
-			// Must be bare prompt (`>` / `❯`) or prompt followed by whitespace (`> draft...`)
+			// Must be bare prompt (`>` / `❯` / `›`) or prompt followed by whitespace (`> draft...`)
 			if len(tr) > 1 {
-				rest := strings.TrimPrefix(strings.TrimPrefix(tr, ">"), "❯")
+				rest := strings.TrimPrefix(strings.TrimPrefix(strings.TrimPrefix(tr, ">"), "❯"), "›")
 				if rest != "" && rest[0] != ' ' && rest[0] != '\t' {
 					return cut
 				}
 			}
 		}
 		// Never swallow actual assistant/tool conversation output
-		for _, marker := range []string{"● Ran ", "● Ran(", "● Read ", "● Read(", "● Called ", "● Used ", "● Explored ", "▸ Thought", "○ Thought"} {
+		for _, marker := range []string{"● Ran ", "● Ran(", "● Read ", "● Read(", "● Called ", "● Used ", "● Explored ", "• Ran ", "• Explored ", "• Edited ", "▸ Thought", "○ Thought"} {
 			if strings.HasPrefix(tr, marker) {
 				return cut
 			}
@@ -10585,12 +10615,15 @@ func stripOrcaSpinnerPrefix(s string) string {
 // "⣿ Calling MCP tool...", "○ Calling MCP tool...", "⣿ Reading file...<garbled>")
 // that must not poison overlap alignment or persist as permanent duplicate noise in scrollback history.
 func isOrcaTransientStreamingLine(tr string) bool {
-	plain := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(tr, ""))
+	plain := strings.TrimSpace(strings.ReplaceAll(orcaAnsiRe.ReplaceAllString(tr, ""), "\u00a0", " "))
 	if plain == "" {
 		return false
 	}
+	if isOrcaClaudeSpinnerStatusLine(plain) {
+		return true
+	}
 	hasBraille := isOrcaBrailleSpinnerLine(plain)
-	hasBullet := strings.HasPrefix(plain, "● ") || strings.HasPrefix(plain, "○ ")
+	hasBullet := strings.HasPrefix(plain, "● ") || strings.HasPrefix(plain, "○ ") || strings.HasPrefix(plain, "• ") || strings.HasPrefix(plain, "◦ ")
 	stripped := plain
 	if hasBullet {
 		_, sz := utf8.DecodeRuneInString(plain)
@@ -12565,18 +12598,24 @@ func extractOrcaSearchAnchors(screen string) []string {
 	var prompts []string
 	var bodyLines []string
 	for _, ln := range strings.Split(screen, "\n") {
-		tr := strings.TrimSpace(orcaAnsiRe.ReplaceAllString(ln, ""))
+		tr := strings.TrimSpace(strings.ReplaceAll(orcaAnsiRe.ReplaceAllString(ln, ""), "\u00a0", " "))
 		if tr == "" || isOrcaFooterOrChrome(tr) || isOrcaBootSplashAnchorNoise(tr) {
 			continue
 		}
-		if strings.HasPrefix(tr, "> ") {
-			q := strings.TrimSpace(strings.TrimPrefix(tr, "> "))
-			if len([]rune(q)) >= 4 && !strings.HasPrefix(q, "/") {
-				prompts = append(prompts, sliceRunesPlain(q, 48))
+		for _, pfx := range []string{"> ", "❯ ", "› "} {
+			if strings.HasPrefix(tr, pfx) {
+				q := strings.TrimSpace(strings.TrimPrefix(tr, pfx))
+				if len([]rune(q)) >= 4 && !strings.HasPrefix(q, "/") && !strings.EqualFold(q, "Ask Codex to do anything") {
+					prompts = append(prompts, sliceRunesPlain(q, 48))
+				}
+				tr = ""
+				break
 			}
+		}
+		if tr == "" {
 			continue
 		}
-		if !strings.HasPrefix(tr, "○ ") && !strings.HasPrefix(tr, "● ") && !strings.HasPrefix(tr, "▸ ") &&
+		if !strings.HasPrefix(tr, "○ ") && !strings.HasPrefix(tr, "● ") && !strings.HasPrefix(tr, "• ") && !strings.HasPrefix(tr, "◦ ") && !strings.HasPrefix(tr, "▸ ") &&
 			!strings.ContainsAny(tr, "│┌┐└┘├┤┬┴┼─") && len([]rune(tr)) >= 14 {
 			bodyLines = append(bodyLines, sliceRunesPlain(tr, 48))
 		}
@@ -12627,7 +12666,7 @@ var (
 	orcaResumeConvUUIDRe      = regexp.MustCompile(`(?i)(?:--conversation|--resume)\s+["']?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})["']?`)
 	transcriptMdLinkRe        = regexp.MustCompile(`\[([^\]]+)\]\([^)\r\n]+\)`)
 	transcriptStripInlineMdRe = regexp.MustCompile("(?m)[`*]+|__+")
-	transcriptStripStructMdRe = regexp.MustCompile("(?m)[#>|│┃║┌┐└┘╭╮╰╯├┤┬┴┼─━═•●○✓✔▸▾⎿└]+")
+	transcriptStripStructMdRe = regexp.MustCompile("(?m)[#>❯›|│┃║▏▎▍▌▋▊┌┐└┘╭╮╰╯├┤┬┴┼─━═•●○✓✔▸▾⎿└]+")
 )
 
 func normalizeTranscriptMatchText(s string) string {
@@ -13346,13 +13385,52 @@ func formatAssistantTranscriptLines(raw string) []string {
 	return out
 }
 
+func isTranscriptSyntheticImageMetaLine(s string) bool {
+	tr := strings.TrimSpace(s)
+	low := strings.ToLower(tr)
+	if !strings.HasSuffix(low, "]") {
+		return false
+	}
+	return strings.HasPrefix(low, "[image: original ") ||
+		strings.HasPrefix(low, "[image: source:") ||
+		strings.HasPrefix(low, "[image \"") ||
+		strings.HasPrefix(low, "[image #")
+}
+
 func isTranscriptSystemWrapperOnly(s string) bool {
 	tr := strings.TrimSpace(s)
-	return tr == "" ||
-		(strings.HasPrefix(tr, "<environment_context>") && strings.HasSuffix(tr, "</environment_context>")) ||
-		(strings.HasPrefix(tr, "<system-reminder>") && strings.HasSuffix(tr, "</system-reminder>")) ||
-		(strings.HasPrefix(tr, "<SYSTEM_MESSAGE>") && strings.HasSuffix(tr, "</SYSTEM_MESSAGE>")) ||
-		(strings.HasPrefix(tr, "<CONTEXT_SUMMARY>") && strings.HasSuffix(tr, "</CONTEXT_SUMMARY>"))
+	if tr == "" ||
+		strings.HasPrefix(tr, "Base directory for this skill:") ||
+		strings.HasPrefix(tr, "<local-command-") && strings.Contains(tr, "</local-command-") ||
+		isCodexInjectedSystemPrompt(tr) {
+		return true
+	}
+	// Strip known AGY/Codex/Claude paired system wrapper blocks and AGY's system-message preamble prose
+	// before checking whether any genuine user content remains.
+	rem := stripInlineTranscriptSystemTags(tr)
+	if strings.HasPrefix(rem, "The following is a <SYSTEM_MESSAGE> not actually sent by the user.") {
+		if nl := strings.IndexByte(rem, '\n'); nl >= 0 {
+			rem = strings.TrimSpace(rem[nl+1:])
+		} else {
+			rem = ""
+		}
+	}
+	if rem == "" {
+		return true
+	}
+	// Reject Claude Code / AGY synthetic tool-result image coordinate metadata notes
+	allImgMeta := true
+	for _, ln := range strings.Split(rem, "\n") {
+		lt := strings.TrimSpace(ln)
+		if lt == "" {
+			continue
+		}
+		if !isTranscriptSyntheticImageMetaLine(lt) {
+			allImgMeta = false
+			break
+		}
+	}
+	return allImgMeta
 }
 
 // parseAgentTranscriptLines reads a local Antigravity, Claude Code, or Codex JSONL transcript and formats
@@ -13406,10 +13484,17 @@ func isOrcaFooterOrChrome(s string) bool {
 	if len([]rune(compactLow)) <= 220 {
 		for _, kw := range []string{
 			"press up to edit", "press esc again", "press ctrl+c again", "double-tap esc", "? for shortcuts", "剩余 │", "重置:", "subagent(s)", "working ·", "timer running",
+			"queued follow-up inputs", "shift+← to answer", "shift+<- to answer",
 		} {
 			if strings.Contains(compactLow, kw) {
 				return true
 			}
+		}
+		// Check live CLI spinners (including Codex `• Working (12s • esc to interrupt)` / Claude `• Doodling…`)
+		// and Codex startup permission banner (`permissions: YOLO mode`) BEFORE isProseBullet excludes `• `.
+		if isOrcaClaudeSpinnerStatusLine(s) || isOrcaTransientStreamingLine(s) ||
+			strings.HasPrefix(compactLow, "permissions: ") && len([]rune(compactLow)) <= 48 {
+			return true
 		}
 		// Match shortcut hints strictly when formatted as TUI footer hints (not inside Chinese/English prose or bullets)
 		isProseBullet := strings.HasPrefix(s, "- ") || strings.HasPrefix(s, "* ") || strings.HasPrefix(s, "• ") ||
@@ -13417,7 +13502,7 @@ func isOrcaFooterOrChrome(s string) bool {
 			strings.HasPrefix(s, "> ") || strings.HasPrefix(s, "❯ ") || strings.HasPrefix(s, "› ")
 		if (!isProseBullet && (strings.Contains(compactLow, "esc to cancel") || strings.Contains(compactLow, "esc to interrupt") || strings.Contains(compactLow, "shift+tab") || strings.Contains(compactLow, "bypass permissions")) && !strings.ContainsAny(s, "。，！？")) ||
 			strings.HasPrefix(compactLow, "tip:") || strings.HasPrefix(compactLow, "└ tip:") ||
-			compactLow == "working..." || compactLow == "generating..." || isOrcaTransientStreamingLine(s) {
+			compactLow == "working..." || compactLow == "generating..." {
 			return true
 		}
 	}

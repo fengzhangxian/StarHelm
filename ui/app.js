@@ -8725,6 +8725,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (/^(?:auto|plan|default|request-review|ask|accept edits)\s*·/i.test(compact)) return true;
     // Codex bottom status bar (`智能路由 · routing group ... · ~\AppData\...` or `gpt-... · ~\\...`)
     if ((low.includes('routing group') || /^(?:智能路由|gpt-|o[134]-|group\/group|codex)/i.test(compact)) && compact.includes('·') && /(?:~[\\/]|[A-Za-z]:[\\/]|workspace|high|medium|low|fast)/i.test(compact)) return true;
+    // Codex queued-inputs / pending-question footer hint (`• Queued follow-up inputs shift+← to answer`)
+    if (/queued follow-up inputs|shift\+(?:←|<-)\s+to\s+answer/i.test(compact)) return true;
     // Codex wrapped thread-title continuation right below its status bar (`· Compare Redis Redlo…`)
     if (/^·\s+\S.{2,64}[…\.]{1,3}$/.test(compact)) return true;
     if (/subagent\(s\)/i.test(compact) && !/^[\s│|]*[●○]\s*Agent\(/i.test(compact)) return true;
@@ -8741,18 +8743,23 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }
 
   function isTermActivityLine(line) {
-    const s = stripAnsiPlain(line).trim();
+    const s = stripAnsiPlain(line).replace(/\u00a0/g, ' ').trim();
     if (!s) return false;
     // Live subagent status rows can carry long thinking previews (>120 chars) and punctuation; match them first!
     if (s.length <= 420 && (/^[\s│|]*[●○◐◑◒◓⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏\u2800-\u28FF]\s*Agent\([^)]*\)/i.test(s) || /^>\s*[│|]\s*[●○]\s*Agent\(/i.test(s))) return true;
-    // Live trailing Braille spinner thought/status ticks (e.g. `⠇ Analyzing... 4s`) belong in #termActivityBar so
-    // ticking timers never trigger full #termScreenBody innerHTML rebuilds or break text selection!
-    if (s.length <= 240 && /^[\s│|]*[\u2800-\u28FF]\s+\S/.test(s) && !/\b\d+\/\d+\s+steps\s*·/i.test(s) && !/。/.test(s)) return true;
+    // Live trailing Braille spinner thought/status ticks (e.g. `⠇ Analyzing... 4s`, or Chinese preview ending in `…`/`Ns`)
+    // belong in #termActivityBar so ticking timers never trigger full #termScreenBody innerHTML rebuilds!
+    if (s.length <= 240 && /^[\s│|]*[\u2800-\u28FF]\s+\S/.test(s) && !/\b\d+\/\d+\s+steps\s*·/i.test(s) && (!/。/.test(s) || /(?:\.{2,}|…|\d+s)\s*$/i.test(s))) return true;
+    // Active CLI tool lines (AGY/Codex `● Running (...)`, `● Calling ...`, `● Reading ...`, `◦ Running ...`) up to 240 chars
+    if (s.length <= 240 && !/。/.test(s) && /^[\s│|]*[●○•◦·✶✻✽✢✳◐◑◒◓⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏\u2800-\u28FF]+\s*(?:working|thinking|reading|writing|running|searching|analyzing|planning|messaging|calling|invoking|executing|fetching|generating|connecting|exploring|waiting)\b(?:\s*(?:\(|\d+\s+|\S.{0,180}(?:\(\s*(?:\d+h\s*)?(?:\d+m\s*)?\d+s\b|\.{2,}|…)|$))/i.test(s)) return true;
     if (s.length > 120 || /。/.test(s)) return false;
     if (/^[└╰⎿│|]?\s*tip:/i.test(s)) return true;
-    // Exclude Markdown bullets (`•`, `*`) and colons (`:`) from spinner glyphs so real list items are never peeled out!
-    if (/^[\s│|]*[●○·✶✻✽✢✳◐◑◒◓⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏\u2800-\u28FF]+\s*(?:working|thinking|reading|writing|running|searching|analyzing|planning|messaging|calling|invoking|executing|fetching|generating|connecting)\b/i.test(s)) return true;
+    // Match Claude Code (`• Doodling… (3m 48s · ↓ 11.5k tokens)` / `✢ Doodling…`) AND Codex (`• Working (12s • esc to interrupt)` / `◦ Working (3s)`)
+    // without catching plain Markdown bullet prose (`• 说明：...`).
+    if (/^[\s│|]*[●○·✶✻✽✢✳◐◑◒◓⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏\u2800-\u28FF]+\s*(?:working|thinking|reading|writing|running|searching|analyzing|planning|messaging|calling|invoking|executing|fetching|generating|connecting|exploring)\b/i.test(s)) return true;
     if (/^[\s│|]*[●○·✶✻✽✢✳◐◑◒◓⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏\u2800-\u28FF]+\s+\S.{0,80}\((?:\d+h\s*)?(?:\d+m\s*)?\d+s\b/i.test(s)) return true;
+    if (/^[\s│|]*[•*◦]\s+(?:\S.{0,80}(?:…|\.{2,})\s*\((?:(?:\d+h\s*)?(?:\d+m\s*)?\d+s\b|[^)]*(?:tokens?|thinking|esc to))|(?:working|thinking|running|exploring|reading|editing|searching|planning|executing|waiting)\b.{0,80}(?:\(\s*(?:\d+h\s*)?(?:\d+m\s*)?\d+s\b|\.{2,}|…)|\S.{0,80}\(\s*(?:\d+h\s*)?(?:\d+m\s*)?\d+s\s*[·•]\s*esc to interrupt)/i.test(s)) return true;
+    if (/^[\s│|]*[·✶✻✽✢✳◐◑◒◓]+\s+[A-Za-z][A-Za-z-]{2,24}(?:…|\.{3})(?:\s*\([^)]{1,140}\))?$/.test(s)) return true;
     if (/^(?:working|thinking|reading file|writing file|running|calling mcp tool|calling tool|generating)\s*(?:·|\.{2,}|…)/i.test(s)) return true;
     if (/^[●○]\s*(?:\[\d{2}:\d{2}:\d{2}\]\s*)?(?:\d+m\s*)?\d+s\s+timer\s+running\b/i.test(s)) return true;
     return false;
@@ -9061,7 +9068,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         // Check for rule + empty '>' (+ optional transient hint like "press esc again to browse or rewind") + rule pattern first
         let pIdx = idx - 1;
         while (pIdx >= 0 && (!stripAnsiPlain(rawLines[pIdx]).trim() || isTermHintOrModeLine(rawLines[pIdx]))) pIdx--;
-        if (pIdx >= 0 && /^[>❯]\s*$/.test(stripAnsiPlain(rawLines[pIdx]).trim())) {
+        if (pIdx >= 0 && /^[>❯›]\s*$/.test(stripAnsiPlain(rawLines[pIdx]).replace(/\u00a0/g, ' ').trim())) {
           let topRuleIdx = pIdx - 1;
           while (topRuleIdx >= 0 && !stripAnsiPlain(rawLines[topRuleIdx]).trim()) topRuleIdx--;
           rawLines.length = (topRuleIdx >= 0 && isTermRuleLine(rawLines[topRuleIdx])) ? topRuleIdx : pIdx;
@@ -9082,17 +9089,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             let nonEmptyInner = 0;
             let hasNonDraftOutput = false;
             for (let k = topRuleIdx + 1; k < idx; k++) {
-              const trInner = stripAnsiPlain(rawLines[k]).trim();
+              const trInner = stripAnsiPlain(rawLines[k]).replace(/\u00a0/g, ' ').trim();
               if (!trInner) continue;
               nonEmptyInner++;
               if (firstInner < 0) {
                 firstInner = k;
-                if (!/^[>❯](?:\s|$)/.test(trInner)) {
+                if (!/^[>❯›](?:\s|$)/.test(trInner)) {
                   hasNonDraftOutput = true;
                   break;
                 }
               }
-              if (/^(?:●\s+(?:Ran|Read|Called|Used|Explored|Edited|Created|Wrote)\b|[▸○]\s+Thought\b|#{1,6}\s|`{3,}|~{3,})/.test(trInner)) {
+              if (/^(?:[●•]\s+(?:Ran|Read|Called|Used|Explored|Edited|Created|Wrote)\b|[▸○]\s+Thought\b|#{1,6}\s|`{3,}|~{3,})/.test(trInner)) {
                 hasNonDraftOutput = true;
                 break;
               }
@@ -9139,11 +9146,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         continue;
       }
       // Handle 2-line wrapped trailing Braille spinner (e.g. `⠇ Analyzing...\n  across target items.... 6s`)
-      if (rawLines.length >= 2 && tr.length <= 200 && !tr.includes('。') &&
-          !(/^[\s│|]*[●○◯◌◐◑◒◓▸▾▶▼✓✔✗✘>❯│├└╰╭┌─━═#`~\u2800-\u28FF]/.test(tr)) &&
+      if (rawLines.length >= 2 && tr.length <= 200 &&
+          !(/^[\s│|]*[●○◯◌◐◑◒◓▸▾▶▼✓✔✗✘>❯›│├└╰╭┌─━═#`~\u2800-\u28FF]/.test(tr)) &&
           /(?:\.{2,}|…)(?:\s+(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s)?\s*$/i.test(tr)) {
         const prevTr = stripAnsiPlain(rawLines[rawLines.length - 2]).trim();
-        if (prevTr.length <= 240 && /^[\u2800-\u28FF]\s+\S/.test(prevTr) && !/\b\d+\/\d+\s+steps\s*·/i.test(prevTr) && !prevTr.includes('。')) {
+        if (prevTr.length <= 240 && /^[\u2800-\u28FF]\s+\S/.test(prevTr) && !/\b\d+\/\d+\s+steps\s*·/i.test(prevTr)) {
           activityLines.unshift(`${prevTr} ${tr}`);
           rawLines.pop();
           rawLines.pop();
@@ -11200,10 +11207,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (/^[-─━═]{3,}\s+/.test(tr)) return false;
     if (/^[>❯›]\s/.test(tr) || /^[>❯›]$/.test(tr)) return false;
     // Stop at any assistant/tool/bullet/status/structural markers so replies are never absorbed into user prompt highlight!
-    if (/^[●•▪◦✓✔✗✘✖×⚠○◯◌◐◑◒◓\u2800-\u28FF▸▾▶▼└╰⎿├]/.test(tr)) return false;
+    if (/^[●•▪◦✓✔✗✘✖×⚠○◯◌◐◑◒◓·✶✻✽✢✳\u2800-\u28FF▸▾▶▼└╰⎿├▏▎▍▌▋▊]/.test(tr)) return false;
     if (/^[┌╭╔└╰╚│║]/.test(tr) || isTermAsciiTableLine(line, false)) return false;
     if (/^\s*(?:`{3,}|~{3,})/.test(line) || /^diff --git\s|^@@\s+-\d+/.test(tr)) return false;
-    if (/^(?:Statusline Error|Tip:|Auto mode:|Plan mode:|Bypass permissions|Welcome to\b|Worked for\b)/i.test(tr)) return false;
+    if (/^(?:Statusline Error|Tip:|Auto mode:|Plan mode:|Bypass permissions|Welcome to\b|(?:Worked|Thought|Thinking|Churned|Baked|Brewed|Cooked|Sautéed|Crunched)\s+for\b|\(ctrl\+\w+\s+to\s+|\d+\/\d+\s+steps\s*·|…\s*\d+\s+more\s+actions?)/i.test(tr)) return false;
+    if (/^(?:Running|Ran|Calling|Called|Reading|Read|Editing|Edited|Writing|Wrote|Searching|Searched|Exploring|Explored|Executing|Working|Thinking|Generating|Waiting)\s+(?:\(|\d+\s+|\S.{0,80}(?:\.{2,}|…|\(\s*(?:\d+h\s*)?(?:\d+m\s*)?\d+s\b))/i.test(tr)) return false;
+    if (/\s·\s+(?:(?:\d+h\s*)?(?:\d+m\s*)?\d+s\b|.*(?:…|\.{3}))$/.test(tr)) return false;
     if (/[▄▀█]{3,}/.test(tr)) return false;
     return true;
   }
@@ -11213,7 +11222,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const tr = plain.trim();
     if (!tr) return true;
     if (isTermRuleLine(tr) || /^[>❯›](?:\s|$)/.test(tr)) return true;
-    if (/^[●•▪◦✓✔✗✘✖×⚠○◯◌◐◑◒◓\u2800-\u28FF▸▾▶▼└╰⎿├]/.test(tr)) return true;
+    if (/^[●•▪◦✓✔✗✘✖×⚠○◯◌◐◑◒◓·✶✻✽✢✳\u2800-\u28FF▸▾▶▼└╰⎿├▏▎▍▌▋▊]/.test(tr)) return true;
     if (/^#{1,6}\s+\S/.test(tr) || /^(?:`{3,}|~{3,})/.test(tr)) return true;
     if (/^[\uE0B0-\uE0B7]/.test(tr)) return true;
     // Prompt continuations are indented (2-4 spaces), so a column-0 non-empty line marks the start of the assistant reply
@@ -11307,10 +11316,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       };
       const isThoughtFinalLine = tr => /^[●○▸▾]\s+Thought\s+for\b/i.test(tr);
       const isActiveRunningCmdLine = tr => /^[●○]\s+Running\s*\(/i.test(tr);
-      const isFinalRanCmdLine = tr => /^[●○]\s+Ran(?:\s*\(|\s+\d+\s+commands?\b)/i.test(tr);
-      const isActiveCallingToolLine = tr => /^[●○]\s+Calling\s+/i.test(tr);
-      const isFinalCalledToolLine = tr => /^[●○]\s+Called\s+/i.test(tr);
-      const isWrappedSpinnerCont = tr => Boolean(tr) && !/^[●○◯◌◐◑◒◓▸▾▶▼✓✔✗✘>❯│├└╰╭┌─━═#`~\u2800-\u28FF]/.test(tr) && /(?:\.{2,}|…)(?:\s+(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s)?\s*$/i.test(tr);
+      const isFinalRanCmdLine = tr => /^[●○•◦]\s+Ran(?:\s*\(|\s+\S)/i.test(tr);
+      const isActiveCallingToolLine = tr => /^[●○•◦]\s+Calling\s+/i.test(tr);
+      const isFinalCalledToolLine = tr => /^[●○•◦]\s+Called\s+/i.test(tr);
+      const isWrappedSpinnerCont = tr => Boolean(tr) && !/^[●○◯◌◐◑◒◓▸▾▶▼✓✔✗✘>❯›│├└╰╭┌─━═#`~\u2800-\u28FF]/.test(tr) && /(?:\.{2,}|…)(?:\s+(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s)?\s*$/i.test(tr);
 
       const deduped = [];
       let lastBlinkKey = '';
@@ -11429,7 +11438,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       // 5. Collapse duplicated prompt + transient/boot-splash redraw stacks (e.g. startup
       //    `> 任务：...\n[broken rainbow logo / email / rule]\n> 任务：...` or `> 可以，补上。\n[spinner]\n> 可以，补上。`
       //    -> keep latest prompt cleanly with zero sandwiched duplicate logo!)
-      const isShortOrAnyPrompt = tr => (tr.startsWith('> ') || tr.startsWith('❯ ') || tr.startsWith('› ')) && tr.length >= 3;
+      const normPromptLine = raw => stripAnsiPlain(raw || '').replace(/\u00a0/g, ' ').trim();
+      const isShortOrAnyPrompt = tr => /^[>❯›]\s+\S/.test(tr) && tr.length >= 3;
       const isStartupSplashOrLogoLine = tr => {
         if (!tr) return true;
         if (/^[-─━═]{8,}$/.test(tr)) return true;
@@ -11438,33 +11448,100 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (/^(?:antigravity cli|claude code|openai codex|codex cli|cursor agent|gemini\s+\d|welcome to )/i.test(tr)) return true;
         return false;
       };
-      const collectPromptSpan = startIdx => {
-        const firstTr = stripAnsiPlain(deduped[startIdx] || '').trim();
+      const isSyntheticImageMetaPrompt = tr => /^[>❯›]\s+\[Image:\s+(?:original\s+\d+x\d+,\s+displayed at\b|source:)[^\]]*\]$/.test(tr);
+      const isSyntheticSkillMetaStart = tr => /^[>❯›]\s+Base directory for this skill:/i.test(tr);
+      const skipSyntheticSkillBlock = (arr, startIdx) => {
+        let p = startIdx + 1;
+        while (p < arr.length) {
+          const rawP = stripAnsiPlain(arr[p] || '');
+          const pt = rawP.trim();
+          if (!pt) { p++; continue; }
+          // Transcript-formatted injected SKILL.md lines are 2-space indented; stop at any col-0 marker/prompt/tool.
+          if (/^ {2,}/.test(rawP)) { p++; continue; }
+          break;
+        }
+        return p;
+      };
+      const isSummarizedToolLine = tr => /^●\s+(?:Called\s+\d+\s+tool\(s\)|Explored\s+\d+\s+files?)/i.test(tr);
+      const isRedundantPTYToolBlockStart = (arr, idx, tr) => {
+        if (/^(?:(?:●|○|▸|▾)\s+)?(?:Thought\s+for\s+\d|Thinking\s+for\s+\d|Worked\s+for\s+\d|(?:Read|Write|Edit|Update|Bash|Glob|Grep|Agent|Task|Skill|WebFetch|WebSearch|ToolSearch)\s*\(|[a-z][A-Za-z0-9_.-]*\s*-\s*[A-Za-z0-9_.-]+(?:\s*\(MCP\))?\(|mcp__[A-Za-z0-9_.-]+\(|(?:Reading|Writing|Editing|Searching|Exploring|Calling|Running|Listing|Executing)\s+\S)/i.test(tr)) {
+          return true;
+        }
+        if (/^[●○]\s+\S/.test(tr)) {
+          if (/\s·\s+(?:\d+[smh](?:\s+\d+[smh])?|.*(?:…|\.{3}))$/.test(tr)) return true;
+          for (let q = idx + 1; q < arr.length; q++) {
+            const qt = stripAnsiPlain(arr[q] || '').trim();
+            if (!qt) continue;
+            return /^[⎿└]/.test(qt);
+          }
+        }
+        return false;
+      };
+      // Pre-strip synthetic Claude Code injected skill (`> Base directory for this skill:...`) & image-meta lines
+      // from older remote peers so they never pollute the terminal or split identical prompts!
+      const cleanedForPromptDedup = [];
+      for (let idxC = 0; idxC < deduped.length; idxC++) {
+        const ctr = normPromptLine(deduped[idxC]);
+        if (isSyntheticImageMetaPrompt(ctr)) continue;
+        if (isSyntheticSkillMetaStart(ctr)) {
+          idxC = skipSyntheticSkillBlock(deduped, idxC) - 1;
+          continue;
+        }
+        // Older remote hosts may emit Claude Code PTY `  ▎ ...` blockquote lines right after JSONL `│ ...` lines.
+        if (/^[▏▎▍▌▋▊]\s+\S/.test(ctr)) {
+          const bqBody = ctr.replace(/^[▏▎▍▌▋▊]\s+/, '').replace(/\s+/g, '');
+          if (bqBody.length >= 16) {
+            let dupBq = false;
+            for (let b = Math.max(0, cleanedForPromptDedup.length - 20); b < cleanedForPromptDedup.length; b++) {
+              const prevBq = normPromptLine(cleanedForPromptDedup[b]).replace(/^[│┃║>▏▎▍▌▋▊]\s*/, '').replace(/\s+/g, '');
+              if (prevBq && (prevBq === bqBody || prevBq.includes(bqBody) || (bqBody.length >= 24 && prevBq.includes(bqBody.slice(0, 24))))) {
+                dupBq = true;
+                break;
+              }
+            }
+            if (dupBq) continue;
+          }
+        }
+        // Collapse consecutive blank lines left behind after stripping synthetic meta entries
+        if (!ctr && cleanedForPromptDedup.length > 0 && !normPromptLine(cleanedForPromptDedup[cleanedForPromptDedup.length - 1])) {
+          continue;
+        }
+        cleanedForPromptDedup.push(deduped[idxC]);
+      }
+      const dedupedSrc = cleanedForPromptDedup;
+      const collectPromptSpanSrc = startIdx => {
+        const firstTr = normPromptLine(dedupedSrc[startIdx]);
         const parts = [firstTr.replace(/^[>❯›]\s+/, '').trim()];
         let endIdx = startIdx + 1;
-        while (endIdx < deduped.length) {
-          const nt = stripAnsiPlain(deduped[endIdx] || '').trim();
-          if (!nt || isShortOrAnyPrompt(nt) || isBrailleSpinnerLine(nt) || isStartupSplashOrLogoLine(nt) || /^[●○✓✔▸▾]/.test(nt)) break;
+        while (endIdx < dedupedSrc.length) {
+          const nt = normPromptLine(dedupedSrc[endIdx]);
+          if (!nt || isShortOrAnyPrompt(nt) || isBrailleSpinnerLine(nt) || isStartupSplashOrLogoLine(nt) || /^[●○✓✔▸▾]/.test(nt) || /^(?:Thought\s+for\s+\d|Thinking\s+for\s+\d|Worked\s+for\s+\d)/i.test(nt)) break;
           parts.push(nt);
           endIdx++;
         }
         return { endIdx, key: parts.join('').replace(/\s+/g, '') };
       };
       const dedupPrompts = [];
-      for (let k = 0; k < deduped.length; k++) {
-        const tr = stripAnsiPlain(deduped[k] || '').trim();
+      for (let k = 0; k < dedupedSrc.length; k++) {
+        const tr = normPromptLine(dedupedSrc[k]);
         if (isShortOrAnyPrompt(tr)) {
-          const span1 = collectPromptSpan(k);
+          const span1 = collectPromptSpanSrc(k);
           let j = span1.endIdx;
           let onlyTransient = true;
+          let sawSummarizedTool = false;
           let steps = 0;
-          while (j < deduped.length && steps < 18) {
-            const jt = stripAnsiPlain(deduped[j] || '').trim();
+          while (j < dedupedSrc.length && steps < 48) {
+            const jt = normPromptLine(dedupedSrc[j]);
             if (!jt) { j++; steps++; continue; }
             if (isShortOrAnyPrompt(jt)) break;
+            if (isSummarizedToolLine(jt)) {
+              sawSummarizedTool = true;
+              j++; steps++;
+              continue;
+            }
             if (isBrailleSpinnerLine(jt)) {
               j++; steps++;
-              if (j < deduped.length && !/(?:\.{2,}|…)(?:\s+(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s)?\s*$/i.test(jt) && isWrappedSpinnerCont(stripAnsiPlain(deduped[j] || '').trim())) {
+              if (j < dedupedSrc.length && !/(?:\.{2,}|…)(?:\s+(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s)?\s*$/i.test(jt) && isWrappedSpinnerCont(normPromptLine(dedupedSrc[j]))) {
                 j++; steps++;
               }
               continue;
@@ -11476,8 +11553,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             onlyTransient = false;
             break;
           }
-          if (onlyTransient && j < deduped.length && isShortOrAnyPrompt(stripAnsiPlain(deduped[j] || '').trim())) {
-            const span2 = collectPromptSpan(j);
+          if (onlyTransient && j < dedupedSrc.length && isShortOrAnyPrompt(normPromptLine(dedupedSrc[j]))) {
+            const span2 = collectPromptSpanSrc(j);
             const samePrompt = span1.key && span2.key && (
               span1.key === span2.key ||
               (span1.key.length >= 6 && span2.key.startsWith(span1.key)) ||
@@ -11485,12 +11562,41 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               (span1.key.length >= 12 && span2.key.length >= 12 && span1.key.slice(0, 12) === span2.key.slice(0, 12))
             );
             if (samePrompt) {
-              k = j - 1;
-              continue;
+              if (!sawSummarizedTool) {
+                k = j - 1;
+                continue;
+              }
+              if (span1.key.length >= 16) {
+                for (let p = k; p < j; p++) {
+                  dedupPrompts.push(dedupedSrc[p]);
+                }
+                let m = span2.endIdx;
+                let inRedundantTool = false;
+                while (m < dedupedSrc.length) {
+                  const rawM = String(dedupedSrc[m] || '');
+                  const mt = normPromptLine(rawM);
+                  if (!mt) { m++; continue; }
+                  if (isShortOrAnyPrompt(mt)) break;
+                  if (isTermActivityLine(mt) || isBrailleSpinnerLine(mt)) { m++; continue; }
+                  if (isRedundantPTYToolBlockStart(dedupedSrc, m, mt)) { inRedundantTool = true; m++; continue; }
+                  if (inRedundantTool) {
+                    if (/^(?:[⎿└├│╰∟]\s|\d+\s+\S|…\s*\+\d+\s+lines?|\(ctrl\+\w+\s+to\s+)/.test(mt) ||
+                        /^(?:  |\t)/.test(stripAnsiPlain(rawM).replace(/\u00a0/g, ' ')) ||
+                        (mt.length <= 120 && !/[。！？]/.test(mt) && !mt.startsWith('#') && !mt.startsWith('- '))) {
+                      m++;
+                      continue;
+                    }
+                    inRedundantTool = false;
+                  }
+                  break;
+                }
+                k = m - 1;
+                continue;
+              }
             }
           }
         }
-        dedupPrompts.push(deduped[k]);
+        dedupPrompts.push(dedupedSrc[k]);
       }
 
       // 6. Strip redundant interactive CLI Question TUI widgets (`Question N/M:` / `? ...` + options + `↑/↓ Navigate`):
@@ -11891,13 +11997,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               const nonEmptyCont = cand.slice(1).map(x => stripAnsiPlain(x).trim()).filter(Boolean);
               const l2 = nonEmptyCont[0] || '';
               const openBr = (l1.match(/[（(【「『]/g) || []).length > (l1.match(/[）)】」』]/g) || []).length;
-              const numCont = /^(?:[>❯]\s+)?1[.、)]\s*/.test(l1) && /^2[.、)]\s*/.test(l2);
+              const numCont = /^(?:[>❯›]\s+)?1[.、)]\s*/.test(l1) && /^2[.、)]\s*/.test(l2);
               const startsList = /^(?:1[.、)]|[-*])\s*/.test(l2);
               const colonCont = /[：:]\s*$/.test(l1);
-              const slashCmd = /^[>❯]\s+\/[A-Za-z0-9._:-]+/.test(l1);
+              const slashCmd = /^[>❯›]\s+\/[A-Za-z0-9._:-]+/.test(l1);
               const hasStructuredCont = nonEmptyCont.some(x => /^(?:\d+[.、)]|[-*]\s)/.test(x) || /[：:]\s*$/.test(x));
               const allCleanIndented = nonEmptyCont.length > 0 && cand.slice(1).every(x => !stripAnsiPlain(x).trim() || /^ {2,8}\S/.test(String(x)));
-              const attCont = tokenizeLeadingOrStandalonePromptPaths(l1.replace(/^[>❯]\s+/, '')).isStandalone;
+              const attCont = tokenizeLeadingOrStandalonePromptPaths(l1.replace(/^[>❯›]\s+/, '')).isStandalone;
               const looksLikeAiReply = /^(?:已确认|收到|可以验收|已完成|没有绝对|好的|明白|下面|以下是|核心结论|总结|结论)/.test(l2);
               acceptMulti = (openBr || numCont || startsList || colonCont || slashCmd || hasStructuredCont || allCleanIndented || attCont) && !looksLikeAiReply;
             }
@@ -12019,13 +12125,221 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     items.forEach(it => { it.dataset.tuiCurIdx = String(next); });
   }
 
+  function computeCrossTurnSanitizeKeepMask(rawLines, contextPrefixLines) {
+    const n = Array.isArray(rawLines) ? rawLines.length : 0;
+    if (!n) return { keptIndices: [], changed: false };
+    const normLn = raw => stripAnsiPlain(raw || '').replace(/\u00a0/g, ' ').trim();
+    const isPromptLn = tr => /^[>❯›]\s+\S/.test(tr) && tr.length >= 3;
+    const isSynthImgMeta = tr => /^[>❯›]\s+\[Image(?::\s*(?:original\s+\d+x\d+|source:)|\s*#\d+|\s+")[^\]]*\]$/i.test(tr);
+    const isSynthSkillStart = tr => /^[>❯›]\s+(?:Base directory for this skill:|The following is a <SYSTEM_MESSAGE>|<(?:environment_context|turn_aborted|permissions instructions|collaboration_mode|SYSTEM_MESSAGE|CONTEXT_SUMMARY|subagent_notification|skills_instructions|apps_instructions|developer_instructions|memory_context|real_time_context)>)/i.test(tr);
+    const isSummarizedTool = tr => /^[●•]\s+(?:Called\s+\d+\s+tool\(s\)|Explored\s+\d+\s+files?)/i.test(tr);
+    const isBrailleSpin = tr => /^[\u2800-\u28FF]\s+\S/.test(tr) && !/\b\d+\/\d+\s+steps\s*·/i.test(tr);
+    const isCompletedTimer = tr => /^[·•*✢✳✶✻✽]\s+[A-Za-z][A-Za-z-]{2,24}\s+for\s+(?:\d+h\s*)?(?:\d+m\s*)?\d+s\b/i.test(tr);
+    const isSplash = tr => {
+      if (!tr) return true;
+      if (/^[-─━═]{8,}$/.test(tr)) return true;
+      if (/[▄▀█▌▐░▒▓■□]{2,}/.test(tr)) return true;
+      if (/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}(?:\s+\([^)]{1,48}\))?$/i.test(tr)) return true;
+      if (/^(?:antigravity cli|claude code|openai codex|codex cli|cursor agent|gemini\s+\d|welcome to )/i.test(tr)) return true;
+      return false;
+    };
+    const isClaudeRawToolHead = (arr, idx, tr, allowGenericRunning) => {
+      // Bullet-prefixed Claude / Codex / AGY raw tool heads (`● Write(...)`, `• Ran ...`, `• Explored ...`, `▸ Thought for ...`, `● Running (...)`)
+      if (/^[●○•◦▸▾]\s+(?:Thought\s+for\s+\d|Thinking\s+for\s+\d|Worked\s+for\s+\d|(?:Read|Write|Edit|Update|Bash|Glob|Grep|Agent|Task|Skill|WebFetch|WebSearch|ToolSearch|NotebookEdit)\s*\(|[a-z][A-Za-z0-9_.-]*\s*-\s*[A-Za-z0-9_.-]+(?:\s*\(MCP\))?\(|mcp__[A-Za-z0-9_.-]+\(|(?:Ran|Explored|Edited|Read|Searched|Wrote|Created|Updated|Deleted|Listed|Called|Used|Waited|Spawned)\s+\S)/i.test(tr)) {
+        return true;
+      }
+      if (/^[●○•◦▸▾]\s+(?:Reading|Writing|Editing|Searching|Exploring|Calling|Running|Listing|Executing)\s+\S/i.test(tr)) {
+        return true;
+      }
+      // Bare (blinking-bullet-off / indented) unambiguous tool summaries
+      if (/^(?:Thought\s+for\s+\d|Thinking\s+for\s+\d|Worked\s+for\s+\d|(?:Read|Write|Edit|Update|Bash|Glob|Grep|Agent|Task|Skill|WebFetch|WebSearch|ToolSearch|NotebookEdit)\s*\(|[a-z][A-Za-z0-9_.-]*\s*-\s*[A-Za-z0-9_.-]+(?:\s*\(MCP\))?\(|mcp__[A-Za-z0-9_.-]+\(|(?:Called|Calling)\s+\d+\s+(?:MCP\s+)?tools?\b|Ran\s*\(|(?:Explored|Read|Searched)\s+\d+\s+(?:files?|matches?|patterns?)\b|…\s*\d+\s+more\s+actions?)/i.test(tr)) {
+        return true;
+      }
+      if (allowGenericRunning && /^(?:Reading|Writing|Editing|Searching|Exploring|Calling|Running|Listing|Executing)\s+\S/i.test(tr)) {
+        return true;
+      }
+      // Handle BOTH `● 连续十秒... · 4s` AND Claude Code's blinking-bullet-off frame `  连续十秒... · 4s`!
+      if (allowGenericRunning && !isPromptLn(tr) && !/[。！？]/.test(tr) && /\s·\s+(?:(?:\d+h\s*)?(?:\d+m\s*)?\d+s\b|.*(?:…|\.{3}))$/.test(tr)) {
+        return true;
+      }
+      if (!isPromptLn(tr) && !tr.startsWith('#') && !tr.startsWith('|') && !tr.startsWith('│')) {
+        for (let q = idx + 1; q < arr.length; q++) {
+          const qt = normLn(arr[q]);
+          if (!qt) continue;
+          return /^[⎿└]/.test(qt);
+        }
+      }
+      return false;
+    };
+    const skipRedundantToolTail = (arr, startIdx, allowGenericRunning) => {
+      let m = startIdx;
+      let inTool = false;
+      while (m < arr.length) {
+        const rawM = String(arr[m] || '');
+        const mt = normLn(rawM);
+        if (!mt) { m++; continue; }
+        if (isPromptLn(mt)) break;
+        if (isTermActivityLine(mt) || isBrailleSpin(mt) || isCompletedTimer(mt)) { m++; continue; }
+        if (isClaudeRawToolHead(arr, m, mt, allowGenericRunning)) { inTool = true; m++; continue; }
+        if (inTool) {
+          const plainM = stripAnsiPlain(rawM).replace(/\u00a0/g, ' ');
+          if (/^(?:[⎿└├│╰∟]\s|\d+\s+\S|…\s*\+\d+\s+lines?|\(ctrl\+\w+\s+to\s+)/i.test(mt) ||
+              /^(?:  |\t)/.test(plainM) ||
+              (mt.length <= 120 && !/[。！？]/.test(mt) && !mt.startsWith('#') && !mt.startsWith('- '))) {
+            m++;
+            continue;
+          }
+          inTool = false;
+        }
+        break;
+      }
+      return m;
+    };
+
+    // Pass 1: strip synthetic `isMeta` image/skill entries and duplicate PTY `  ▎ ` blockquotes
+    const ctxBqBodies = [];
+    if (Array.isArray(contextPrefixLines)) {
+      for (let c = Math.max(0, contextPrefixLines.length - 40); c < contextPrefixLines.length; c++) {
+        const prevBq = normLn(contextPrefixLines[c]).replace(/^[│┃║>▏▎▍▌▋▊]\s*/, '').replace(/\s+/g, '');
+        if (prevBq.length >= 10) ctxBqBodies.push(prevBq);
+      }
+    }
+    const p1Idx = [];
+    const p1Lines = [];
+    for (let i = 0; i < n; i++) {
+      const tr = normLn(rawLines[i]);
+      if (isSynthImgMeta(tr)) continue;
+      if (isSynthSkillStart(tr)) {
+        let p = i + 1;
+        while (p < n) {
+          const rawP = stripAnsiPlain(rawLines[p] || '').replace(/\u00a0/g, ' ');
+          const pt = rawP.trim();
+          if (!pt || /^ {2,}/.test(rawP)) { p++; continue; }
+          break;
+        }
+        i = p - 1;
+        continue;
+      }
+      // Deduplicate repeated PTY blockquotes (`  ▎ ...`, `  > ...`, or duplicate `│ ...` right after JSONL `│ ...`,
+      // excluding multi-column tables containing a second `│` or `|`).
+      const rawPlainI = stripAnsiPlain(rawLines[i] || '').replace(/\u00a0/g, ' ');
+      const isPtyDupQuoteCand = /^[▏▎▍▌▋▊]\s+\S/.test(tr) ||
+        (/^\s{2,}>\s+\S/.test(rawPlainI)) ||
+        (/^│\s+\S/.test(tr) && tr.indexOf('│', 1) < 0 && !tr.includes('|'));
+      if (isPtyDupQuoteCand) {
+        const bqBody = tr.replace(/^[│┃║>▏▎▍▌▋▊]\s+/, '').replace(/\s+/g, '');
+        if (bqBody.length >= 10) {
+          let dupBq = false;
+          for (let b = Math.max(0, p1Lines.length - 40); b < p1Lines.length; b++) {
+            const prevTr = normLn(p1Lines[b]);
+            if (!/^[│┃║>▏▎▍▌▋▊]\s+\S/.test(prevTr)) continue;
+            const prevBq = prevTr.replace(/^[│┃║>▏▎▍▌▋▊]\s+/, '').replace(/\s+/g, '');
+            if (prevBq && (prevBq === bqBody || prevBq.includes(bqBody) || (bqBody.length >= 20 && prevBq.includes(bqBody.slice(0, 20))))) {
+              dupBq = true;
+              break;
+            }
+          }
+          if (!dupBq && ctxBqBodies.length) {
+            for (let b = 0; b < ctxBqBodies.length; b++) {
+              const prevBq = ctxBqBodies[b];
+              if (prevBq === bqBody || prevBq.includes(bqBody) || (bqBody.length >= 20 && prevBq.includes(bqBody.slice(0, 20)))) {
+                dupBq = true;
+                break;
+              }
+            }
+          }
+          if (dupBq) continue;
+        }
+      }
+      p1Idx.push(i);
+      p1Lines.push(rawLines[i]);
+    }
+
+    // Pass 2: cross-turn dedup of duplicate `> `/`❯ ` user prompts + redundant Claude Code raw PTY tool dumps
+    const collectSpan = startIdx => {
+      const firstTr = normLn(p1Lines[startIdx]);
+      const parts = [firstTr.replace(/^[>❯›]\s+/, '').trim()];
+      let endIdx = startIdx + 1;
+      while (endIdx < p1Lines.length) {
+        const nt = normLn(p1Lines[endIdx]);
+        if (!nt || isPromptLn(nt) || isBrailleSpin(nt) || isSplash(nt) || isCompletedTimer(nt) || /^[●○✓✔▸▾▏▎▍▌▋▊]/.test(nt) || /^(?:Thought\s+for\s+\d|Thinking\s+for\s+\d|Worked\s+for\s+\d|\(ctrl\+\w+\s+to\s+)/i.test(nt) || /\s·\s+(?:\d+h\s*)?(?:\d+m\s*)?\d+s\b/.test(nt)) break;
+        parts.push(nt);
+        endIdx++;
+      }
+      return { endIdx, key: parts.join('').replace(/\s+/g, '') };
+    };
+
+    const keptIndices = [];
+    for (let k = 0; k < p1Lines.length; k++) {
+      const tr = normLn(p1Lines[k]);
+      if (isPromptLn(tr)) {
+        const span1 = collectSpan(k);
+        let j = span1.endIdx;
+        let onlyTransient = true;
+        let sawSummarizedTool = false;
+        let steps = 0;
+        while (j < p1Lines.length && steps < 48) {
+          const jt = normLn(p1Lines[j]);
+          if (!jt) { j++; steps++; continue; }
+          if (isPromptLn(jt)) break;
+          if (isSummarizedTool(jt)) { sawSummarizedTool = true; j++; steps++; continue; }
+          if (isBrailleSpin(jt) || isSplash(jt) || isCompletedTimer(jt)) { j++; steps++; continue; }
+          onlyTransient = false;
+          break;
+        }
+        if (onlyTransient && j < p1Lines.length && isPromptLn(normLn(p1Lines[j]))) {
+          const span2 = collectSpan(j);
+          const samePrompt = span1.key && span2.key && (
+            span1.key === span2.key ||
+            (span1.key.length >= 6 && span2.key.startsWith(span1.key)) ||
+            (span2.key.length >= 6 && span1.key.startsWith(span2.key)) ||
+            (span1.key.length >= 12 && span2.key.length >= 12 && span1.key.slice(0, 12) === span2.key.slice(0, 12))
+          );
+          if (samePrompt) {
+            if (!sawSummarizedTool) {
+              // Drop earlier duplicate prompt + stale sandwiched timer/splash, keep clean second prompt (or keep first if second has redundant tool dump right after)
+              for (let p = k; p < span1.endIdx; p++) keptIndices.push(p1Idx[p]);
+              k = skipRedundantToolTail(p1Lines, span2.endIdx, true) - 1;
+              continue;
+            }
+            if (span1.key.length >= 16) {
+              for (let p = k; p < j; p++) {
+                // Don't emit stale previous-turn `✻ Brewed for 37s` sandwiched after new prompt!
+                if (isCompletedTimer(normLn(p1Lines[p]))) continue;
+                keptIndices.push(p1Idx[p]);
+              }
+              k = skipRedundantToolTail(p1Lines, span2.endIdx, true) - 1;
+              continue;
+            }
+          }
+        }
+      }
+      keptIndices.push(p1Idx[k]);
+      if (isSummarizedTool(tr)) {
+        let peek = k + 1;
+        while (peek < p1Lines.length && !normLn(p1Lines[peek])) peek++;
+        if (peek < p1Lines.length && isClaudeRawToolHead(p1Lines, peek, normLn(p1Lines[peek]), false)) {
+          k = skipRedundantToolTail(p1Lines, peek, false) - 1;
+        }
+      }
+    }
+    return { keptIndices, changed: keptIndices.length !== n };
+  }
+
+  function sanitizeTermCrossTurnLines(rawLines, contextPrefixLines) {
+    const { keptIndices, changed } = computeCrossTurnSanitizeKeepMask(rawLines, contextPrefixLines);
+    if (!changed) return rawLines;
+    return keptIndices.map(idx => rawLines[idx]);
+  }
+
   function normalizeTermMainLines(rawLines) {
     // Collapse leading/trailing and consecutive blank lines (>1) up front so DOM child counts
     // stay strictly 1:1 with _renderedLines for fast O(1) incremental tail patching!
+    const sanitized = sanitizeTermCrossTurnLines(rawLines);
     const out = [];
     let blankRun = 0;
-    for (let i = 0; i < rawLines.length; i++) {
-      const ln = rawLines[i];
+    for (let i = 0; i < sanitized.length; i++) {
+      const ln = sanitized[i];
       if (!stripAnsiPlain(ln || '').trim()) {
         blankRun++;
         if (blankRun <= 1 && out.length > 0) out.push('');
@@ -12072,7 +12386,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (!splitFence.open && !inBox && cur.length > 0 && isTermPromptStartLine(raw)) {
         const prevTr = stripAnsiPlain(cur[cur.length - 1] || '').trim();
         let insideTuiBlock = false;
-        if (/^[>❯]\s*(?:\d+[.)]\s|\[[ xX✓✔]\]|[●○])/.test(tr)) {
+        if (/^[>❯›]\s*(?:\d+[.)]\s|\[[ xX✓✔]\]|[●○])/.test(tr)) {
           for (let b = cur.length - 1; b >= Math.max(0, cur.length - 6); b--) {
             const bt = stripAnsiPlain(cur[b] || '').trim();
             if (!bt) continue;
@@ -12511,7 +12825,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   // Exact raw-line -> normalized-main-line mapper: guarantees rawToMainLen[r] ALWAYS equals the exact
   // count of normalized mainLines produced by lines[0 .. r-1], even when blank lines are collapsed or
   // multi-line boot/pasted/write-isolation blocks are stripped!
-  function sanitizeAndNormalizeTermMainWithMap(lines, isRunning, initialBlankRun = 0, prefixMainLen = 0, skipBlankCollapse = false) {
+  function sanitizeAndNormalizeTermMainWithMap(lines, isRunning, initialBlankRun = 0, prefixMainLen = 0, skipBlankCollapse = false, contextPrefixLines = null) {
     const out = [];
     const rawToMainLen = new Array(lines.length + 1);
     const unsafeSplitRaw = new Uint8Array(lines.length + 1);
@@ -12611,7 +12925,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (/^[\u2800-\u28FF\s]{12,}$/.test(tr) && /[\u2801-\u28FF]{8,}/.test(tr)) {
         continue;
       }
-      if (/^›\s*Ask Codex to do anything\s*$/i.test(tr)) {
+      if (/^›\s*Ask Codex to do anything\s*$/i.test(tr) ||
+          /^permissions:\s+(?:yolo|full-auto|auto|read-only|workspace-write|danger-full-access)(?:\s+mode)?$/i.test(tr) ||
+          /queued follow-up inputs|shift\+(?:←|<-)\s+to\s+answer/i.test(tr)) {
         continue;
       }
 
@@ -12642,17 +12958,62 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         continue;
       }
 
-      // 4. Strip stale trailing spinner lines when turn is no longer running
-      if (!isRunning && /^\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]\s*(?:Working|Thinking|Running|Coalescing)\b/i.test(plain)) {
+      // 4. Strip stale trailing spinner lines when turn is no longer running (AGY Braille + Codex `• Working (...)`)
+      if (!isRunning && (
+        /^\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]\s*(?:Working|Thinking|Running|Coalescing)\b/i.test(plain) ||
+        /^\s*[•◦]\s*(?:Working|Thinking|Running|Exploring)\b[^。！？]{0,80}(?:\(\s*(?:\d+h\s*)?(?:\d+m\s*)?\d+s\b|\.{2,}|…)/i.test(plain)
+      )) {
         continue;
       }
       emitLine(s);
     }
     rawToMainLen[lines.length] = prefixMainLen + out.length;
-    if (!skipBlankCollapse) {
-      while (out.length && !stripAnsiPlain(out[out.length - 1] || '').trim()) out.pop();
+    // Apply cross-turn dedup & synthetic-meta / blinking-tool cleanup BEFORE turn-block splitting,
+    // remapping rawToMainLen 1:1 so incremental tail updates stay mathematically aligned!
+    const cross = computeCrossTurnSanitizeKeepMask(out, contextPrefixLines);
+    let finalOut = out;
+    if (cross.changed) {
+      const oldLen = out.length;
+      const oldToNew = new Int32Array(oldLen + 1);
+      const keepSet = new Uint8Array(oldLen);
+      for (let k = 0; k < cross.keptIndices.length; k++) keepSet[cross.keptIndices[k]] = 1;
+      let newPos = 0;
+      const compacted = [];
+      let blankRun2 = initialBlankRun;
+      for (let i = 0; i < oldLen; i++) {
+        oldToNew[i] = newPos;
+        if (!keepSet[i]) continue;
+        const ln = out[i];
+        if (!stripAnsiPlain(ln || '').trim()) {
+          if (!skipBlankCollapse) {
+            blankRun2++;
+            if (blankRun2 <= 1 && (prefixMainLen + compacted.length) > 0) {
+              compacted.push('');
+              newPos++;
+            }
+            continue;
+          }
+        } else {
+          blankRun2 = 0;
+        }
+        compacted.push(ln);
+        newPos++;
+      }
+      oldToNew[oldLen] = newPos;
+      for (let r = 0; r <= lines.length; r++) {
+        const rel = rawToMainLen[r] - prefixMainLen;
+        const clamped = rel < 0 ? 0 : (rel > oldLen ? oldLen : rel);
+        rawToMainLen[r] = prefixMainLen + oldToNew[clamped];
+        if (r < lines.length && rel >= 0 && rel < oldLen && !keepSet[rel]) {
+          unsafeSplitRaw[r] = 1;
+        }
+      }
+      finalOut = compacted;
     }
-    return { lines: out, rawToMainLen, unsafeSplitRaw };
+    if (!skipBlankCollapse) {
+      while (finalOut.length && !stripAnsiPlain(finalOut[finalOut.length - 1] || '').trim()) finalOut.pop();
+    }
+    return { lines: finalOut, rawToMainLen, unsafeSplitRaw };
   }
 
   // O(tail) incremental parser for Focus Terminal streaming updates:
@@ -12661,7 +13022,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const cleanLines = collapseTerminalCRLines(rawLines);
     const dock = parseNativeTermDockFromLines(cleanLines);
     const dockStartRaw = dock.mainLines.length;
-    const mapped = sanitizeAndNormalizeTermMainWithMap(dock.mainLines, isRunning, 0, 0, false);
+    const mapped = sanitizeAndNormalizeTermMainWithMap(dock.mainLines, isRunning, 0, 0, false, null);
     const mainLines = mapped.lines;
     const rawToMainLen = mapped.rawToMainLen;
     const unsafeSplitRaw = mapped.unsafeSplitRaw;
@@ -12726,13 +13087,38 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
       if (cache && Boolean(cache.isRunning) === Boolean(isRunning) && Number.isFinite(keepFrom) && keepFrom >= 16 && keepFrom <= cache.cleanLines.length && cache.dockStartRaw >= 16 && cache.rawToMainLen && cache.rawToMainLen.length > cache.dockStartRaw) {
         let r0 = Math.max(0, Math.min(keepFrom, cache.dockStartRaw, rawLines.length) - 4);
+        // If the trailing delta contains Claude / Codex / AGY PTY cross-turn artifacts,
+        // back up to the preceding top-level prompt (up to 64 lines) so cross-turn dedup always sees the full pair!
+        let needsCrossTurnAnchor = false;
+        for (let k = r0; k < rawLines.length; k++) {
+          const s = String(rawLines[k] || '');
+          if (s.includes('❯') || s.includes('›') || s.includes('▎') || s.includes('⎿') || s.includes('└ ') ||
+              s.includes('[Image:') || s.includes('Base directory for this skill:') ||
+              s.includes('Thinking for ') || s.includes('Thought for ') ||
+              s.includes('● Ran') || s.includes('● Running') || s.includes('● Calling') ||
+              s.includes('● Reading') || s.includes('● Editing') || s.includes('● Searching') ||
+              s.includes('• Ran') || s.includes('• Explored') || s.includes('• Working') || s.includes('◦ ') ||
+              s.includes('<turn_aborted>') || s.includes('<environment_context>') || s.includes('<SYSTEM_MESSAGE>')) {
+            needsCrossTurnAnchor = true;
+            break;
+          }
+        }
+        if (needsCrossTurnAnchor) {
+          const minBack = Math.max(0, r0 - 64);
+          while (r0 > minBack) {
+            r0--;
+            const trBack = stripAnsiPlain(cache.cleanLines[r0] || '').replace(/\u00a0/g, ' ').trim();
+            if (/^[>❯›]\s+\S/.test(trBack)) break;
+          }
+        }
         while (r0 > 0 && (!stripAnsiPlain(cache.cleanLines[r0 - 1] || '').trim() || (cache.unsafeSplitRaw && cache.unsafeSplitRaw[r0]))) r0--;
         const prefixMainLen = Math.min(cache.mainLines.length, cache.rawToMainLen[r0] ?? 0);
         const initBlankRun = (prefixMainLen > 0 && !stripAnsiPlain(cache.mainLines[prefixMainLen - 1] || '').trim()) ? 1 : 0;
+        const contextPrefixLines = cache.mainLines.slice(Math.max(0, prefixMainLen - 40), prefixMainLen);
         const tailClean = collapseTerminalCRLines(rawLines.slice(r0));
         const tailDock = parseNativeTermDockFromLines(tailClean);
         const tailMainRaw = tailDock.mainLines;
-        const tailMapped = sanitizeAndNormalizeTermMainWithMap(tailMainRaw, isRunning, initBlankRun, prefixMainLen, false);
+        const tailMapped = sanitizeAndNormalizeTermMainWithMap(tailMainRaw, isRunning, initBlankRun, prefixMainLen, false, contextPrefixLines);
         const tailNorm = tailMapped.lines;
         const tailMap = tailMapped.rawToMainLen;
         const tailUnsafe = tailMapped.unsafeSplitRaw;

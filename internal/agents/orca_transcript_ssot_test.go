@@ -782,6 +782,186 @@ func TestSplitOrcaScreenFooterStripsPressEscAgainRewindPromptBox(t *testing.T) {
 	}
 }
 
+func TestClaudeCodePromptGlyphDedupToolLogStabilityAndSyntheticImageMetaFilter(t *testing.T) {
+	// 1. JSONL parser must skip Claude Code `isMeta: true` skill injections & synthetic `[Image: original ...]` notes
+	p := newTranscriptIncrementalParser()
+	p.processJSONLine([]byte(`{"type":"user","message":{"role":"user","content":"任务：《评估OONA压测结果及后续优化需求》。请阅读并执行：C:\\Data\\starhelm-prompt.md"}}`))
+	p.processJSONLine([]byte(`{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Read"}]}}`))
+	p.processJSONLine([]byte(`{"type":"user","isMeta":true,"message":{"role":"user","content":"Base directory for this skill: C:\\Users\\Admin\\.claude\\skills\\ego-browser\n\n# ego-browser\nBefore any browser task, run:"}}`))
+	p.processJSONLine([]byte(`{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"ok"},{"type":"text","text":"[Image: original 2936x1328, displayed at 2000x905. Multiply coordinates by 1.47 to map to original image.]"}]}}`))
+	p.processJSONLine([]byte(`{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Bash"}]}}`))
+	p.rebuildFormattedMain()
+	if strings.Contains(p.mainStr, "Multiply coordinates") || strings.Contains(p.mainStr, "Base directory for this skill") {
+		t.Fatalf("synthetic Claude Code meta/skill/image notes must NOT become user prompts:\n%s", p.mainStr)
+	}
+	if !strings.Contains(p.mainStr, "● Called 2 tool(s)") {
+		t.Fatalf("expected consecutive tools merged cleanly across skipped meta notes:\n%s", p.mainStr)
+	}
+
+	// 2. Live Claude Code viewport with `❯` prompt + historical tool blocks (including description-headed
+	//    Bash blocks followed by `⎿`) + `• Doodling…` / `✢ Doodling…` spinner MUST NOT duplicate the prompt
+	//    or dump raw PTY tool logs on top of `● Called 2 tool(s)`, and MUST extract the spinner into dockOnly!
+	live := strings.Join([]string{
+		"❯\u00a0任务：《评估OONA压测结果及后续优化需求》。请阅读并执行：C:\\Data\\starhelm-prompt.md",
+		`  Thought for 1m 4s, searched for 5 patterns, read 10 files · 2 failed`,
+		`● Skill(ego-browser)`,
+		`  ⎿  Loaded skill`,
+		`● Recompute corrected AI and CloudFront request costs`,
+		`  ⎿  $ python -X utf8 -c "r=6.71"`,
+		`● Write(codex-work\round-01.mjs)`,
+		`  ⎿  Wrote 6 lines to codex-work\round-01.mjs`,
+		`      1 const task = await createTaskSpace("oona");`,
+		`• Doodling… (3m 48s · ↓ 11.5k tokens)`,
+		strings.Repeat("─", 80),
+		"❯",
+		strings.Repeat("─", 80),
+		"  Model:\u00a0gemini-4-neon-high\u00a0|\u00a0Ctx:\u00a0156.0k\u00a0|\u00a0⎇\u00a0no\u00a0git",
+		"  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt",
+	}, "\n")
+
+	full, dock, dockSafe, diverged := composePreformattedTranscriptWithLiveDockPartsEx(p.mainStr, live)
+	if diverged {
+		t.Fatalf("expected `❯` prompt to match `>` prompt in mainStr without diverging")
+	}
+	if cnt := strings.Count(full, "评估OONA压测结果及后续优化需求"); cnt != 1 {
+		t.Fatalf("prompt duplicated (%d copies) in composed screen:\n%s", cnt, full)
+	}
+	if strings.Contains(full, "createTaskSpace") || strings.Contains(full, "Thought for 1m 4s") || strings.Contains(full, "Recompute corrected AI") || strings.Contains(full, "Skill(ego-browser)") {
+		t.Fatalf("already-summarized PTY tool block leaked into main body (would flicker on 25ms fast-lane):\n%s", full)
+	}
+	if !strings.Contains(dock, "Doodling…") || !dockSafe {
+		t.Fatalf("expected Claude Code `• Doodling…` spinner extracted cleanly into dockOnly live status, dockSafe=%v dock=%q", dockSafe, dock)
+	}
+
+	// 3. Genuine streaming assistant prose AFTER tool blocks MUST still be preserved!
+	liveWithProse := strings.Join([]string{
+		`❯ 任务：《评估OONA压测结果及后续优化需求》。请阅读并执行：C:\Data\starhelm-prompt.md`,
+		`  Thought for 1m 4s, searched for 5 patterns`,
+		`● Write(codex-work\round-01.mjs)`,
+		`  ⎿  Wrote 6 lines`,
+		`压测结果显示 /feed 接口在 200 QPS 下 P99 耗时达到 1.4s，主要瓶颈在全表扫描。`,
+		`✢ Doodling… (4m 4s · ↓ 11.5k tokens)`,
+		strings.Repeat("─", 80),
+		"❯",
+		strings.Repeat("─", 80),
+	}, "\n")
+	fullProse, _, _, _ := composePreformattedTranscriptWithLiveDockPartsEx(p.mainStr, liveWithProse)
+	if !strings.Contains(fullProse, "P99 耗时达到 1.4s") {
+		t.Fatalf("expected genuine streaming assistant prose preserved after stripping redundant tool blocks:\n%s", fullProse)
+	}
+	if cnt := strings.Count(fullProse, "评估OONA压测结果及后续优化需求"); cnt != 1 {
+		t.Fatalf("prompt duplicated (%d copies) when streaming prose:\n%s", cnt, fullProse)
+	}
+
+	// 4. Claude Code PTY `  ▎ ` blockquote must match JSONL `│ ` blockquote (no duplicate draft reply).
+	mainBq := "│ 统计了一下当前资源用量：注册账号 1.12 万，活跃设备 4.02 万。"
+	liveBq := strings.Join([]string{
+		"  ▎ 统计了一下当前资源用量：注册账号 1.12 万，活跃设备 4.02 万。",
+		"✻ Baked for 15m 57s · done 9:46 PM",
+		strings.Repeat("─", 80),
+		"❯",
+		strings.Repeat("─", 80),
+	}, "\n")
+	fullBq, _, _, _ := composePreformattedTranscriptWithLiveDockPartsEx(mainBq, liveBq)
+	if cnt := strings.Count(fullBq, "统计了一下当前资源用量"); cnt != 1 {
+		t.Fatalf("expected Claude Code `▎` blockquote deduped against JSONL `│` blockquote (got %d):\n%s", cnt, fullBq)
+	}
+
+	// 5. Blinking-bullet-off active tool header (`  连续十秒每秒输出一次测试进度 · 4s`) + `(ctrl+b to run in background)`
+	//    after `● Called 1 tool(s) (Bash)` must NOT leak into main body on alternating 500ms blink frames.
+	mainTurn2 := "> 只读继续测试实时渲染：请先用 Bash 跑一个 10 秒的只读进度统计\n● Called 1 tool(s) (Bash)"
+	liveBlinkOff := strings.Join([]string{
+		"  ▎ 本轮只读测试执行完成，未修改任何文件。",
+		"✻ Brewed for 37s · done 10:27 PM",
+		"❯\u00a0只读继续测试实时渲染：请先用 Bash 跑一个 10 秒的只读进度统计",
+		"  连续十秒每秒输出一次测试进度 · 4s",
+		"  ⎿  $ for i in {1..10}; do sleep 1; done (4s · 3 lines)",
+		"  (ctrl+b to run in background)",
+		strings.Repeat("─", 80),
+		"❯",
+		strings.Repeat("─", 80),
+	}, "\n")
+	fullBlink, _, _, _ := composePreformattedTranscriptWithLiveDockPartsEx(mainTurn2, liveBlinkOff)
+	if strings.Contains(fullBlink, "连续十秒每秒输出一次测试进度") || strings.Contains(fullBlink, "ctrl+b to run in background") {
+		t.Fatalf("blinking-bullet-off tool block leaked into main body:\n%s", fullBlink)
+	}
+	if cnt := strings.Count(fullBlink, "只读继续测试实时渲染"); cnt != 1 {
+		t.Fatalf("turn-2 prompt duplicated (%d copies):\n%s", cnt, fullBlink)
+	}
+}
+
+func TestCodexAndAntigravityTranscriptLiveConsistency(t *testing.T) {
+	// === 1. Codex: local_shell_call tool summary + <turn_aborted>/<environment_context> filtering +
+	//    `› ` prompt dedup + `• Working (12s • esc to interrupt)` dock extraction + `• Ran ...`/`• Explored ...` suppression ===
+	codexJSONL := strings.Join([]string{
+		`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>\n<cwd>D:\\mywork\\StarHelm</cwd>\n</environment_context>"}]}}`,
+		`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<turn_aborted>\nThe user interrupted the previous turn.\n</turn_aborted>"}]}}`,
+		`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"排查 Codex 实时终端是否存在闪烁和重复提示词"}]}}`,
+		`{"type":"response_item","payload":{"type":"local_shell_call","call_id":"c1","action":{"type":"exec","command":["git","status"]}}}`,
+		`{"type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{}"}}`,
+	}, "\n") + "\n"
+	cp := newTranscriptIncrementalParser()
+	cp.feedDeltaBytes(context.Background(), []byte(codexJSONL), true)
+	cp.rebuildFormattedMain()
+	if strings.Contains(cp.mainStr, "<environment_context>") || strings.Contains(cp.mainStr, "<turn_aborted>") {
+		t.Fatalf("Codex injected wrapper leaked into mainStr:\n%s", cp.mainStr)
+	}
+	if !strings.Contains(cp.mainStr, "● Called 2 tool(s)") {
+		t.Fatalf("expected Codex local_shell_call + function_call aggregated into `● Called 2 tool(s)`, got:\n%s", cp.mainStr)
+	}
+
+	codexLive := strings.Join([]string{
+		"›\u00a0排查 Codex 实时终端是否存在闪烁和重复提示词",
+		"• Explored 3 files",
+		"  └ Read ui/app.js",
+		"• Ran git status",
+		"  └ M ui/app.js",
+		"• Working (12s • esc to interrupt)",
+		strings.Repeat("─", 80),
+		"›",
+		strings.Repeat("─", 80),
+	}, "\n")
+	fullCodex, dockCodex, dockSafeCodex, _ := composePreformattedTranscriptWithLiveDockPartsEx(cp.mainStr, codexLive)
+	if cnt := strings.Count(fullCodex, "排查 Codex 实时终端是否存在闪烁和重复提示词"); cnt != 1 {
+		t.Fatalf("Codex prompt duplicated (%d copies):\n%s", cnt, fullCodex)
+	}
+	if strings.Contains(fullCodex, "• Ran git status") || strings.Contains(fullCodex, "• Explored 3 files") {
+		t.Fatalf("Codex redundant PTY tool expansion leaked below Called N tool(s):\n%s", fullCodex)
+	}
+	if !strings.Contains(dockCodex, "Working (12s") || !dockSafeCodex {
+		t.Fatalf("expected Codex `• Working (12s • esc to interrupt)` extracted cleanly into dockOnly, dockSafe=%v dock=%q", dockSafeCodex, dockCodex)
+	}
+
+	// === 2. Antigravity (agy): preamble `<SYSTEM_MESSAGE>` filtering + assistant `> ` blockquote vs `│ ` dedup +
+	//    `● Reading ...` live status dock extraction ===
+	agyJSONL := strings.Join([]string{
+		`{"type":"USER_INPUT","content":"The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\nTask finished.\n</SYSTEM_MESSAGE>"}`,
+		`{"type":"USER_INPUT","content":"<USER_REQUEST>\n检查 Antigravity 终端渲染一致性\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nOS: windows\n</ADDITIONAL_METADATA>"}`,
+		`{"type":"PLANNER_RESPONSE","content":"已完成排查：\n\n> 结论：Antigravity 终端的引用块不应被误判为用户提问。","tool_calls":[{"name":"read_file"}]}`,
+	}, "\n") + "\n"
+	ap := newTranscriptIncrementalParser()
+	ap.feedDeltaBytes(context.Background(), []byte(agyJSONL), true)
+	ap.rebuildFormattedMain()
+	if strings.Contains(ap.mainStr, "SYSTEM_MESSAGE") || strings.Contains(ap.mainStr, "not actually sent by the user") {
+		t.Fatalf("Antigravity SYSTEM_MESSAGE preamble leaked into mainStr:\n%s", ap.mainStr)
+	}
+	agyLive := strings.Join([]string{
+		"> 检查 Antigravity 终端渲染一致性",
+		"> 结论：Antigravity 终端的引用块不应被误判为用户提问。",
+		"● Reading D:\\mywork\\StarHelm\\ui\\app.js",
+		strings.Repeat("─", 80),
+		">",
+		strings.Repeat("─", 80),
+	}, "\n")
+	fullAgy, dockAgy, dockSafeAgy, _ := composePreformattedTranscriptWithLiveDockPartsEx(ap.mainStr, agyLive)
+	if cnt := strings.Count(fullAgy, "Antigravity 终端的引用块不应被误判为用户提问"); cnt != 1 {
+		t.Fatalf("Antigravity assistant `> ` blockquote duplicated against JSONL `│ ` (%d copies):\n%s", cnt, fullAgy)
+	}
+	if !strings.Contains(dockAgy, "Reading D:\\mywork\\StarHelm\\ui\\app.js") || !dockSafeAgy {
+		t.Fatalf("expected AGY `● Reading ...` live status extracted cleanly into dockOnly, dockSafe=%v dock=%q", dockSafeAgy, dockAgy)
+	}
+}
+
 
 
 

@@ -920,6 +920,14 @@ func isCodexInjectedSystemPrompt(msg string) bool {
 		strings.HasPrefix(s, "<INSTRUCTIONS>") ||
 		strings.HasPrefix(s, "# AGENTS.md") ||
 		strings.HasPrefix(s, "<collaboration_mode>") ||
+		strings.HasPrefix(s, "<turn_aborted>") ||
+		strings.HasPrefix(s, "<subagent_notification>") ||
+		strings.HasPrefix(s, "<skills_instructions>") ||
+		strings.HasPrefix(s, "<skill>") ||
+		strings.HasPrefix(s, "<apps_instructions>") ||
+		strings.HasPrefix(s, "<developer_instructions>") ||
+		strings.HasPrefix(s, "<memory_context>") ||
+		strings.HasPrefix(s, "<real_time_context>") ||
 		strings.Contains(s, "<!-- magpie:begin -->") ||
 		strings.Contains(s, "<!-- magpie:end -->")
 }
@@ -1108,7 +1116,8 @@ func (t *localTranscriptTailer) parseAgyLine(line, runID string, out *transcript
 		if txt == "" {
 			txt = strings.TrimSpace(row.Content)
 		}
-		if txt != "" {
+		txt = stripInlineTranscriptSystemTags(txt)
+		if txt != "" && !isTranscriptSystemWrapperOnly(txt) {
 			t.clearBgTasks()
 			out.TurnStarted = true
 			out.TurnDone = false
