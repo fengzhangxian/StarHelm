@@ -853,18 +853,34 @@
                   <button type="button" class="sb-mini-act" id="btnDtUseOrig">原文</button>
                   <button type="button" class="sb-mini-act" id="btnDtUsePolished">AI 润色版</button>
                 </span>
-                <span class="seg-native dt-reply-mode-seg" id="dtReplyModeSeg">
-                  <button type="button" data-dt-body-mode="preview">预览</button>
-                  <button type="button" class="active" data-dt-body-mode="edit">编辑</button>
-                </span>
               </span>
             </label>
             <div id="dtSmartDraftBar" class="dt-smart-bar" style="display:none">
               <span id="dtSmartDraftText" class="dt-smart-bar-text"></span>
               <button type="button" class="sb-mini-act" id="btnDtUseLatestDraft" style="display:none">重取最新</button>
             </div>
-            <div id="dtReplyPreview" class="dt-reply-preview md-prose" title="双击切换到编辑模式" style="display:none"></div>
-            <textarea id="dtReplyText" class="native-ta" style="min-height:140px;line-height:1.65" placeholder="输入草稿要点（支持 Markdown）后点「AI 一键润色」，或直接留空让 AI 根据当前任务结果自动起草...（Ctrl+Enter 发送）"></textarea>
+            <div class="md-editor-shell dt-md-shell" data-dt-editor="dt-reply">
+              <div class="md-toolbar" data-md-scope="dt-reply">
+                <div class="md-tb-grp">
+                  <button class="md-tb-btn" type="button" data-md-act="bold" data-md-scope="dt-reply" title="加粗 (Ctrl+B)">B</button>
+                  <button class="md-tb-btn is-italic" type="button" data-md-act="italic" data-md-scope="dt-reply" title="斜体 (Ctrl+I)">I</button>
+                  <button class="md-tb-btn is-strike" type="button" data-md-act="strike" data-md-scope="dt-reply" title="删除线">S</button>
+                  <span class="md-tb-sep"></span>
+                  <button class="md-tb-btn" type="button" data-md-act="h3" data-md-scope="dt-reply" title="标题">H</button>
+                  <button class="md-tb-btn" type="button" data-md-act="ul" data-md-scope="dt-reply" title="无序列表">• 列表</button>
+                  <button class="md-tb-btn" type="button" data-md-act="ol" data-md-scope="dt-reply" title="有序列表">1. 序号</button>
+                  <button class="md-tb-btn" type="button" data-md-act="quote" data-md-scope="dt-reply" title="引用块">&gt; 引用</button>
+                  <span class="md-tb-sep"></span>
+                  <button class="md-tb-btn is-mono" type="button" data-md-act="code" data-md-scope="dt-reply" title="行内代码">&lt;/&gt;</button>
+                  <button class="md-tb-btn is-mono" type="button" data-md-act="codeblock" data-md-scope="dt-reply" title="代码块">{ }</button>
+                  <button class="md-tb-btn" type="button" data-md-act="link" data-md-scope="dt-reply" title="插入超链接">链接</button>
+                </div>
+                <button class="md-tb-btn" type="button" data-md-mode-toggle="dt-reply" title="切换到 Markdown 源码模式">源码</button>
+              </div>
+              <div id="dtReplyMentionsBar" class="dt-reply-mentions-bar" style="display:none"></div>
+              <div class="md-wysiwyg is-dt-reply md-prose is-empty" id="dtReplyWysiwyg" contenteditable="true" data-placeholder="输入草稿要点（支持 Markdown 所见即所得编辑）后点「AI 一键润色」，或直接留空让 AI 自动起草…（Ctrl+Enter 发送）"></div>
+              <textarea id="dtReplyText" class="native-ta dt-md-src" style="display:none" placeholder="输入草稿要点（支持 Markdown 源码）后点「AI 一键润色」，或直接留空让 AI 根据当前任务结果自动起草...（Ctrl+Enter 发送）"></textarea>
+            </div>
           </div>
 
           <div class="dt-attach-zone" id="dtAttachZone">
@@ -922,7 +938,10 @@
                 <input type="checkbox" id="dtQuoteToggle" checked />
                 <span>引用原消息回复</span>
               </label>
-              <span id="dtQuotePlainHint" class="dt-quote-plain-hint" style="display:none">纯文本发送</span>
+              <div class="dt-quote-top-r">
+                <select id="dtQuoteSelect" class="dt-quote-sel" style="display:none" title="切换要引用的钉钉消息"></select>
+                <span id="dtQuotePlainHint" class="dt-quote-plain-hint" style="display:none">纯文本发送</span>
+              </div>
             </div>
             <div id="dtQuotePreview" class="dt-quote-preview"></div>
           </div>

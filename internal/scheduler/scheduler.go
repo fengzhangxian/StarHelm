@@ -55,10 +55,10 @@ type Scheduler struct {
 	onChange          func(event string, payload any)
 	inlineImageClient *http.Client // optional override for tests; defaults to inlineImageHTTPClient
 
-	dispatchMu            sync.Mutex  // serializes Dispatch / Rework duplicate-check + queue insert
-	promoteMu             sync.Mutex  // serializes PromoteQueue / WithdrawQueued to prevent double-launching a queued card
-	promotePending        atomic.Bool // coalesces concurrent PromoteQueue triggers so AbortTask never deadlocks on promoteMu
-	writebackMu           sync.Mutex     // serializes ReviewAccept remote writebacks against double-click races
+	dispatchMu            sync.Mutex     // serializes Dispatch / Rework duplicate-check + queue insert
+	promoteMu             sync.Mutex     // serializes PromoteQueue / WithdrawQueued to prevent double-launching a queued card
+	promotePending        atomic.Bool    // coalesces concurrent PromoteQueue triggers so AbortTask never deadlocks on promoteMu
+	writebackLocks        [64]sync.Mutex // FNV-32a striped per-task locks so slow remote writeback on Task A never stalls Task B
 	remoteWBWG            sync.WaitGroup // tracks in-flight async UpdateRemoteTask goroutines for clean shutdown flush
 	mediaLocks            [64]sync.Mutex // FNV-32a striped locks for media/blob download deduplication
 	blobHydrateMu         sync.Mutex
@@ -2052,6 +2052,8 @@ func (s *Scheduler) EditTask(ctx context.Context, req domain.TaskEditRequest) (*
 				cur.Status = domain.StatusCancelled
 			} else if isDoneSourceStatus(stKey, cur.SourceStatus) {
 				cur.Status = domain.StatusDone
+			} else if (stKey == "inbox" || stKey == "undone" || cur.SourceStatus == "待派发") && sources.IsPureNativeDingTalk(*cur) {
+				cur.Status = domain.StatusInbox
 			} else if cur.Status == domain.StatusDone || cur.Status == domain.StatusCancelled || cur.Status == domain.StatusFailed {
 				cur.Status = domain.StatusInbox
 			}
@@ -2060,14 +2062,31 @@ func (s *Scheduler) EditTask(ctx context.Context, req domain.TaskEditRequest) (*
 				freezeElapsed(cur, doneAt)
 				cur.Status = prevStatus
 				recordTerminalTransition(cur, domain.StatusDone, doneAt)
+				if cur.SourceStatus != "" && cur.SourceStatus != "已完成" {
+					cur.Phase = "已流转：" + cur.SourceStatus
+				} else {
+					cur.Phase = "已完成"
+				}
 				cur.Pinned = false
+				if cur.Release != nil && cur.Release.Stage == domain.ReleaseStagePendingProd && cur.Release.Blocked {
+					cur.Release.Blocked = false
+					cur.Release.BlockedReason = ""
+					cur.Release.UpdatedAt = doneAt
+				}
+				reconcileReleasePipelineOnTaskIdleLocked(cur, doneAt)
 			} else if cur.Status == domain.StatusCancelled && prevStatus != domain.StatusCancelled {
 				cancelAt := time.Now().UTC()
 				freezeElapsed(cur, cancelAt)
 				cur.Status = prevStatus
 				recordTerminalTransition(cur, domain.StatusCancelled, cancelAt)
+				if cur.SourceStatus != "" && cur.SourceStatus != "已中止" && cur.SourceStatus != "已取消" {
+					cur.Phase = "已流转：" + cur.SourceStatus
+				} else {
+					cur.Phase = "已取消"
+				}
 				cur.CompletedAt = nil
 				cur.Pinned = false
+				reconcileReleasePipelineOnTaskIdleLocked(cur, cancelAt)
 			} else if cur.Status == domain.StatusInbox && prevStatus != domain.StatusInbox {
 				markReleaseBlockedLocked(cur, "任务已重开/退回待派发")
 				cur.QueueOrder = 0
@@ -2145,13 +2164,25 @@ func (s *Scheduler) EditTask(ctx context.Context, req domain.TaskEditRequest) (*
 	}
 	if statusChanged && !updated.Status.OccupiesSlot() {
 		if updated.Status == domain.StatusDone || updated.Status == domain.StatusCancelled || (updated.Status == domain.StatusInbox && preEditSnap.Status != domain.StatusInbox) {
+			s.stopAdoptedWatcher(updated.ID)
 			if updated.Status == domain.StatusInbox {
 				_ = s.store.SaveTaskScreen(ctx, updated.ID, "")
 				_ = s.store.ClearTaskSteps(ctx, updated.ID)
 				_ = s.store.DeleteWritebackKeysForTask(ctx, updated.ID)
 				_ = s.store.ResolveAllCheckpoints(ctx, updated.ID, "任务已退回待派发")
 			}
+			s.releaseTaskLease(ctx, updated.ID)
+			s.publishTaskRunProjection(ctx, *updated, "", "")
 			s.closeDesktopSessionForTask(ctx, preEditSnap)
+			if updated.Status == domain.StatusDone || updated.Status == domain.StatusCancelled {
+				s.DismissSplitJob(updated.ID)
+				s.tryUnblockParentBatchReleases(ctx, updated.ID)
+				go s.notifySplitParentsOnChildDone(context.Background(), updated.ID, updated.ExternalID, updated.SourceStatus)
+				if updated.Status == domain.StatusDone {
+					s.uploadTaskScreenAndStepsAsync(updated.ID)
+					go s.TriggerDependentTasks(withExplicitLocalDepTrigger(context.Background()), updated.ID)
+				}
+			}
 		} else if updated.StationID == domain.StationOrca || updated.StationID == domain.StationT3Code {
 			s.detachActiveSession(ctx, updated.ID)
 		} else {
@@ -2330,6 +2361,9 @@ func (s *Scheduler) EditTask(ctx context.Context, req domain.TaskEditRequest) (*
 		}
 	}
 	if statusChanged {
+		if updated.Status == domain.StatusDone && preEditSnap.Status != domain.StatusDone && !strings.HasPrefix(updated.ID, "auto_tsk_") {
+			s.playSoundForEvent(ctx, "completed")
+		}
 		s.refreshTrayBadge(ctx)
 	}
 	s.emit("state:changed", nil)
@@ -3904,7 +3938,12 @@ func (s *Scheduler) closeTaskWithStatus(ctx context.Context, taskID, note string
 		}
 	}
 	if updated != nil && (updated.Status == domain.StatusDone || updated.Status == domain.StatusCancelled) {
-		_ = s.store.IndexTaskScreenFTS(ctx, updated.ID)
+		indexTaskID := updated.ID
+		go func() {
+			fCtx, fCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer fCancel()
+			_ = s.store.IndexTaskScreenFTS(fCtx, indexTaskID)
+		}()
 		s.DismissSplitJob(updated.ID)
 		s.tryUnblockParentBatchReleases(ctx, updated.ID)
 		go s.notifySplitParentsOnChildDone(context.Background(), updated.ID, updated.ExternalID, updated.SourceStatus)
@@ -4217,8 +4256,9 @@ func (s *Scheduler) finalizeBatchSubtasks(
 // closeDesktopSessionForTask stops any active StarHelm watcher and asynchronously closes
 // the Orca / T3 Code session opened for this task when the task finishes (`StatusDone` / `StatusCancelled`).
 func (s *Scheduler) closeDesktopSessionForTask(ctx context.Context, t domain.Task) {
+	s.stopAdoptedWatcher(t.ID)
 	s.abortActiveSession(ctx, t.ID)
-	s.closeManagedPTY(ctx, t.ID)
+	s.closeManagedPTYAsync(t.ID)
 	s.mu.Lock()
 	s.pruneDesktopTaskMapsLocked(t.ID)
 	s.mu.Unlock()
@@ -4246,7 +4286,6 @@ func (s *Scheduler) closeDesktopSessionForTask(ctx context.Context, t domain.Tas
 		AllowReopen:    false,
 		ExactOnly:      true,
 		BypassCache:    true,
-		UsedHandles:    s.collectOtherOrcaHandles(ctx, t.ID),
 	}
 	closeFn := s.closeDesktopFn
 	if closeFn == nil {
@@ -4257,6 +4296,7 @@ func (s *Scheduler) closeDesktopSessionForTask(ctx context.Context, t domain.Tas
 	go func() {
 		cCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		defer cancel()
+		req.UsedHandles = s.collectOtherOrcaHandles(cCtx, req.TaskID)
 		_ = closeFn(cCtx, stationID, exePath, req)
 	}()
 }
@@ -4364,7 +4404,11 @@ func (s *Scheduler) abortActiveSessionWithPromote(ctx context.Context, taskID st
 	s.mu.Unlock()
 	if scr != "" {
 		_ = s.store.SaveTaskScreen(ctx, taskID, scr)
-		_ = s.store.IndexTaskScreenFTS(ctx, taskID)
+		go func(id string) {
+			fCtx, fCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer fCancel()
+			_ = s.store.IndexTaskScreenFTS(fCtx, id)
+		}(taskID)
 	}
 	_ = s.store.ResolveAllCheckpoints(ctx, taskID, "已中止/关闭")
 	if h != nil {
@@ -7114,9 +7158,11 @@ func (s *Scheduler) acquireShortSyncLease(ctx context.Context, logicalName strin
 		if c == nil {
 			return
 		}
-		rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer rCancel()
-		_ = c.ReleaseLease(rCtx, tok)
+		go func(coord domain.SyncCoordinator, leaseTok *domain.SyncLeaseToken) {
+			rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer rCancel()
+			_ = coord.ReleaseLease(rCtx, leaseTok)
+		}(c, tok)
 	}, true
 }
 
@@ -7436,9 +7482,11 @@ func (s *Scheduler) releaseTaskLease(ctx context.Context, taskID string) {
 		cancel()
 	}
 	if tok != nil && coord != nil && coord.IsEnabled() {
-		rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer rCancel()
-		_ = coord.ReleaseLease(rCtx, tok)
+		go func(c domain.SyncCoordinator, leaseTok *domain.SyncLeaseToken) {
+			rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer rCancel()
+			_ = c.ReleaseLease(rCtx, leaseTok)
+		}(coord, tok)
 	}
 }
 
@@ -12668,10 +12716,21 @@ func (s *Scheduler) ReviewAcceptWithSubtasks(ctx context.Context, taskID string,
 	return s.ReviewAcceptWithSubtaskStatuses(ctx, taskID, writeback, editedNote, targetStatusID, targetStatusName, selectedSubtaskIDs, hasSelection, nil)
 }
 
+func (s *Scheduler) taskWritebackLock(taskID string) *sync.Mutex {
+	var h uint32 = 2166136261
+	for i := 0; i < len(taskID); i++ {
+		h ^= uint32(taskID[i])
+		h *= 16777619
+	}
+	return &s.writebackLocks[h%uint32(len(s.writebackLocks))]
+}
+
 // ReviewAcceptWithSubtaskStatuses accepts a review task with optional per-subtask target status overrides.
 func (s *Scheduler) ReviewAcceptWithSubtaskStatuses(ctx context.Context, taskID string, writeback bool, editedNote, targetStatusID, targetStatusName string, selectedSubtaskIDs []string, hasSelection bool, subtaskStatuses []domain.SubtaskTargetStatus) (string, error) {
-	s.writebackMu.Lock()
-	defer s.writebackMu.Unlock()
+	wbMu := s.taskWritebackLock(taskID)
+	wbMu.Lock()
+	defer wbMu.Unlock()
+	s.stopAdoptedWatcher(taskID)
 
 	subtaskOverrides := subtaskStatusMap(subtaskStatuses)
 	effStatusID := strings.TrimSpace(targetStatusID)

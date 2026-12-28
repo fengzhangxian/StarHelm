@@ -263,7 +263,14 @@
     splitClarifySyncMode: 'ask',
     splitClarifySyncDraft: '',
     splitClarifySyncSending: false,
+    splitClarifySyncSelectedIds: null,
     splitClarifyCollapsed: false,
+    splitClarifyAskPrompt: '',
+    splitClarifyAskTargets: [],
+    splitClarifyAskOpen: false,
+    splitClarifyDismissedOpen: false,
+    _splitClarifyResetArmedTaskId: '',
+    _splitClarifyResetArmTimer: 0,
     splitHandoffSearch: '',
     splitHandoffNote: '',
     splitPendingRemoteRefresh: false,
@@ -2656,7 +2663,7 @@
             projectRuleKey: d.projectRuleKey || '',
             projectRulesDraft: d.projectRulesDraft || '',
             clarification: d.proposal?.clarification || null,
-            hasClarification: Boolean(d.proposal?.clarification),
+            hasClarification: Boolean(d.proposal && 'clarification' in d.proposal),
           },
         }).catch(() => {});
       }, 650);
@@ -2723,7 +2730,7 @@
     let uTotal = 0;
     let uBlk = 0;
     for (const it of items) {
-      if (it && !(it.resolved || String(it.answer || '').trim())) {
+      if (it && !it.ignored && !(it.resolved || String(it.answer || '').trim())) {
         uTotal++;
         if (String(it.severity || '').toLowerCase() === 'blocking') uBlk++;
       }
@@ -2732,6 +2739,8 @@
       if (!j || j.taskId !== tid) return;
       j.clarificationCount = uTotal;
       j.blockingClarificationCount = uBlk;
+      j.draftHeld = Boolean(clar?.draftHeld);
+      j.itemCount = Array.isArray(S.splitItems) ? S.splitItems.length : Number(j.itemCount || 0);
     };
     const snapJobs = C()?.ui?.snap?.splitJobs;
     if (Array.isArray(snapJobs)) snapJobs.forEach(updateJob);
@@ -2740,11 +2749,17 @@
       updateJob(curJob);
       const nextHtml = renderSplitJobBadgeHtml(curJob);
       const hdBadge = document.querySelector('.sm-swb-right-hd-l .sm-swb-badge');
-      if (hdBadge && nextHtml) hdBadge.outerHTML = nextHtml;
+      if (hdBadge) {
+        if (nextHtml) hdBadge.outerHTML = nextHtml;
+        else hdBadge.remove();
+      }
       document.querySelectorAll('.sm-swb-row[data-sm-swb-select]').forEach(el => {
         if (el.dataset.smSwbSelect === tid) {
           const lb = el.querySelector('.sm-swb-badge');
-          if (lb && nextHtml) lb.outerHTML = nextHtml;
+          if (lb) {
+            if (nextHtml) lb.outerHTML = nextHtml;
+            else lb.remove();
+          }
         }
       });
     }
@@ -3090,12 +3105,13 @@
     if (!els.length) return;
     const specs = els.map(el => {
       const isPrompt = el.matches('[data-sm-split-extra-prompt]');
+      const isClarifyAsk = el.matches('[data-sm-clarify-ask-input]');
       const isAcc = el.dataset.smSplitField === 'acceptance';
       const isYxDesc = el.dataset.smSplitField === 'yunxiaoDescription';
       const isInlinePrompt = isPrompt && Boolean(el.closest('.sm-split-composer.is-inline'));
       const isCompactPrompt = isPrompt && Boolean(el.closest('.sm-split-composer.is-compact'));
-      const minH = isPrompt ? (isInlinePrompt ? 32 : (isCompactPrompt ? 44 : 62)) : (isAcc ? 46 : (isYxDesc ? 120 : 76));
-      const maxH = isPrompt ? (isInlinePrompt ? 140 : 220) : (isAcc ? 160 : (isYxDesc ? 360 : 240));
+      const minH = isClarifyAsk ? 52 : (isPrompt ? (isInlinePrompt ? 32 : (isCompactPrompt ? 44 : 62)) : (isAcc ? 46 : (isYxDesc ? 120 : 76)));
+      const maxH = isClarifyAsk ? 140 : (isPrompt ? (isInlinePrompt ? 140 : 220) : (isAcc ? 160 : (isYxDesc ? 360 : 240)));
       return { el, minH, maxH };
     });
     for (const s of specs) s.el.style.height = 'auto';
@@ -3117,7 +3133,7 @@
 
   function autoSizeAllSplitTextareas(root) {
     if (!root) return;
-    root.querySelectorAll('textarea.sm-split-ta, textarea.sm-split-prompt-ta').forEach(autoSizeSplitTextarea);
+    root.querySelectorAll('textarea.sm-split-ta, textarea.sm-split-prompt-ta, textarea.sm-clarify-followup-ta').forEach(autoSizeSplitTextarea);
   }
 
   function renderSplitMembersBodyInnerHtml(members, activeRoleOptions) {
@@ -3441,17 +3457,21 @@
     const activeRoundIdx = (typeof S.splitHistoryIdx === 'number' && S.splitHistoryIdx >= 0 && S.splitHistoryIdx < (S.splitHistory || []).length)
       ? S.splitHistoryIdx
       : ((S.splitHistory || []).length - 1);
-    const turnsBarHtml = hasResults && (S.splitHistory || []).length > 1
+    const turnsBarHtml = (hasResults || Boolean(clarReport)) && (S.splitHistory || []).length > 1
       ? `<div class="sm-split-turns-bar">
           <div class="sm-split-turns-list">
             <span class="sm-split-ctrl-lbl">调整轮次</span>
             ${S.splitHistory.map((h, hIdx) => {
               const isActive = hIdx === activeRoundIdx;
-              const tip = h.prompt ? `第 ${h.round} 轮：${h.prompt}` : `第 ${h.round} 轮：初始拆单`;
-              return `<button type="button" class="sm-split-turn-pill${isActive ? ' active' : ''}" data-sm-split-restore-round="${hIdx}" title="${esc(tip)}"${isJobBusy ? ' disabled' : ''}>第 ${h.round} 轮${h.prompt ? ` · ${esc(h.prompt.length > 12 ? h.prompt.slice(0, 12) + '…' : h.prompt)}` : ''}</button>`;
+              const isPreflightTurn = !Array.isArray(h.items) || h.items.length === 0;
+              const baseLabel = h.prompt
+                ? (h.prompt.length > 12 ? h.prompt.slice(0, 12) + '…' : h.prompt)
+                : (isPreflightTurn ? '需求预审' : '');
+              const tip = h.prompt ? `第 ${h.round} 轮：${h.prompt}` : (isPreflightTurn ? `第 ${h.round} 轮：需求预审` : `第 ${h.round} 轮：初始拆单`);
+              return `<button type="button" class="sm-split-turn-pill${isActive ? ' active' : ''}" data-sm-split-restore-round="${hIdx}" title="${esc(tip)}"${isJobBusy ? ' disabled' : ''}>第 ${h.round} 轮${baseLabel ? ` · ${esc(baseLabel)}` : ''}</button>`;
             }).join('')}
           </div>
-          <button type="button" class="sm-split-role-clear" data-sm-split-clear-results="1" title="清空当前拆解结果（支持撤销）"${isJobBusy ? ' disabled' : ''}>清空结果</button>
+          <button type="button" class="sm-split-role-clear" data-sm-split-clear-results="1" title="放弃当前拆解与预审结果（支持撤销）"${isJobBusy ? ' disabled' : ''}>放弃结果</button>
         </div>`
       : '';
 
@@ -3561,6 +3581,7 @@
           <textarea id="smSplitExtraPrompt" class="native-ta sm-split-prompt-ta" rows="1" data-sm-split-extra-prompt="1" placeholder="输入追问或微调（Ctrl+Enter）…">${esc(S.splitExtraPrompt || '')}</textarea>
           <button type="button" class="btn sm-mini-btn${S.splitRefineChipsOpen ? ' active' : ''}" data-sm-split-toggle-chips="1" title="展开或收起快捷微调指令">快捷 ▾</button>
           <button type="button" class="btn sm-mini-btn${S.splitMembersOpen ? ' active' : ''}" data-sm-split-toggle-members="1" title="配置具体成员负责的模块与职责">${activeMemberProfiles.length ? `<i class="s-dot ok" style="margin-right:3px"></i>` : ''}成员${activeMemberProfiles.length ? `(${activeMemberProfiles.length})` : ''}</button>
+          <button type="button" class="btn sm-mini-btn${S._splitResetArmedTaskId === S.splitTaskId ? ' danger' : ''}" data-sm-split-reset-ai="1" title="放弃当前拆单结果和追问记录，从头重新 AI 拆单">${SM_ICONS.undo}<span>${S._splitResetArmedTaskId === S.splitTaskId ? '再点确认重拆' : '放弃重拆'}</span></button>
           <button type="button" class="btn sm-tpl-enable-btn sm-mini-btn" data-sm-split-regen="ai">${SM_ICONS.spark}<span>${lockedItemCount > 0 ? `追问 (保${lockedItemCount})` : '追问调整'}</span></button>
           <button type="button" class="btn sm-mini-btn" data-sm-split-toggle-cfg="1" title="展开附件、规则、模型、重拆等高级参数">更多 ▾</button>
         </div>
@@ -3571,7 +3592,7 @@
         <div class="sm-split-compact-cfg">
           <span class="sm-muted">拆单配置：${esc(curStationObj?.name || '自动工位')}${S.splitModel ? ` · ${esc(S.splitModel)}` : ''}${lockedSet.size ? ` · 锁定 ${lockedSet.size} 端` : ''}</span>
           <div style="display:flex;align-items:center;gap:8px;flex-shrink:0">
-            ${(S.splitHistory || []).length <= 1 ? `<button type="button" class="sm-split-role-clear" data-sm-split-clear-results="1"${isJobBusy ? ' disabled' : ''}>清空结果</button>` : ''}
+            ${(S.splitHistory || []).length <= 1 ? `<button type="button" class="sm-split-role-clear" data-sm-split-clear-results="1"${isJobBusy ? ' disabled' : ''}>放弃结果</button>` : ''}
             <button type="button" class="sb-mini-act" data-sm-split-toggle-cfg="1">展开参数 ▾</button>
           </div>
         </div>` : `
@@ -3679,7 +3700,9 @@
           </div>
           <div class="sm-split-composer-right">
             <button type="button" class="btn sm-mini-btn" data-sm-split-regen="rule" title="按规则快速拆解"${isJobBusy ? ' disabled' : ''}>${SM_ICONS.zap}<span>规则拆</span></button>
-            ${isReqMode ? `<button type="button" class="btn sm-mini-btn" data-sm-split-analyze-only="1" title="先分析需求完整度与待确认点，不立即生成子单草稿"${isJobBusy ? ' disabled' : ''}><span>需求预审</span></button>` : ''}
+            ${isReqMode ? (isDraftHeld
+              ? `<button type="button" class="btn sm-mini-btn${S._splitClarifyResetArmedTaskId === S.splitTaskId ? ' danger' : ''}" data-sm-clarify-reset="1" title="放弃当前需求预审结果和追问记录，从头重新预审"${isJobBusy ? ' disabled' : ''}>${SM_ICONS.undo}<span>${S._splitClarifyResetArmedTaskId === S.splitTaskId ? '再点确认重审' : '放弃重审'}</span></button>`
+              : `<button type="button" class="btn sm-mini-btn" data-sm-split-analyze-only="1" title="先分析需求完整度与待确认点，不立即生成子单草稿"${isJobBusy ? ' disabled' : ''}><span>需求预审</span></button>`) : ''}
             ${hasResults ? `<button type="button" class="btn sm-mini-btn${S._splitResetArmedTaskId === S.splitTaskId ? ' danger' : ''}" data-sm-split-reset-ai="1" title="放弃当前拆单结果和追问记录，从头重新 AI 拆单"${isJobBusy ? ' disabled' : ''}>${SM_ICONS.undo}<span>${S._splitResetArmedTaskId === S.splitTaskId ? '再点确认重拆' : '放弃重拆'}</span></button>` : ''}
             <button type="button" class="btn ${hasResults ? 'sm-tpl-enable-btn' : 'primary'} sm-mini-btn" data-sm-split-regen="ai"${isJobBusy ? ' disabled' : ''}>${SM_ICONS.spark}<span>${isJobBusy ? (curJob?.status === 'queued' ? '排队中…' : (curJob?.status === 'applying' ? '建单中…' : '拆解中…')) : (hasResults ? (lockedItemCount > 0 ? `追问调整 (保 ${lockedItemCount} 条)` : '追问调整') : '开始 AI 拆单')}</span></button>
           </div>
@@ -4421,8 +4444,14 @@
   function selectSplitWorkbenchTask(taskId, opts = {}) {
     if (!taskId) return;
     S._splitResetArmedTaskId = '';
+    S._splitClarifyResetArmedTaskId = '';
     S.splitClarifySyncOpen = false;
+    S.splitClarifySyncSelectedIds = null;
     S.splitClarifyCollapsed = false;
+    S.splitClarifyAskPrompt = '';
+    S.splitClarifyAskTargets = [];
+    S.splitClarifyAskOpen = false;
+    S.splitClarifyDismissedOpen = false;
     if (S.splitTaskId && S.splitTaskId !== taskId) {
       saveSplitDraftForCurrentTask(false);
     }
@@ -4576,11 +4605,19 @@
     return C()?.ui?.snap?.settings?.splitAmbiguityPolicy === 'clarify_first' ? 'clarify_first' : 'draft_with_warning';
   }
 
-  function buildSplitClarificationMessage(task, clar, mode = 'ask') {
+  function defaultClarifySyncSelectedIds(clar) {
     const items = Array.isArray(clar?.items) ? clar.items : [];
+    const open = items.filter(it => it && !it.ignored && !it.resolved && !String(it.answer || '').trim());
+    const confident = open.filter(it => String(it.confidence || '').toLowerCase() !== 'low');
+    const pick = confident.length ? confident : open;
+    return pick.map(it => it.id).filter(Boolean);
+  }
+
+  function buildSplitClarificationMessage(task, clar, mode = 'ask', selectedIds = null) {
+    const items = (Array.isArray(clar?.items) ? clar.items : []).filter(it => it && !it.ignored);
     const lines = [];
     if (mode === 'confirm') {
-      const resolved = items.filter(it => it && (it.resolved || String(it.answer || '').trim()));
+      const resolved = items.filter(it => it.resolved || String(it.answer || '').trim());
       const pick = resolved.length ? resolved : items;
       lines.push('需求关键口径已确认，同步记录如下，后续按此拆解推进：');
       lines.push('');
@@ -4590,8 +4627,13 @@
       });
       return lines.join('\n');
     }
-    const open = items.filter(it => it && !it.resolved && !String(it.answer || '').trim());
-    const pick = open.length ? open : items;
+    const open = items.filter(it => !it.resolved && !String(it.answer || '').trim());
+    let pick = open.length ? open : items;
+    if (Array.isArray(selectedIds)) {
+      const selSet = new Set(selectedIds);
+      pick = pick.filter(it => selSet.has(it.id));
+    }
+    if (!pick.length) return '';
     lines.push('看了一下这个需求，拆解开工前有几处口径需要先确认下：');
     lines.push('');
     pick.forEach((it, idx) => {
@@ -4609,28 +4651,92 @@
     const clar = prop?.clarification;
     if (!clar) return '';
     const items = Array.isArray(clar.items) ? clar.items : [];
+    const dismissedItems = Array.isArray(clar.dismissedItems) ? clar.dismissedItems : [];
+    const reviewRound = Number(clar.reviewRound || 0);
     const policy = getSplitAmbiguityPolicy();
     const policyLabel = policy === 'clarify_first' ? '策略：先澄清再拆' : '策略：先出草稿+提醒';
     const policyTitle = policy === 'clarify_first'
       ? '当前：遇到阻塞级歧义先停在澄清态（点击切换为先出草稿+提醒）'
       : '当前：遇到阻塞级歧义仍先按默认假设出草稿并提醒（点击切换为先澄清再拆）';
 
-    if (items.length === 0 && !clar.draftHeld) {
-      if (clar.clarity !== 'clear' && !clar.summary) return '';
+    const cov = clar.coverage || null;
+    const coverageHtml = cov
+      ? (() => {
+          const chips = [];
+          chips.push(cov.descTruncated
+            ? `<span class="sm-clarify-cov-chip is-warn" title="需求正文共 ${Number(cov.descCharsTotal || 0)} 字，超出长度部分未纳入">⚠ 正文已截断</span>`
+            : `<span class="sm-clarify-cov-chip">原文完整</span>`);
+          if (Number(cov.commentCount || 0) > 0) {
+            chips.push(`<span class="sm-clarify-cov-chip">${Number(cov.commentCount)} 条评论</span>`);
+          }
+          if (Number(cov.attachmentCount || 0) > 0) {
+            chips.push(`<span class="sm-clarify-cov-chip">${Number(cov.attachmentCount)} 个附件</span>`);
+          }
+          const checkedFiles = Array.isArray(cov.checkedFiles) ? cov.checkedFiles.filter(Boolean) : [];
+          if (cov.codeInspected) {
+            const repos = Array.isArray(cov.inspectedRepos) && cov.inspectedRepos.length ? cov.inspectedRepos.join('、') : '本地仓库';
+            const filesTail = checkedFiles.length ? ` · ${checkedFiles.length} 文件` : '';
+            const filesTip = checkedFiles.length ? `已查文件：${checkedFiles.join(', ')}` : `已查证代码仓库：${repos}`;
+            chips.push(`<span class="sm-clarify-cov-chip is-ok" title="${esc(filesTip)}">✓ 已查代码：${esc(repos + filesTail)}</span>`);
+          } else {
+            chips.push(`<span class="sm-clarify-cov-chip is-warn">未查代码</span>`);
+          }
+          const checkedStrip = checkedFiles.length > 0
+            ? `<div class="sm-clarify-checked-files"><span>核查文件：</span>${checkedFiles.slice(0, 6).map(cf => `<code>${esc(cf)}</code>`).join('')}${checkedFiles.length > 6 ? `<span class="sm-muted"> +${checkedFiles.length - 6}</span>` : ''}</div>`
+            : '';
+          const blindSpots = Array.isArray(cov.blindSpots) ? cov.blindSpots.filter(Boolean) : [];
+          const blindHtml = blindSpots.length > 0
+            ? `<div class="sm-clarify-blindspot">⚠ 查证盲区：${esc(blindSpots.join('；'))}</div>`
+            : '';
+          return `<div class="sm-clarify-coverage"><div class="sm-clarify-cov-chips">${chips.join('')}</div>${checkedStrip}${blindHtml}</div>`;
+        })()
+      : '';
+
+    const dismissedBlockHtml = dismissedItems.length > 0
+      ? `<div class="sm-clarify-dismissed-wrap">
+          <button type="button" class="sm-clarify-dismissed-toggle" data-sm-clarify-toggle-dismissed="1">
+            <span>✓ 已核实消除 ${dismissedItems.length} 项无需澄清</span>
+            <span>${S.splitClarifyDismissedOpen ? '▴' : '▾'}</span>
+          </button>
+          ${S.splitClarifyDismissedOpen ? `
+          <div class="sm-clarify-dismissed-list">
+            ${dismissedItems.map(di => `
+              <div class="sm-clarify-dismissed-row">
+                <div class="sm-clarify-dismissed-q">${esc(di?.question || '')}${di?.round ? `<span class="sm-clarify-dismissed-rnd">第 ${Number(di.round)} 轮</span>` : ''}</div>
+                ${di?.reason ? `<div class="sm-clarify-dismissed-reason">${esc(di.reason)}</div>` : ''}
+              </div>`).join('')}
+          </div>` : ''}
+        </div>`
+      : '';
+
+    if (items.length === 0) {
+      if (!clar.draftHeld && clar.clarity !== 'clear' && !clar.summary && dismissedItems.length === 0) return '';
       return `
-        <div class="sm-clarify-card is-clear">
+        <div class="sm-clarify-card is-clear" data-sm-clarify-card="1">
           <div class="sm-clarify-hd">
             <span class="sm-clarify-pill is-clear">✓ 需求清晰</span>
             <span class="sm-clarify-summary">${esc(clar.summary || '核心范围与验收口径明确，可直接拆解推进。')}</span>
-            <button type="button" class="sm-clarify-policy-btn" data-sm-clarify-toggle-policy="1" title="${esc(policyTitle)}"${isJobBusy ? ' disabled' : ''}>${esc(policyLabel)}</button>
+            <div class="sm-clarify-hd-acts">
+              ${reviewRound > 1 ? `<span class="sm-clarify-meta">第 ${reviewRound} 轮预审</span>` : ''}
+              <button type="button" class="sm-clarify-policy-btn" data-sm-clarify-toggle-policy="1" title="${esc(policyTitle)}"${isJobBusy ? ' disabled' : ''}>${esc(policyLabel)}</button>
+              ${clar.draftHeld ? `<button type="button" class="btn sm-mini-btn${S._splitClarifyResetArmedTaskId === S.splitTaskId ? ' danger' : ''}" data-sm-clarify-reset="1" title="放弃本次预审结果并从头重新预审"${isJobBusy ? ' disabled' : ''}>${S._splitClarifyResetArmedTaskId === S.splitTaskId ? '确认重审' : '放弃重审'}</button>` : ''}
+              ${clar.draftHeld ? `<button type="button" class="btn primary sm-mini-btn" data-sm-clarify-proceed-default="1"${isJobBusy ? ' disabled' : ''}>${SM_ICONS.spark}<span>开始 AI 拆单</span></button>` : ''}
+            </div>
           </div>
+          ${coverageHtml}
+          ${dismissedBlockHtml}
         </div>`;
     }
 
     let unresolvedBlocking = 0;
     let unresolvedAdvisory = 0;
     let resolvedCount = 0;
+    let ignoredCount = 0;
     items.forEach(it => {
+      if (it?.ignored) {
+        ignoredCount++;
+        return;
+      }
       const done = Boolean(it?.resolved || String(it?.answer || '').trim());
       if (done) {
         resolvedCount++;
@@ -4640,12 +4746,15 @@
         unresolvedAdvisory++;
       }
     });
-    const allResolved = items.length > 0 && resolvedCount === items.length;
+    const activeTotal = Math.max(0, items.length - ignoredCount);
+    const allResolved = items.length > 0 && (resolvedCount + ignoredCount) === items.length;
     const toneCls = allResolved ? 'is-clear' : (unresolvedBlocking > 0 || clar.draftHeld ? 'is-blocking' : 'is-advisory');
     const pillText = allResolved
-      ? '✓ 已全部确认'
+      ? (activeTotal === 0 ? '✓ 已全部忽略' : '✓ 已全部确认')
       : (unresolvedBlocking > 0 ? `需先澄清 · ${unresolvedBlocking} 项阻塞` : `局部待补 · ${unresolvedAdvisory} 项建议`);
-    const countMeta = items.length > 0 ? `已确认 ${resolvedCount}/${items.length}` : '预审完成';
+    const roundMeta = reviewRound > 1 ? ` · 第 ${reviewRound} 轮` : '';
+    const ignMeta = ignoredCount > 0 ? ` · 已忽略 ${ignoredCount}` : '';
+    const countMeta = (activeTotal > 0 ? `已确认 ${resolvedCount}/${activeTotal}` : '预审完成') + ignMeta + roundMeta;
     const syncedChannels = Array.isArray(clar.lastSyncedTo)
       ? clar.lastSyncedTo.map(ch => (String(ch).toLowerCase() === 'dingtalk' ? '钉钉' : '云效')).filter(Boolean)
       : (typeof clar.lastSyncedTo === 'string' && clar.lastSyncedTo.trim()
@@ -4674,6 +4783,11 @@
     const syncOpen = Boolean(S.splitClarifySyncOpen);
     const syncTarget = S.splitClarifySyncTarget === 'dingtalk' && canSyncDingTalk ? 'dingtalk' : (canSyncYunxiao ? 'yunxiao' : 'dingtalk');
     const syncMode = S.splitClarifySyncMode === 'confirm' ? 'confirm' : 'ask';
+    const askTargets = Array.isArray(S.splitClarifyAskTargets)
+      ? S.splitClarifyAskTargets.filter(idx => Number.isInteger(idx) && idx >= 0 && idx < items.length)
+      : [];
+    const askTargetSet = new Set(askTargets);
+    const showFollowUpBox = !allResolved && (Boolean(clar.draftHeld) || Boolean(S.splitClarifyAskOpen) || askTargets.length > 0);
 
     return `
       <div class="sm-clarify-card ${toneCls}${clar.draftHeld ? ' is-held' : ''}" data-sm-clarify-card="1">
@@ -4682,30 +4796,52 @@
           <span class="sm-clarify-meta" data-sm-clarify-meta="1">${esc(countMeta + syncedLabel)}</span>
           <div class="sm-clarify-hd-acts">
             <button type="button" class="sm-clarify-policy-btn" data-sm-clarify-toggle-policy="1" title="${esc(policyTitle)}"${isJobBusy ? ' disabled' : ''}>${esc(policyLabel)}</button>
+            ${clar.draftHeld ? `<button type="button" class="sm-clarify-policy-btn${S._splitClarifyResetArmedTaskId === S.splitTaskId ? ' is-danger' : ''}" data-sm-clarify-reset="1" title="放弃当前需求预审结果与追问记录，从头重新预审"${isJobBusy ? ' disabled' : ''}>${S._splitClarifyResetArmedTaskId === S.splitTaskId ? '再点确认重审' : '放弃重审'}</button>` : ''}
             <button type="button" class="sb-mini-act" data-sm-clarify-collapse="1">${S.splitClarifyCollapsed ? '展开 ▾' : '收起 ▴'}</button>
           </div>
         </div>
         ${clar.summary ? `<div class="sm-clarify-summary-row">${esc(clar.summary)}</div>` : ''}
         ${!S.splitClarifyCollapsed ? `
+        ${coverageHtml}
         ${items.length > 0 ? `
         <div class="sm-clarify-list">
           ${items.map((it, idx) => {
+            if (it?.ignored) {
+              return `
+              <div class="sm-clarify-item is-ignored" data-sm-clarify-row="${idx}">
+                <div class="sm-clarify-item-top">
+                  <span class="sm-clarify-sev is-ignored">已忽略</span>
+                  <span class="sm-clarify-q">${esc(it?.question || '')}</span>
+                  <button type="button" class="sb-mini-act" data-sm-clarify-ignore="${idx}" title="恢复为待澄清项"${isJobBusy ? ' disabled' : ''}>恢复</button>
+                </div>
+              </div>`;
+            }
             const isBlocking = String(it?.severity || '').toLowerCase() === 'blocking';
             const isDone = Boolean(it?.resolved || String(it?.answer || '').trim());
+            const isTargeted = askTargetSet.has(idx);
+            const conf = String(it?.confidence || '').toLowerCase();
+            const confBadgeHtml = conf === 'high'
+              ? `<span class="sm-clarify-conf is-high" title="已对照原文/代码核实确有缺口">已核实</span>`
+              : (conf === 'low'
+                ? `<span class="sm-clarify-conf is-low" title="存在外链/未查代码等盲区，发前请先自核">待自核</span>`
+                : '');
             const syncedList = Array.isArray(it?.syncedTo) ? it.syncedTo : [];
             const defAssump = String(it?.defaultAssumption || '').trim();
+            const evTxt = String(it?.evidence || '').trim();
             return `
-            <div class="sm-clarify-item${isBlocking ? ' is-blocking' : ' is-advisory'}${isDone ? ' is-resolved' : ''}" data-sm-clarify-row="${idx}">
+            <div class="sm-clarify-item${isBlocking ? ' is-blocking' : ' is-advisory'}${isDone ? ' is-resolved' : ''}${isTargeted ? ' is-targeted' : ''}" data-sm-clarify-row="${idx}">
               <div class="sm-clarify-item-top">
                 <label class="sm-clarify-chk" title="${isDone ? '取消确认状态' : '标记为已确认'}">
                   <input type="checkbox" data-sm-clarify-toggle="${idx}"${isDone ? ' checked' : ''}${isJobBusy ? ' disabled' : ''} />
                 </label>
                 <span class="sm-clarify-sev ${isBlocking ? 'is-blocking' : 'is-advisory'}">${isBlocking ? '需确认' : '建议确认'}</span>
+                ${confBadgeHtml}
                 <span class="sm-clarify-q">${esc(it?.question || '')}</span>
                 ${it?.suggestedOwner ? `<span class="sm-clarify-owner">${esc(it.suggestedOwner)}</span>` : ''}
                 ${syncedList.includes('yunxiao') ? `<span class="sm-clarify-synced">已同步云效</span>` : ''}
                 ${syncedList.includes('dingtalk') ? `<span class="sm-clarify-synced">已同步钉钉</span>` : ''}
               </div>
+              ${evTxt ? `<div class="sm-clarify-evidence"><b>依据：</b>${mdInline(evTxt, S.splitTaskId, { plain: true })}</div>` : ''}
               ${(it?.impact || defAssump) ? `
               <div class="sm-clarify-item-meta">
                 ${it?.impact ? `<span><b>影响：</b>${esc(it.impact)}</span>` : ''}
@@ -4713,13 +4849,32 @@
               </div>` : ''}
               <div class="sm-clarify-ans-row">
                 <input type="text" class="native-input sm-clarify-ans-inp" data-sm-clarify-ans="${idx}" value="${esc(it?.answer || '')}" placeholder="输入已确认结论或补充说明…"${isJobBusy ? ' disabled' : ''} />
+                ${!isDone ? `<button type="button" class="btn sm-mini-btn sm-clarify-ask-btn${isTargeted ? ' active' : ''}" data-sm-clarify-ask-item="${idx}" title="追问 AI 重新核实该条，确认无需澄清则自动消除"${isJobBusy ? ' disabled' : ''}>追问</button>` : ''}
                 ${defAssump ? `<button type="button" class="btn sm-mini-btn sm-clarify-adopt-btn" data-sm-clarify-adopt="${idx}" title="直接采纳默认假设作为确认结论"${isJobBusy ? ' disabled' : ''}>采用默认</button>` : ''}
+                ${!isDone ? `<button type="button" class="btn sm-mini-btn sm-clarify-ignore-btn" data-sm-clarify-ignore="${idx}" title="认为误判或无需确认，忽略此条且不外发"${isJobBusy ? ' disabled' : ''}>忽略</button>` : ''}
               </div>
             </div>`;
           }).join('')}
         </div>` : ''}
+        ${dismissedBlockHtml}
+        ${showFollowUpBox ? `
+        <div class="sm-clarify-followup-box" data-sm-clarify-followup-box="1">
+          ${askTargets.length > 0 ? `
+          <div class="sm-clarify-followup-targets">
+            ${askTargets.map(ti => {
+              const qTxt = String(items[ti]?.question || '').trim();
+              const shortQ = qTxt.length > 26 ? qTxt.slice(0, 26) + '…' : qTxt;
+              return `<span class="sm-clarify-target-chip">针对 #${ti + 1}：${esc(shortQ)}<button type="button" data-sm-clarify-rm-target="${ti}" title="移除">×</button></span>`;
+            }).join('')}
+          </div>` : ''}
+          <div class="sm-clarify-followup-row">
+            <textarea id="smClarifyAskInput" class="native-ta sm-clarify-followup-ta" rows="2" data-sm-clarify-ask-input="1" placeholder="追问 AI 重新核实待澄清项（如：某条已有现成实现/口径已明确，核实后自动消除 · Ctrl+Enter）"${isJobBusy ? ' disabled' : ''}>${esc(S.splitClarifyAskPrompt || '')}</textarea>
+            <button type="button" class="btn sm-tpl-enable-btn sm-mini-btn" data-sm-clarify-followup-run="1"${isJobBusy ? ' disabled' : ''}>${SM_ICONS.spark}<span>追问复核</span></button>
+          </div>
+        </div>` : ''}
         <div class="sm-clarify-actions">
           <div class="sm-clarify-actions-l">
+            ${!clar.draftHeld && !allResolved ? `<button type="button" class="btn sm-mini-btn${showFollowUpBox ? ' active' : ''}" data-sm-clarify-toggle-ask="1"${isJobBusy ? ' disabled' : ''}>追问复核</button>` : ''}
             ${canSyncYunxiao ? `<button type="button" class="btn sm-mini-btn${syncOpen && syncTarget === 'yunxiao' ? ' active' : ''}" data-sm-clarify-open-sync="yunxiao"${isJobBusy ? ' disabled' : ''}>同步到云效</button>` : ''}
             ${canSyncDingTalk ? `<button type="button" class="btn sm-mini-btn${syncOpen && syncTarget === 'dingtalk' ? ' active' : ''}" data-sm-clarify-open-sync="dingtalk"${isJobBusy ? ' disabled' : ''}>发到钉钉</button>` : ''}
             <button type="button" class="btn sm-mini-btn" data-sm-clarify-copy="1"${isJobBusy ? ' disabled' : ''}>复制清单</button>
@@ -4740,6 +4895,21 @@
               ${mentionCandidates.map(nm => `<button type="button" class="sm-clarify-mention-chip" data-sm-clarify-mention="${esc(nm)}">@${esc(nm)}</button>`).join('')}
             </div>
           </div>
+          ${syncMode === 'ask' ? (() => {
+            const pickable = items.filter(it => it && !it.ignored && !it.resolved && !String(it.answer || '').trim());
+            if (!pickable.length) return '';
+            const selSet = new Set(Array.isArray(S.splitClarifySyncSelectedIds) ? S.splitClarifySyncSelectedIds : defaultClarifySyncSelectedIds(clar));
+            return `<div class="sm-clarify-sync-picks">
+              <span class="sm-muted">外发条目：</span>
+              ${pickable.map((it, pIdx) => {
+                const checked = selSet.has(it.id);
+                const qShort = String(it.question || '').trim();
+                const lbl = qShort.length > 20 ? qShort.slice(0, 20) + '…' : qShort;
+                const lowTag = String(it.confidence || '').toLowerCase() === 'low' ? ' · 待自核' : '';
+                return `<button type="button" class="sm-clarify-sync-pick${checked ? ' active' : ''}" data-sm-clarify-sync-pick="${esc(it.id)}" title="${esc(qShort)}">${checked ? '☑' : '☐'} #${pIdx + 1} ${esc(lbl + lowTag)}</button>`;
+              }).join('')}
+            </div>`;
+          })() : ''}
           <textarea class="native-ta sm-clarify-sync-ta" rows="4" data-sm-clarify-sync-draft="1">${esc(S.splitClarifySyncDraft || '')}</textarea>
           <div class="sm-clarify-sync-foot">
             <span class="sm-muted">${syncTarget === 'dingtalk' ? '将直接发送到当前钉钉会话' : '将发布为原云效工作项评论'}</span>
@@ -4772,9 +4942,12 @@
       }
       if (j.draftHeld) {
         const cnt = Number(j.blockingClarificationCount || j.clarificationCount || 0);
-        return `<span class="sm-swb-badge is-warn">⚠ 待澄清${cnt > 0 ? ` · ${cnt} 项` : ''}</span>`;
+        return cnt > 0
+          ? `<span class="sm-swb-badge is-warn">⚠ 待澄清 · ${cnt} 项</span>`
+          : `<span class="sm-swb-badge is-ready">✓ 预审清晰</span>`;
       }
       const clarCnt = Number(j.clarificationCount || 0);
+      if (Number(j.itemCount || 0) === 0 && clarCnt === 0) return '';
       return `<span class="sm-swb-badge is-ready">✦ 待审 · ${Number(j.itemCount || 0)} 条${clarCnt > 0 ? ` · ${clarCnt} 待澄清` : ''}</span>`;
     }
     if (st === 'failed') {
@@ -5441,8 +5614,23 @@
       grp.items.sort((a, b) => {
         const pinDiff = (b.task?.pinned ? 1 : 0) - (a.task?.pinned ? 1 : 0);
         if (pinDiff !== 0) return pinDiff;
-        const ua = Date.parse(a.job?.updatedAt || a.task?.updatedAt || a.task?.createdAt || '') || 0;
-        const ub = Date.parse(b.job?.updatedAt || b.task?.updatedAt || b.task?.createdAt || '') || 0;
+        let ua = 0;
+        let ub = 0;
+        if (tab === 'queue') {
+          if (grp.key === 'queue:running') {
+            // Active queue items keep stable start order instead of jumping on streaming progress ticks.
+            ua = Date.parse(a.job?.startedAt || a.job?.createdAt || '') || 0;
+            ub = Date.parse(b.job?.startedAt || b.job?.createdAt || '') || 0;
+          } else {
+            ua = Date.parse(a.job?.finishedAt || a.job?.createdAt || '') || 0;
+            ub = Date.parse(b.job?.finishedAt || b.job?.createdAt || '') || 0;
+          }
+        } else {
+          // Keep unsplit/done workbench lists anchored to task timestamps so running split jobs
+          // or editing drafts never cause rows to leapfrog each other while browsing.
+          ua = Date.parse(a.task?.updatedAt || a.task?.endedAt || a.task?.completedAt || a.task?.createdAt || '') || 0;
+          ub = Date.parse(b.task?.updatedAt || b.task?.endedAt || b.task?.completedAt || b.task?.createdAt || '') || 0;
+        }
         if (ua !== ub) return ub - ua;
         return String(b.id || '').localeCompare(String(a.id || ''));
       });
@@ -5981,6 +6169,7 @@
             items: S.splitProposal.items,
             rationale: S.splitProposal.rationale,
             warnings: S.splitProposal.warnings,
+            clarification: S.splitProposal.clarification,
             engine: S.splitProposal.engine,
             codeInspected: S.splitProposal.codeInspected,
             inspectedRepos: S.splitProposal.inspectedRepos,
@@ -6052,16 +6241,61 @@
     }
   }
 
+  async function runClarificationFollowUp() {
+    if (!S.splitTaskId) return;
+    const rawPrompt = String(S.splitClarifyAskPrompt || '').trim();
+    const items = Array.isArray(S.splitProposal?.clarification?.items) ? S.splitProposal.clarification.items : [];
+    const targets = Array.isArray(S.splitClarifyAskTargets)
+      ? S.splitClarifyAskTargets.filter(idx => Number.isInteger(idx) && idx >= 0 && idx < items.length)
+      : [];
+    if (!rawPrompt && targets.length === 0) {
+      toast('请输入追问或纠偏内容，或先点击某条待澄清项的「追问」', 'warn');
+      setTimeout(() => $('#smClarifyAskInput')?.focus(), 20);
+      return;
+    }
+    const parts = [];
+    if (targets.length > 0) {
+      parts.push('重点复核以下待澄清项，确认是否误判或无需澄清（无需澄清请直接从 items 消除并写明理由）：');
+      targets.forEach(idx => {
+        const q = String(items[idx]?.question || '').trim();
+        if (q) parts.push(`- #${idx + 1}: ${q}`);
+      });
+    }
+    if (rawPrompt) {
+      parts.push(rawPrompt);
+    } else {
+      parts.push('请结合原需求、评论与现有代码重新核实上述待澄清项，如已有明确口径或现成实现请直接消除。');
+    }
+    const composedPrompt = parts.join('\n');
+    S.splitClarifyAskPrompt = '';
+    S.splitClarifyAskTargets = [];
+    await fetchSplitProposal(S.splitTaskId, true, S.splitMode || 'requirement', {
+      analyzeOnly: true,
+      clarifyFollowUp: true,
+      preserveDraftItems: S.splitItems.length > 0,
+      extraPromptOverride: composedPrompt,
+      clarifications: items,
+    });
+  }
+
   async function fetchSplitProposal(taskId, useAi, mode, opts = {}) {
     if (!(S._splitStartingIds instanceof Set)) S._splitStartingIds = new Set();
     if (S._splitStartingIds.has(taskId)) return;
     const freshReset = Boolean(opts.freshReset);
     const analyzeOnly = Boolean(opts.analyzeOnly);
+    const clarifyFollowUp = Boolean(opts.clarifyFollowUp);
+    const preserveDraftItems = Boolean(opts.preserveDraftItems);
     const ignoreAmbiguityBlock = Boolean(opts.ignoreAmbiguityBlock);
     const clarifications = Array.isArray(opts.clarifications)
       ? opts.clarifications
       : (!freshReset && Array.isArray(S.splitProposal?.clarification?.items) ? S.splitProposal.clarification.items : []);
     S.splitClarifySyncOpen = false;
+    if (freshReset) {
+      S.splitClarifyAskPrompt = '';
+      S.splitClarifyAskTargets = [];
+      S.splitClarifyAskOpen = false;
+      S.splitClarifyDismissedOpen = false;
+    }
     const task = getTaskById(taskId);
     const hasRepos = collectSplitRepoCandidates(task).length > 0;
     if (useAi && S.splitInspectCode && hasRepos) {
@@ -6084,14 +6318,28 @@
       const effectiveInspectCode = Boolean(S.splitInspectCode && hasRepos);
       const effectiveInspectMode = effectiveInspectCode ? (S.splitCodeInspectMode || 'auto') : '';
       const filePaths = (S.splitFiles || []).map(f => f.storedPath).filter(Boolean);
-      const usedPrompt = String(S.splitExtraPrompt || '').trim();
+      const usedPrompt = typeof opts.extraPromptOverride === 'string'
+        ? String(opts.extraPromptOverride).trim()
+        : String(S.splitExtraPrompt || '').trim();
       const revisionHistory = (!freshReset && Array.isArray(S.splitHistory))
-        ? S.splitHistory.slice(-6).map(h => ({
-            round: h.round,
-            prompt: h.prompt || '',
-            rationale: h.proposal?.rationale || '',
-            itemSummaries: (h.items || []).slice(0, 6).map(it => `[${it.roleLabel || splitRoleMeta(it.role).label}] ${it.title || ''}`),
-          }))
+        ? S.splitHistory.slice(-6).map(h => {
+            let itemSummaries = (h.items || []).slice(0, 6).map(it => `[${it.roleLabel || splitRoleMeta(it.role).label}] ${it.title || ''}`);
+            let rationale = h.proposal?.rationale || '';
+            if (!itemSummaries.length && h.proposal?.clarification) {
+              const hc = h.proposal.clarification;
+              if (!rationale) rationale = hc.summary || '';
+              itemSummaries = [
+                ...(hc.items || []).slice(0, 6).map(ci => `[待澄清/${ci.severity || 'advisory'}] ${ci.question || ''}`),
+                ...(hc.dismissedItems || []).slice(0, 4).map(di => `[已消除] ${di.question || ''}`),
+              ];
+            }
+            return {
+              round: h.round,
+              prompt: h.prompt || '',
+              rationale,
+              itemSummaries,
+            };
+          })
         : [];
       const cleanDraftItems = (!freshReset && S.splitItems.length)
         ? S.splitItems.map(({ _yxPreviewOpen, _yxPreviewTab, _yxExtraOpen, _descMode, _accMode, ...rest }) => rest)
@@ -6131,6 +6379,8 @@
         mergedTaskIds: Array.isArray(S.splitMergedTaskIds) ? S.splitMergedTaskIds.filter(id => id && id !== taskId) : [],
         mergedTaskIdsExplicit: true,
         analyzeOnly,
+        clarifyFollowUp,
+        preserveDraftItems,
         ignoreAmbiguityBlock,
         clarifications,
       });
@@ -7713,12 +7963,16 @@
     closeModal($('#dispatchModal'));
     await core.openDingTalkReplyModal(
       taskId,
-      draftText ? { initialDraft: draftText, lockDraft: true, bodyMode: 'edit' } : {},
+      draftText ? { initialDraft: draftText, lockDraft: true } : {},
     );
-    const ta = $('#dtReplyText');
-    if (ta && draftText && core.ui?.dtReplyTaskId === taskId) {
-      ta.focus();
-      try { ta.setSelectionRange(ta.value.length, ta.value.length); } catch {}
+    if (draftText && core.ui?.dtReplyTaskId === taskId) {
+      const ed = core.ui?.dtReplySourceMode ? $('#dtReplyText') : $('#dtReplyWysiwyg');
+      if (ed) {
+        ed.focus();
+        if (ed.tagName === 'TEXTAREA') {
+          try { ed.setSelectionRange(ed.value.length, ed.value.length); } catch {}
+        }
+      }
     }
   }
 
@@ -9165,6 +9419,10 @@
       S.splitHistory = [];
       S.splitHistoryIdx = -1;
       S.splitClarifySyncOpen = false;
+      S.splitClarifyAskPrompt = '';
+      S.splitClarifyAskTargets = [];
+      S.splitClarifyAskOpen = false;
+      S.splitClarifyDismissedOpen = false;
       if (S.splitProposal) {
         S.splitProposal = {
           ...S.splitProposal,
@@ -9176,9 +9434,13 @@
           inspectedRepos: [],
         };
       }
+      syncSplitClarificationJobBadge();
       saveSplitDraftForCurrentTask(true);
       renderTaskSplitModal();
-      toast('已清空当前拆解结果', {
+      if (C()?.ui?.activePanel === 'split') {
+        renderSplitWorkbenchPanel($('#mainStage'), { panes: 'left' });
+      }
+      toast('已放弃当前拆解与预审结果', {
         undoLabel: '撤销',
         onUndo: () => {
           if (S.splitTaskId !== undoTaskId) return;
@@ -9186,10 +9448,33 @@
           S.splitHistory = undoHistory;
           S.splitHistoryIdx = undoHistoryIdx;
           if (undoProp) S.splitProposal = undoProp;
+          syncSplitClarificationJobBadge();
           saveSplitDraftForCurrentTask(true);
           renderTaskSplitModal();
+          if (C()?.ui?.activePanel === 'split') {
+            renderSplitWorkbenchPanel($('#mainStage'), { panes: 'left' });
+          }
         },
       });
+      return;
+    }
+    if (target.closest('[data-sm-clarify-reset]') && S.splitTaskId) {
+      const hasClarContent = Boolean(S.splitProposal?.clarification && ((S.splitProposal.clarification.items || []).length > 0 || (S.splitProposal.clarification.dismissedItems || []).length > 0));
+      if (hasClarContent && S._splitClarifyResetArmedTaskId !== S.splitTaskId) {
+        S._splitClarifyResetArmedTaskId = S.splitTaskId;
+        clearTimeout(S._splitClarifyResetArmTimer);
+        S._splitClarifyResetArmTimer = setTimeout(() => {
+          if (S._splitClarifyResetArmedTaskId) {
+            S._splitClarifyResetArmedTaskId = '';
+            renderTaskSplitModal();
+          }
+        }, 3800);
+        renderTaskSplitModal();
+        return;
+      }
+      S._splitClarifyResetArmedTaskId = '';
+      clearTimeout(S._splitClarifyResetArmTimer);
+      await fetchSplitProposal(S.splitTaskId, true, S.splitMode || '', { analyzeOnly: true, freshReset: true });
       return;
     }
     if (target.closest('[data-sm-split-reset-ai]') && S.splitTaskId) {
@@ -9211,7 +9496,48 @@
       return;
     }
     if (target.closest('[data-sm-split-analyze-only]') && S.splitTaskId) {
-      await fetchSplitProposal(S.splitTaskId, true, S.splitMode || '', { analyzeOnly: true });
+      const existingClarItems = Array.isArray(S.splitProposal?.clarification?.items) ? S.splitProposal.clarification.items : [];
+      const hasExtra = String(S.splitExtraPrompt || '').trim().length > 0;
+      await fetchSplitProposal(S.splitTaskId, true, S.splitMode || '', {
+        analyzeOnly: true,
+        clarifyFollowUp: existingClarItems.length > 0 && hasExtra,
+        preserveDraftItems: S.splitItems.length > 0,
+      });
+      return;
+    }
+    if (target.closest('[data-sm-clarify-toggle-dismissed]')) {
+      S.splitClarifyDismissedOpen = !S.splitClarifyDismissedOpen;
+      renderTaskSplitModal();
+      return;
+    }
+    if (target.closest('[data-sm-clarify-toggle-ask]')) {
+      S.splitClarifyAskOpen = !S.splitClarifyAskOpen;
+      renderTaskSplitModal();
+      if (S.splitClarifyAskOpen) setTimeout(() => $('#smClarifyAskInput')?.focus(), 20);
+      return;
+    }
+    const askItemBtn = target.closest('[data-sm-clarify-ask-item]');
+    if (askItemBtn) {
+      const idx = Number(askItemBtn.dataset.smClarifyAskItem);
+      const curTargets = Array.isArray(S.splitClarifyAskTargets) ? [...S.splitClarifyAskTargets] : [];
+      const pos = curTargets.indexOf(idx);
+      if (pos >= 0) curTargets.splice(pos, 1);
+      else curTargets.push(idx);
+      S.splitClarifyAskTargets = curTargets.sort((a, b) => a - b);
+      S.splitClarifyAskOpen = true;
+      renderTaskSplitModal();
+      setTimeout(() => $('#smClarifyAskInput')?.focus(), 20);
+      return;
+    }
+    const rmTargetBtn = target.closest('[data-sm-clarify-rm-target]');
+    if (rmTargetBtn) {
+      const idx = Number(rmTargetBtn.dataset.smClarifyRmTarget);
+      S.splitClarifyAskTargets = (Array.isArray(S.splitClarifyAskTargets) ? S.splitClarifyAskTargets : []).filter(x => x !== idx);
+      renderTaskSplitModal();
+      return;
+    }
+    if (target.closest('[data-sm-clarify-followup-run]') && S.splitTaskId) {
+      await runClarificationFollowUp();
       return;
     }
     if (target.closest('[data-sm-clarify-toggle-policy]')) {
@@ -9235,6 +9561,25 @@
       renderTaskSplitModal();
       return;
     }
+    const ignoreClarBtn = target.closest('[data-sm-clarify-ignore]');
+    if (ignoreClarBtn) {
+      const idx = Number(ignoreClarBtn.dataset.smClarifyIgnore);
+      const clar = S.splitProposal?.clarification;
+      const items = clar?.items;
+      if (Array.isArray(items) && items[idx]) {
+        items[idx].ignored = !items[idx].ignored;
+        if (items[idx].ignored) {
+          S.splitClarifyAskTargets = (Array.isArray(S.splitClarifyAskTargets) ? S.splitClarifyAskTargets : []).filter(x => x !== idx);
+          if (Array.isArray(S.splitClarifySyncSelectedIds)) {
+            S.splitClarifySyncSelectedIds = S.splitClarifySyncSelectedIds.filter(id => id !== items[idx].id);
+          }
+        }
+        syncSplitClarificationJobBadge();
+        saveSplitDraftForCurrentTask(true);
+        renderTaskSplitModal();
+      }
+      return;
+    }
     const adoptClarBtn = target.closest('[data-sm-clarify-adopt]');
     if (adoptClarBtn) {
       const idx = Number(adoptClarBtn.dataset.smClarifyAdopt);
@@ -9244,6 +9589,7 @@
         if (defVal) {
           items[idx].answer = defVal;
           items[idx].resolved = true;
+          items[idx].ignored = false;
           syncSplitClarificationJobBadge();
           saveSplitDraftForCurrentTask(true);
           renderTaskSplitModal();
@@ -9255,7 +9601,9 @@
       const tCur = getTaskById(S.splitTaskId);
       const clar = S.splitProposal?.clarification;
       if (clar) {
-        const txt = buildSplitClarificationMessage(tCur, clar, S.splitClarifySyncMode === 'confirm' ? 'confirm' : 'ask');
+        const mode = S.splitClarifySyncMode === 'confirm' ? 'confirm' : 'ask';
+        const selIds = mode === 'ask' ? (Array.isArray(S.splitClarifySyncSelectedIds) ? S.splitClarifySyncSelectedIds : defaultClarifySyncSelectedIds(clar)) : null;
+        const txt = buildSplitClarificationMessage(tCur, clar, mode, selIds);
         try {
           await navigator.clipboard.writeText(txt);
           toast('已复制需求澄清清单，可直接粘贴到钉钉或云效');
@@ -9273,14 +9621,31 @@
       } else {
         const tCur = getTaskById(S.splitTaskId);
         const clar = S.splitProposal?.clarification;
-        const items = Array.isArray(clar?.items) ? clar.items : [];
-        const allDone = items.length > 0 && items.every(it => it?.resolved || String(it?.answer || '').trim());
+        const activeItems = (Array.isArray(clar?.items) ? clar.items : []).filter(it => it && !it.ignored);
+        const allDone = activeItems.length > 0 && activeItems.every(it => it?.resolved || String(it?.answer || '').trim());
         S.splitClarifySyncOpen = true;
         S.splitClarifySyncTarget = tgt;
         S.splitClarifySyncMode = allDone ? 'confirm' : 'ask';
-        S.splitClarifySyncDraft = buildSplitClarificationMessage(tCur, clar, S.splitClarifySyncMode);
+        S.splitClarifySyncSelectedIds = defaultClarifySyncSelectedIds(clar);
+        S.splitClarifySyncDraft = buildSplitClarificationMessage(tCur, clar, S.splitClarifySyncMode, S.splitClarifySyncMode === 'ask' ? S.splitClarifySyncSelectedIds : null);
       }
       renderTaskSplitModal();
+      return;
+    }
+    const syncPickBtn = target.closest('[data-sm-clarify-sync-pick]');
+    if (syncPickBtn) {
+      const pid = String(syncPickBtn.dataset.smClarifySyncPick || '');
+      const clar = S.splitProposal?.clarification;
+      if (pid && clar) {
+        const cur = Array.isArray(S.splitClarifySyncSelectedIds) ? [...S.splitClarifySyncSelectedIds] : defaultClarifySyncSelectedIds(clar);
+        const pos = cur.indexOf(pid);
+        if (pos >= 0) cur.splice(pos, 1);
+        else cur.push(pid);
+        S.splitClarifySyncSelectedIds = cur;
+        const tCur = getTaskById(S.splitTaskId);
+        S.splitClarifySyncDraft = buildSplitClarificationMessage(tCur, clar, 'ask', cur);
+        renderTaskSplitModal();
+      }
       return;
     }
     const syncModeBtn = target.closest('[data-sm-clarify-sync-mode]');
@@ -9288,7 +9653,11 @@
       const mode = syncModeBtn.dataset.smClarifySyncMode === 'confirm' ? 'confirm' : 'ask';
       S.splitClarifySyncMode = mode;
       const tCur = getTaskById(S.splitTaskId);
-      S.splitClarifySyncDraft = buildSplitClarificationMessage(tCur, S.splitProposal?.clarification, mode);
+      const clar = S.splitProposal?.clarification;
+      if (mode === 'ask' && !Array.isArray(S.splitClarifySyncSelectedIds)) {
+        S.splitClarifySyncSelectedIds = defaultClarifySyncSelectedIds(clar);
+      }
+      S.splitClarifySyncDraft = buildSplitClarificationMessage(tCur, clar, mode, mode === 'ask' ? S.splitClarifySyncSelectedIds : null);
       renderTaskSplitModal();
       return;
     }
@@ -9317,8 +9686,14 @@
         toast('请输入要同步的澄清内容', 'warn');
         return;
       }
-      const items = Array.isArray(S.splitProposal?.clarification?.items) ? S.splitProposal.clarification.items : [];
-      const itemIds = items.map(it => it?.id).filter(Boolean);
+      const items = (Array.isArray(S.splitProposal?.clarification?.items) ? S.splitProposal.clarification.items : []).filter(it => it && !it.ignored);
+      const itemIds = S.splitClarifySyncMode === 'ask' && Array.isArray(S.splitClarifySyncSelectedIds)
+        ? S.splitClarifySyncSelectedIds.filter(Boolean)
+        : items.map(it => it?.id).filter(Boolean);
+      if (S.splitClarifySyncMode === 'ask' && Array.isArray(S.splitClarifySyncSelectedIds) && itemIds.length === 0) {
+        toast('请至少勾选 1 条要外发的待澄清项', 'warn');
+        return;
+      }
       S.splitClarifySyncSending = true;
       clarifySyncBtn.disabled = true;
       renderTaskSplitModal();
@@ -10553,13 +10928,18 @@
         }
         const card = t.closest('[data-sm-clarify-card]');
         if (card) {
-          let uBlk = 0; let uAdv = 0; let resCnt = 0;
+          let uBlk = 0; let uAdv = 0; let resCnt = 0; let ignCnt = 0;
           items.forEach(it => {
+            if (it?.ignored) {
+              ignCnt++;
+              return;
+            }
             if (it?.resolved || String(it?.answer || '').trim()) resCnt++;
             else if (String(it?.severity || '').toLowerCase() === 'blocking') uBlk++;
             else uAdv++;
           });
-          const allOk = items.length > 0 && resCnt === items.length;
+          const activeTot = Math.max(0, items.length - ignCnt);
+          const allOk = items.length > 0 && (resCnt + ignCnt) === items.length;
           const nextTone = allOk ? 'is-clear' : (uBlk > 0 || clar.draftHeld ? 'is-blocking' : 'is-advisory');
           card.classList.remove('is-clear', 'is-blocking', 'is-advisory');
           card.classList.add(nextTone);
@@ -10567,18 +10947,25 @@
           if (pillEl) {
             pillEl.className = `sm-clarify-pill ${nextTone}`;
             pillEl.textContent = allOk
-              ? '✓ 已全部确认'
+              ? (activeTot === 0 ? '✓ 已全部忽略' : '✓ 已全部确认')
               : (uBlk > 0 ? `需先澄清 · ${uBlk} 项阻塞` : `局部待补 · ${uAdv} 项建议`);
           }
           const metaEl = card.querySelector('[data-sm-clarify-meta]');
           if (metaEl) {
             const syncTail = metaEl.textContent.includes('· 已同步') ? metaEl.textContent.slice(metaEl.textContent.indexOf(' · 已同步')) : '';
-            metaEl.textContent = `已确认 ${resCnt}/${items.length}${syncTail}`;
+            const roundTail = Number(clar.reviewRound || 0) > 1 ? ` · 第 ${Number(clar.reviewRound)} 轮` : '';
+            const ignTail = ignCnt > 0 ? ` · 已忽略 ${ignCnt}` : '';
+            metaEl.textContent = `${activeTot > 0 ? `已确认 ${resCnt}/${activeTot}` : '预审完成'}${ignTail}${roundTail}${syncTail}`;
           }
         }
         syncSplitClarificationJobBadge();
         saveSplitDraftForCurrentTask(true);
       }
+      return;
+    }
+    if (t.matches('[data-sm-clarify-ask-input]')) {
+      S.splitClarifyAskPrompt = t.value;
+      autoSizeSplitTextarea(t);
       return;
     }
     if (t.matches('[data-sm-clarify-sync-draft]')) {
@@ -11144,6 +11531,13 @@
     if (_smImeComposing || e.isComposing || e.keyCode === 229 || (e.key === 'Enter' && (performance.now() - _smLastCompEndAt) < 60)) return;
     const core = C();
     const topModal = core?.getTopOpenModal ? core.getTopOpenModal() : null;
+
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && e.target?.id === 'smClarifyAskInput' && S.splitTaskId && !S.splitLoading) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      runClarificationFollowUp();
+      return;
+    }
 
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && e.target?.id === 'smSplitExtraPrompt' && S.splitTaskId && !S.splitLoading) {
       e.preventDefault();

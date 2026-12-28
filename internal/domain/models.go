@@ -1268,6 +1268,19 @@ type DingTalkTargetSuggestion struct {
 	Reason string `json:"reason,omitempty"`
 }
 
+// DingTalkQuoteCandidate represents a selectable DingTalk message in the same thread (original or linked follow-up) that can be quoted.
+type DingTalkQuoteCandidate struct {
+	ID         string `json:"id"`
+	ConvID     string `json:"convId,omitempty"`
+	MsgID      string `json:"msgId"`
+	SenderID   string `json:"senderId,omitempty"`
+	SenderName string `json:"senderName,omitempty"`
+	Text       string `json:"text,omitempty"`
+	OccurredAt string `json:"occurredAt,omitempty"`
+	Label      string `json:"label,omitempty"`
+	IsDefault  bool   `json:"isDefault,omitempty"`
+}
+
 // DingTalkReplyContext provides auto-resolved defaults (group/dm, quote message, default @mentions, latest draft) for a task.
 type DingTalkReplyContext struct {
 	TaskID          string                 `json:"taskId"`
@@ -1282,6 +1295,7 @@ type DingTalkReplyContext struct {
 	RefSenderID     string                 `json:"refSenderId,omitempty"`
 	RefSenderName   string                 `json:"refSenderName,omitempty"`
 	RefText         string                 `json:"refText,omitempty"`
+	QuoteCandidates []DingTalkQuoteCandidate `json:"quoteCandidates,omitempty"`
 	DefaultMention  *DingTalkMention       `json:"defaultMention,omitempty"`
 	DefaultMentions []DingTalkMention      `json:"defaultMentions,omitempty"`
 	GroupMembers      []DingTalkPersonOption     `json:"groupMembers,omitempty"`
@@ -1345,13 +1359,17 @@ type DingTalkVoiceProfile struct {
 
 // PolishReplyRequest requests AI-styled drafting/polishing for a DingTalk reply.
 type PolishReplyRequest struct {
-	TaskID       string                `json:"taskId"`
-	Draft        string                `json:"draft"`
-	Style        string                `json:"style"` // my_voice | professional | tech_report | sync_progress | schedule | one_liner | custom
-	CustomPrompt string                `json:"customPrompt,omitempty"`
-	Target       string                `json:"target,omitempty"`
-	Engine       string                `json:"engine,omitempty"` // optional per-request AI station/engine override
-	VoiceProfile *DingTalkVoiceProfile `json:"voiceProfile,omitempty"`
+	TaskID        string                `json:"taskId"`
+	Draft         string                `json:"draft"`
+	Style         string                `json:"style"` // my_voice | professional | tech_report | sync_progress | schedule | one_liner | custom
+	CustomPrompt  string                `json:"customPrompt,omitempty"`
+	Target        string                `json:"target,omitempty"`
+	Engine        string                `json:"engine,omitempty"` // optional per-request AI station/engine override
+	RefMsgID      string                `json:"refMsgId,omitempty"`
+	RefSenderName string                `json:"refSenderName,omitempty"`
+	RefText       string                `json:"refText,omitempty"`
+	Mentions      []string              `json:"mentions,omitempty"`
+	VoiceProfile  *DingTalkVoiceProfile `json:"voiceProfile,omitempty"`
 }
 
 // PolishReplyResult holds the polished DingTalk reply text and engine attribution.
@@ -2130,9 +2148,33 @@ type SplitProposalOptions struct {
 	MergedTaskIDsExplicit bool                     `json:"mergedTaskIdsExplicit,omitempty"` // when true, MergedTaskIDs is authoritative even if empty (honors unmerge)
 	PrevCodeInspected     bool                     `json:"prevCodeInspected,omitempty"`     // internal hint: whether the prior round actually inspected code
 	AnalyzeOnly           bool                     `json:"analyzeOnly,omitempty"`           // true for standalone "需求预审": analyze clarity/ambiguities without generating subtasks
+	ClarifyFollowUp       bool                     `json:"clarifyFollowUp,omitempty"`       // true for multi-round preflight follow-up challenging/re-verifying clarification items
+	PreserveDraftItems    bool                     `json:"preserveDraftItems,omitempty"`    // when true with AnalyzeOnly, keep existing draft items while refreshing Clarification
 	IgnoreAmbiguityBlock  bool                     `json:"ignoreAmbiguityBlock,omitempty"`  // bypass clarify_first pause and generate default-assumption draft
 	AmbiguityPolicy       string                   `json:"ambiguityPolicy,omitempty"`       // optional override: "draft_with_warning" | "clarify_first"
 	Clarifications        []SplitClarificationItem `json:"clarifications,omitempty"`        // user-answered / resolved clarifications carried into re-split
+}
+
+// SplitClarificationDismissed records a clarification item that AI re-verified and eliminated
+// during a multi-round preflight follow-up because it does not actually need clarification.
+type SplitClarificationDismissed struct {
+	ID       string `json:"id,omitempty"`
+	Question string `json:"question"`
+	Reason   string `json:"reason,omitempty"`
+	Round    int    `json:"round,omitempty"`
+}
+
+// SplitClarificationCoverage exposes what sources AI actually inspected and what blind spots exist.
+type SplitClarificationCoverage struct {
+	DescCharsTotal  int      `json:"descCharsTotal,omitempty"`
+	DescTruncated   bool     `json:"descTruncated,omitempty"`
+	CommentCount    int      `json:"commentCount,omitempty"`
+	AttachmentCount int      `json:"attachmentCount,omitempty"`
+	CodeInspected   bool     `json:"codeInspected,omitempty"`
+	InspectedRepos  []string `json:"inspectedRepos,omitempty"`
+	CheckedFiles    []string `json:"checkedFiles,omitempty"`
+	ExternalLinks   []string `json:"externalLinks,omitempty"`
+	BlindSpots      []string `json:"blindSpots,omitempty"`
 }
 
 // SplitClarificationItem represents a single requirement ambiguity or missing detail discovered during AI Split.
@@ -2140,23 +2182,29 @@ type SplitClarificationItem struct {
 	ID                string   `json:"id"`
 	Severity          string   `json:"severity"`                    // "blocking" | "advisory"
 	Question          string   `json:"question"`                    // Direct, natural-language question to clarify
+	Evidence          string   `json:"evidence,omitempty"`          // Grounded basis: quoted spec gap / comment / code file inspected
+	Confidence        string   `json:"confidence,omitempty"`        // "high" (verified) | "medium" (likely) | "low" (needs self-check)
 	Impact            string   `json:"impact,omitempty"`            // Which side/module/contract is impacted if unclarified
 	DefaultAssumption string   `json:"defaultAssumption,omitempty"` // Fallback assumption if stakeholder doesn't reply
 	SuggestedOwner    string   `json:"suggestedOwner,omitempty"`    // Suggested person/role to confirm (e.g. 产品 / 需求提出人 / 陈念鹏)
 	Resolved          bool     `json:"resolved,omitempty"`          // Marked resolved or answered by user
+	Ignored           bool     `json:"ignored,omitempty"`           // Dismissed by user as unnecessary / false-positive; excluded from sync & blocking
 	Answer            string   `json:"answer,omitempty"`            // User-confirmed answer or adopted default assumption
 	SyncedTo          []string `json:"syncedTo,omitempty"`          // Channels already notified: "yunxiao" | "dingtalk"
 }
 
 // SplitClarificationReport summarizes requirement completeness and ambiguities for an AI Split proposal.
 type SplitClarificationReport struct {
-	Clarity       string                   `json:"clarity"`                 // "clear" | "minor_gaps" | "needs_clarification"
-	Summary       string                   `json:"summary,omitempty"`       // One-line assessment of requirement clarity
-	Items         []SplitClarificationItem `json:"items,omitempty"`         // Ordered list of blocking & advisory questions
-	DraftHeld     bool                     `json:"draftHeld,omitempty"`     // True when draft items were withheld (clarify_first or analyze_only)
-	PolicyApplied string                   `json:"policyApplied,omitempty"` // "draft_with_warning" | "clarify_first" | "analyze_only"
-	LastSyncedAt  string                   `json:"lastSyncedAt,omitempty"`
-	LastSyncedTo  []string                 `json:"lastSyncedTo,omitempty"`
+	Clarity        string                        `json:"clarity"`                  // "clear" | "minor_gaps" | "needs_clarification"
+	Summary        string                        `json:"summary,omitempty"`        // One-line assessment of requirement clarity
+	Items          []SplitClarificationItem      `json:"items,omitempty"`          // Ordered list of blocking & advisory questions
+	DismissedItems []SplitClarificationDismissed `json:"dismissedItems,omitempty"` // Previously raised items verified & eliminated in follow-up rounds
+	Coverage       *SplitClarificationCoverage   `json:"coverage,omitempty"`       // Grounded inspection scope & blind-spot disclosure
+	ReviewRound    int                           `json:"reviewRound,omitempty"`    // Multi-round preflight/clarification verification round counter
+	DraftHeld      bool                          `json:"draftHeld,omitempty"`      // True when draft items were withheld (clarify_first or analyze_only)
+	PolicyApplied  string                        `json:"policyApplied,omitempty"`  // "draft_with_warning" | "clarify_first" | "analyze_only"
+	LastSyncedAt   string                        `json:"lastSyncedAt,omitempty"`
+	LastSyncedTo   []string                      `json:"lastSyncedTo,omitempty"`
 }
 
 // SyncSplitClarificationRequest posts a clarification prompt or confirmed decision back to Yunxiao/DingTalk.

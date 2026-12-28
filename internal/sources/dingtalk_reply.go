@@ -1030,7 +1030,10 @@ var (
 	reDTToolCallLine        = regexp.MustCompile(`^[●○◯◌◐◑◒◓✓✔✗✘▸▾▶▼└╰⎿]\s+(?:Called|Used|Ran|Read|Edited|Wrote|Searched|Explored|Thought|Listed|Checked|Created|Updated|Deleted|Agent)\b`)
 	reDTDurationLine        = regexp.MustCompile(`^(?:Worked|Churned|Baked|Brewed|Cooked)\s+for\s+\d+`)
 	reDTFooterChrome        = regexp.MustCompile(`(?i)^(?:how's the cli experience so far|\[1\]\s*good\s*\[2\]\s*fine|\?\s*for shortcuts|press esc again|press ctrl\+c again|double-tap esc|auto\s*·\s*gemini|plan\s*·\s*gemini|gemini\s+\w+\s*\()`)
-	reDTTransientTUI        = regexp.MustCompile(`(?i)^(?:shift\+tab|esc to cancel)\b`)
+	reDTTransientTUI        = regexp.MustCompile(`(?i)^(?:shift\+tab|esc to cancel|esc to interrupt|ctrl\+c to interrupt|allow calling this tool\?|waiting for (?:user|approval|permission))|\(esc to interrupt\)\s*$`)
+	reDTBrailleSpinnerLine  = regexp.MustCompile("^[\u2801-\u28FF]\\s+\\S")
+	reDTTipLine             = regexp.MustCompile(`(?i)^(?:[└╰⎿├│]\s*)?Tip:\s+`)
+	reDTAgentSpinnerStatus  = regexp.MustCompile(`(?i)^[✳✶✻✽✢●○◯◌◐◑◒◓·•]\s+(?:Thinking|Working|Running|Loading|Searching|Reading|Editing|Writing|Analyzing|Planning|Checking|Evaluating|Fetching|Calling|Compacting|Connecting|Retrying)\b[^\n]{0,64}(?:\.\.\.|…)\s*$`)
 	reDTBoxRuleLine         = regexp.MustCompile(`^[─━═┄┅┈┉╌╍╭╮╰╯├┤┬┴┼]{4,}\s*$`)
 	reDTBarePromptLine      = regexp.MustCompile(`^[>❯›│┃|]\s*$`)
 	reDTPowerlineBar        = regexp.MustCompile(`[]|(?:\b\d+(?:\.\d+)?[KM]\s*/\s*\d+(?:\.\d+)?[KM]\b.*%\))|(?:剩余\s*[│|]\s*.*重置[:：])`)
@@ -1362,7 +1365,9 @@ func cleanDingTalkDraftContent(raw string) string {
 			if isTUIFooterBoundary(lines, i) {
 				break
 			}
-			if reDTTransientTUI.MatchString(tr) || reDTBoxRuleLine.MatchString(tr) ||
+			if reDTTransientTUI.MatchString(tr) || reDTBrailleSpinnerLine.MatchString(tr) ||
+				reDTTipLine.MatchString(tr) || reDTAgentSpinnerStatus.MatchString(tr) ||
+				reDTBoxRuleLine.MatchString(tr) ||
 				reDTLocalMirrorLine.MatchString(ln) || reDTIndentedDupFileLine.MatchString(ln) ||
 				reDTLocalDocBullet.MatchString(ln) || reDTLocalGuideBullet.MatchString(ln) {
 				continue
@@ -1463,7 +1468,9 @@ func cleanTurnLines(turnLines []string) string {
 		if isTUIFooterBoundary(turnLines, i) {
 			break
 		}
-		if reDTToolCallLine.MatchString(tr) || reDTDurationLine.MatchString(tr) || reDTTransientTUI.MatchString(tr) {
+		if reDTToolCallLine.MatchString(tr) || reDTDurationLine.MatchString(tr) ||
+			reDTTransientTUI.MatchString(tr) || reDTBrailleSpinnerLine.MatchString(tr) ||
+			reDTTipLine.MatchString(tr) || reDTAgentSpinnerStatus.MatchString(tr) {
 			continue
 		}
 		kept = append(kept, strings.TrimRight(ln, " \t"))
@@ -2131,6 +2138,230 @@ func matchGroupByName(groups []domain.DingTalkGroupOption, rawName string) *doma
 	return best
 }
 
+func parseLinkedContextDingTalkAnchor(lc *domain.LinkedContext) (string, string) {
+	if lc == nil {
+		return "", ""
+	}
+	cid := strings.TrimSpace(lc.CID)
+	msgID := strings.TrimSpace(lc.MsgID)
+	if strings.HasPrefix(msgID, "ts_") || isAllDigits(msgID) {
+		msgID = ""
+	}
+	if cid == "" && lc.SourceRef != "" {
+		ref := strings.TrimSpace(lc.SourceRef)
+		if !strings.HasPrefix(ref, "dtlog:") {
+			anchorStr := ref
+			if !strings.HasPrefix(anchorStr, "dingtalk:") {
+				anchorStr = "dingtalk:" + anchorStr
+			}
+			pCid, pMsg := ParseDingTalkAnchor(anchorStr)
+			if strings.HasPrefix(pCid, "cid") {
+				cid = pCid
+				if msgID == "" && pMsg != "" && !strings.HasPrefix(pMsg, "ts_") && !isAllDigits(pMsg) {
+					msgID = pMsg
+				}
+			}
+		}
+	}
+	return cid, msgID
+}
+
+func extractLatestUserTurnFromSteps(steps []domain.StepEvent) string {
+	for i := len(steps) - 1; i >= 0; i-- {
+		if strings.EqualFold(strings.TrimSpace(steps[i].Kind), "USER") {
+			if txt := strings.TrimSpace(steps[i].Title); txt != "" {
+				return txt
+			}
+		}
+	}
+	return ""
+}
+
+func cleanLinkedContextQuoteText(raw string) string {
+	s := strings.TrimSpace(raw)
+	for _, pfx := range []string{"【进展】", "【新进展】", "【补充】", "【消息】"} {
+		if strings.HasPrefix(s, pfx) {
+			s = strings.TrimSpace(strings.TrimPrefix(s, pfx))
+		}
+	}
+	return s
+}
+
+func extractTaskOriginalQuoteText(task *domain.Task) string {
+	if task == nil {
+		return ""
+	}
+	for _, f := range task.Fields {
+		if strings.TrimSpace(f.Key) == "原话" && strings.TrimSpace(f.Value) != "" {
+			return strings.TrimSpace(f.Value)
+		}
+	}
+	if desc := strings.TrimSpace(task.Description); desc != "" {
+		if idx := strings.Index(desc, "\n原话\n"); idx >= 0 {
+			rest := strings.TrimSpace(desc[idx+len("\n原话\n"):])
+			if nl := strings.Index(rest, "\n\n"); nl > 0 {
+				rest = strings.TrimSpace(rest[:nl])
+			}
+			if rest != "" {
+				return rest
+			}
+		}
+	}
+	return strings.TrimSpace(task.Title)
+}
+
+func dingTalkSelfAliasTokenSet(cfg domain.AppSettings) map[string]bool {
+	dwsProbeMu.Lock()
+	dwsSnap := dwsProbeStatus
+	dwsProbeMu.Unlock()
+	selfSet := map[string]bool{}
+	for _, a := range EffectiveDingTalkSelfAliases(cfg, dwsSnap) {
+		for _, tok := range personNameTokens(a) {
+			selfSet[tok] = true
+		}
+	}
+	return selfSet
+}
+
+func isSelfDingTalkAuthor(author string, selfSet map[string]bool) bool {
+	if strings.TrimSpace(author) == "" || len(selfSet) == 0 {
+		return false
+	}
+	for _, tok := range personNameTokens(author) {
+		if selfSet[tok] {
+			return true
+		}
+	}
+	return false
+}
+
+// selectActiveDingTalkLinkedContext determines whether the agent's latest turn is directly responding to
+// a confirmed follow-up DingTalk LinkedContext (e.g. fed to the agent in the latest turn or explicitly
+// referenced in the latest output) instead of the original older task anchor.
+func selectActiveDingTalkLinkedContext(cfg domain.AppSettings, task *domain.Task, origCID, origMsgID string, extracted AgentReplyDraftExtraction) (*domain.LinkedContext, string) {
+	if task == nil || len(task.LinkedContexts) == 0 {
+		return nil, ""
+	}
+	selfSet := dingTalkSelfAliasTokenSet(cfg)
+	latestUserPrompt := extractLatestUserTurnFromSteps(task.Steps)
+	replyBody := strings.TrimSpace(extracted.LatestTurn + "\n" + extracted.Draft)
+
+	type scoredLC struct {
+		lc         *domain.LinkedContext
+		score      int
+		fedAt      time.Time
+		updatedAt  time.Time
+		reason     string
+	}
+	var best *scoredLC
+	for i := range task.LinkedContexts {
+		lc := &task.LinkedContexts[i]
+		if !strings.EqualFold(strings.TrimSpace(lc.Kind), "dingtalk") {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(lc.State), "confirmed") {
+			continue
+		}
+		cid, msgID := parseLinkedContextDingTalkAnchor(lc)
+		if origCID != "" || origMsgID != "" {
+			// When the task already has a DingTalk anchor, only switch to a linked context with a distinct real message or conversation.
+			if msgID == "" && (cid == "" || cid == origCID) {
+				continue
+			}
+			if msgID != "" && msgID == origMsgID {
+				continue
+			}
+		} else if cid == "" && strings.TrimSpace(lc.Channel) == "" && strings.TrimSpace(lc.Author) == "" {
+			continue
+		}
+		author := strings.TrimSpace(lc.Author)
+		if isSelfDingTalkAuthor(author, selfSet) {
+			continue
+		}
+		occ := strings.TrimSpace(lc.OccurredAt)
+		detailClean := cleanLinkedContextQuoteText(firstNonEmptyStr(lc.Detail, lc.Summary))
+		snippet := ""
+		if r := []rune(detailClean); len(r) >= 10 {
+			end := len(r)
+			if end > 22 {
+				end = 22
+			}
+			snippet = string(r[:end])
+		}
+
+		score := 0
+		reason := ""
+		matchedLatestUser := false
+		if latestUserPrompt != "" {
+			authorHit := author != "" && strings.Contains(latestUserPrompt, author)
+			occHit := occ != "" && strings.Contains(latestUserPrompt, occ)
+			snipHit := snippet != "" && strings.Contains(latestUserPrompt, snippet)
+			if (authorHit && (occHit || snipHit)) || (occHit && snipHit) {
+				score += 1000
+				matchedLatestUser = true
+				reason = "来自本轮关联消息"
+			} else if snipHit {
+				score += 800
+				matchedLatestUser = true
+				reason = "来自本轮关联消息"
+			}
+		}
+		var fedAt time.Time
+		if lc.FedToAgentAt != nil && !lc.FedToAgentAt.IsZero() {
+			fedAt = *lc.FedToAgentAt
+			score += 500
+			if reason == "" {
+				reason = "来自本轮关联消息"
+			}
+		}
+		if replyBody != "" {
+			authorInReply := author != "" && strings.Contains(replyBody, author)
+			occInReply := occ != "" && strings.Contains(replyBody, occ)
+			if authorInReply && occInReply {
+				score += 360
+				if reason == "" {
+					reason = "回复最新关联进展"
+				}
+			} else if authorInReply {
+				score += 120
+			} else if occInReply {
+				score += 120
+			}
+		}
+		if msgID != "" {
+			score += 60
+		}
+		if origCID != "" && cid == origCID {
+			score += 40
+		}
+
+		// When the task ALREADY has a DingTalk anchor, require a strong signal (matched latest USER turn,
+		// explicitly fed to agent, or directly cited by author+time in the agent's latest reply) before overriding!
+		if (origCID != "" || origMsgID != "") && !matchedLatestUser && fedAt.IsZero() && score < 400 {
+			continue
+		}
+		if reason == "" {
+			reason = "来自关联钉钉消息"
+		}
+		cand := &scoredLC{lc: lc, score: score, fedAt: fedAt, updatedAt: lc.UpdatedAt, reason: reason}
+		if best == nil ||
+			cand.score > best.score ||
+			(cand.score == best.score && cand.fedAt.After(best.fedAt)) ||
+			(cand.score == best.score && cand.fedAt.Equal(best.fedAt) && cand.updatedAt.After(best.updatedAt)) {
+			best = cand
+		}
+	}
+	if best != nil {
+		return best.lc, best.reason
+	}
+	if origCID == "" && origMsgID == "" {
+		if lc := latestConfirmedDingTalkLinkedContext(task); lc != nil {
+			return lc, "来自关联钉钉消息"
+		}
+	}
+	return nil, ""
+}
+
 func latestConfirmedDingTalkLinkedContext(task *domain.Task) *domain.LinkedContext {
 	if task == nil || len(task.LinkedContexts) == 0 {
 		return nil
@@ -2177,47 +2408,35 @@ func ResolveDingTalkReplyContext(ctx context.Context, cfg domain.AppSettings, ta
 	out.LatestAgentText = truncate(extracted.LatestTurn, 2400)
 	out.SuggestAutoPolish = extracted.SuggestAutoPolish
 
-	cid, msgID := ParseDingTalkAnchor(task.DingTalkAnchor)
-	if cid == "" {
-		cid, msgID = ParseDingTalkAnchor(task.ExternalID)
+	origCID, origMsgID := ParseDingTalkAnchor(task.DingTalkAnchor)
+	if origCID == "" {
+		origCID, origMsgID = ParseDingTalkAnchor(task.ExternalID)
 	}
-	if cid == "" {
-		cid, msgID = ParseDingTalkAnchor(task.Description)
+	if origCID == "" {
+		origCID, origMsgID = ParseDingTalkAnchor(task.Description)
 	}
+	cid, msgID := origCID, origMsgID
 	fromLinkedCtx := false
+	linkedReason := ""
 	var linkedCtx *domain.LinkedContext
-	if cid == "" && msgID == "" {
-		if lc := latestConfirmedDingTalkLinkedContext(task); lc != nil {
-			linkedCtx = lc
-			fromLinkedCtx = true
-			cid = strings.TrimSpace(lc.CID)
-			msgID = strings.TrimSpace(lc.MsgID)
-			if strings.HasPrefix(msgID, "ts_") || isAllDigits(msgID) {
-				msgID = ""
-			}
-			if cid == "" && lc.SourceRef != "" {
-				ref := strings.TrimSpace(lc.SourceRef)
-				if !strings.HasPrefix(ref, "dtlog:") {
-					anchorStr := ref
-					if !strings.HasPrefix(anchorStr, "dingtalk:") {
-						anchorStr = "dingtalk:" + anchorStr
-					}
-					pCid, pMsg := ParseDingTalkAnchor(anchorStr)
-					if strings.HasPrefix(pCid, "cid") {
-						cid = pCid
-						if msgID == "" && pMsg != "" && !strings.HasPrefix(pMsg, "ts_") {
-							msgID = pMsg
-						}
-					}
-				}
-			}
-			if out.RefSenderName == "" && strings.TrimSpace(lc.Author) != "" {
-				out.RefSenderName = strings.TrimSpace(lc.Author)
-			}
+	if lc, rsn := selectActiveDingTalkLinkedContext(cfg, task, origCID, origMsgID, extracted); lc != nil {
+		lcCID, lcMsgID := parseLinkedContextDingTalkAnchor(lc)
+		linkedCtx = lc
+		fromLinkedCtx = true
+		linkedReason = rsn
+		if lcCID != "" {
+			cid = lcCID
 		}
+		msgID = lcMsgID
+		// Do not inherit the older original task's sender ID/name when replying to a follow-up linked message.
+		out.RefSenderID = ""
+		out.RefSenderName = strings.TrimSpace(lc.Author)
 	}
 	out.RefConvID = cid
 	out.RefMsgID = msgID
+	if out.DraftRevision != "" && out.RefMsgID != "" {
+		out.DraftRevision = shortDraftRevision(out.DraftSource+"|"+out.RefMsgID, out.SuggestedDraft)
+	}
 
 	bin := FindDWSBinary(cfg.DWSPath)
 	isDingTalkOrigin := task.Source == domain.SourceDingTalkDida || cid != "" || msgID != "" || linkedCtx != nil
@@ -2291,15 +2510,15 @@ func ResolveDingTalkReplyContext(ctx context.Context, cfg domain.AppSettings, ta
 			}
 			out.RefText = truncate(strings.TrimSpace(mText), 4000)
 		} else if linkedCtx != nil && out.RefText == "" {
-			out.RefText = truncate(strings.TrimSpace(firstNonEmptyStr(linkedCtx.Detail, linkedCtx.Summary)), 1200)
+			out.RefText = truncate(cleanLinkedContextQuoteText(firstNonEmptyStr(linkedCtx.Detail, linkedCtx.Summary)), 1200)
 		}
 
 		isDM := false
 		if hasConv {
 			isDM = singleChat
-		} else if !fromLinkedCtx && (strings.EqualFold(task.DingTalkConvType, "dm") || strings.EqualFold(task.DingTalkConvType, "direct")) {
+		} else if (!fromLinkedCtx || (origCID != "" && cid == origCID)) && (strings.EqualFold(task.DingTalkConvType, "dm") || strings.EqualFold(task.DingTalkConvType, "direct")) {
 			isDM = true
-		} else if !fromLinkedCtx && strings.EqualFold(task.DingTalkConvType, "group") {
+		} else if (!fromLinkedCtx || (origCID != "" && cid == origCID)) && strings.EqualFold(task.DingTalkConvType, "group") {
 			isDM = false
 		} else {
 			ch := strings.TrimSpace(task.SourceChannel)
@@ -2324,7 +2543,7 @@ func ResolveDingTalkReplyContext(ctx context.Context, cfg domain.AppSettings, ta
 			out.TargetName = firstNonEmptyStr(out.RefSenderName, convTitle, task.SourceRequester, linkedCh, task.SourceChannel)
 			out.TargetID = out.RefSenderID
 			if fromLinkedCtx {
-				out.TargetReason = "来自关联钉钉单聊"
+				out.TargetReason = firstNonEmptyStr(linkedReason, "来自关联钉钉单聊")
 			} else {
 				out.TargetReason = "来自原钉钉单聊"
 			}
@@ -2338,7 +2557,11 @@ func ResolveDingTalkReplyContext(ctx context.Context, cfg domain.AppSettings, ta
 			out.TargetName = firstNonEmptyStr(convTitle, linkedCh, task.SourceChannel, cid)
 			out.TargetID = cid
 			if fromLinkedCtx {
-				out.TargetReason = "来自关联钉钉群聊"
+				if out.RefSenderName != "" {
+					out.TargetReason = firstNonEmptyStr(linkedReason, "来自关联钉钉群消息") + " · " + out.RefSenderName
+				} else {
+					out.TargetReason = firstNonEmptyStr(linkedReason, "来自关联钉钉群聊")
+				}
 			} else {
 				out.TargetReason = "来自原钉钉群消息"
 			}
@@ -2524,6 +2747,10 @@ func ResolveDingTalkReplyContext(ctx context.Context, cfg domain.AppSettings, ta
 		}
 		sameOrigGroup := !switchedGroup && out.SourceMode == "group" && (out.TargetID == "" || out.RefConvID == "" || out.TargetID == out.RefConvID)
 		if sameOrigGroup {
+			fallbackName := task.SourceRequester
+			if fromLinkedCtx && out.RefSenderName != "" {
+				fallbackName = out.RefSenderName
+			}
 			if out.RefSenderID != "" {
 				nm := out.RefSenderName
 				for _, m := range out.GroupMembers {
@@ -2532,8 +2759,8 @@ func ResolveDingTalkReplyContext(ctx context.Context, cfg domain.AppSettings, ta
 						break
 					}
 				}
-				addMention(out.RefSenderID, firstNonEmptyStr(nm, task.SourceRequester))
-			} else if matched := matchPersonByName(out.GroupMembers, firstNonEmptyStr(out.RefSenderName, task.SourceRequester)); matched != nil {
+				addMention(out.RefSenderID, firstNonEmptyStr(nm, fallbackName))
+			} else if matched := matchPersonByName(mentionPool, firstNonEmptyStr(out.RefSenderName, fallbackName)); matched != nil {
 				out.RefSenderID = matched.OpenDingTalkID
 				addMention(matched.OpenDingTalkID, firstNonEmptyStr(matched.Name, matched.DisplayName))
 			}
@@ -2545,6 +2772,118 @@ func ResolveDingTalkReplyContext(ctx context.Context, cfg domain.AppSettings, ta
 			if out.TargetReason != "" && len(extracted.PersonHints) > 0 && !strings.Contains(out.TargetReason, "@") {
 				out.TargetReason += " · 自动 @" + mentions[0].Name
 			}
+		}
+	}
+
+	// Build selectable quote candidates for multi-round threads in the same conversation (only shown in UI when >=2).
+	if out.CanQuote && out.RefMsgID != "" && out.RefConvID != "" {
+		selfSet := dingTalkSelfAliasTokenSet(cfg)
+		candPool := out.GroupMembers
+		if len(candPool) == 0 {
+			candPool = allPeople
+		}
+		seenMsg := map[string]bool{}
+		var cands []domain.DingTalkQuoteCandidate
+		addCand := func(c domain.DingTalkQuoteCandidate) {
+			if c.MsgID == "" || seenMsg[c.MsgID] {
+				return
+			}
+			seenMsg[c.MsgID] = true
+			if c.SenderID == "" && c.SenderName != "" {
+				if mp := matchPersonByName(candPool, c.SenderName); mp != nil {
+					c.SenderID = mp.OpenDingTalkID
+				}
+			}
+			cands = append(cands, c)
+		}
+		defaultLbl := "原消息"
+		defaultOcc := ""
+		if fromLinkedCtx && linkedCtx != nil {
+			defaultLbl = "本轮追问"
+			if linkedReason == "回复最新关联进展" {
+				defaultLbl = "关联进展"
+			}
+			defaultOcc = strings.TrimSpace(linkedCtx.OccurredAt)
+		}
+		if out.RefSenderName != "" {
+			defaultLbl += " · " + out.RefSenderName
+		}
+		if defaultOcc != "" {
+			defaultLbl += " (" + defaultOcc + ")"
+		}
+		addCand(domain.DingTalkQuoteCandidate{
+			ID:         out.RefMsgID,
+			ConvID:     out.RefConvID,
+			MsgID:      out.RefMsgID,
+			SenderID:   out.RefSenderID,
+			SenderName: out.RefSenderName,
+			Text:       out.RefText,
+			OccurredAt: defaultOcc,
+			Label:      defaultLbl,
+			IsDefault:  true,
+		})
+		// Add other confirmed non-self DingTalk linked contexts in the same conversation (newest first).
+		var otherLCs []*domain.LinkedContext
+		for i := range task.LinkedContexts {
+			lc := &task.LinkedContexts[i]
+			if !strings.EqualFold(strings.TrimSpace(lc.Kind), "dingtalk") || !strings.EqualFold(strings.TrimSpace(lc.State), "confirmed") {
+				continue
+			}
+			lcCID, lcMsg := parseLinkedContextDingTalkAnchor(lc)
+			if lcMsg == "" || lcMsg == out.RefMsgID || (lcCID != "" && lcCID != out.RefConvID) {
+				continue
+			}
+			if isSelfDingTalkAuthor(lc.Author, selfSet) {
+				continue
+			}
+			otherLCs = append(otherLCs, lc)
+		}
+		sort.SliceStable(otherLCs, func(i, j int) bool {
+			return otherLCs[i].UpdatedAt.After(otherLCs[j].UpdatedAt)
+		})
+		for _, lc := range otherLCs {
+			if len(cands) >= 4 {
+				break
+			}
+			lcCID, lcMsg := parseLinkedContextDingTalkAnchor(lc)
+			if lcCID == "" {
+				lcCID = out.RefConvID
+			}
+			lbl := "关联进展"
+			if au := strings.TrimSpace(lc.Author); au != "" {
+				lbl += " · " + au
+			}
+			if occ := strings.TrimSpace(lc.OccurredAt); occ != "" {
+				lbl += " (" + occ + ")"
+			}
+			addCand(domain.DingTalkQuoteCandidate{
+				ID:         lcMsg,
+				ConvID:     lcCID,
+				MsgID:      lcMsg,
+				SenderName: strings.TrimSpace(lc.Author),
+				Text:       truncate(cleanLinkedContextQuoteText(firstNonEmptyStr(lc.Detail, lc.Summary)), 800),
+				OccurredAt: strings.TrimSpace(lc.OccurredAt),
+				Label:      lbl,
+			})
+		}
+		// Add original task anchor as fallback option when default switched to a linked follow-up.
+		if origMsgID != "" && origMsgID != out.RefMsgID && (origCID == "" || origCID == out.RefConvID) {
+			origLbl := "原消息"
+			if rq := strings.TrimSpace(task.SourceRequester); rq != "" {
+				origLbl += " · " + rq
+			}
+			addCand(domain.DingTalkQuoteCandidate{
+				ID:         origMsgID,
+				ConvID:     firstNonEmptyStr(origCID, out.RefConvID),
+				MsgID:      origMsgID,
+				SenderID:   strings.TrimSpace(task.DingTalkSenderID),
+				SenderName: strings.TrimSpace(task.SourceRequester),
+				Text:       truncate(extractTaskOriginalQuoteText(task), 800),
+				Label:      origLbl,
+			})
+		}
+		if len(cands) >= 2 {
+			out.QuoteCandidates = cands
 		}
 	}
 
@@ -3627,7 +3966,7 @@ func StyleLabelFor(style string) (label string, guide string) {
 // (per-request choice, PolishAgentStation, DingTalkAgentStation, Custom Agents, built-in CLIs, or legacy API).
 func PolishDingTalkReply(ctx context.Context, cfg domain.AppSettings, task *domain.Task, req domain.PolishReplyRequest, stations []domain.StationProbe) (domain.PolishReplyResult, error) {
 	styleLabel, styleGuide := StyleLabelFor(req.Style)
-	prompt := buildPolishPrompt(task, req, styleLabel, styleGuide)
+	prompt := buildPolishPrompt(cfg, task, req, styleLabel, styleGuide)
 
 	pref := strings.TrimSpace(req.Engine)
 	if pref == "" {
@@ -3821,11 +4160,18 @@ func GenerateCloseComment(ctx context.Context, cfg domain.AppSettings, task *dom
 	}, nil
 }
 
-func buildPolishPrompt(task *domain.Task, req domain.PolishReplyRequest, styleLabel, styleGuide string) string {
+func buildPolishPrompt(cfg domain.AppSettings, task *domain.Task, req domain.PolishReplyRequest, styleLabel, styleGuide string) string {
 	var b strings.Builder
+	isTechStyle := strings.EqualFold(strings.TrimSpace(req.Style), "tech_report")
 	b.WriteString("你是钉钉工作消息润色助手。请根据以下任务上下文和草稿，直接输出一条可直接发送到钉钉的最终中文回复正文。\n")
-	b.WriteString("视角要求：如果草稿是 AI 助手向我汇报的排查/复盘长文，请自动转换为「我本人发给同事或群里」的自然口吻，提炼核心结论、关键数据、归属人和后续动作；删除 AI 助手自述（如“之前版本漏查了”“已更新本地文档”“SHA-256 校验”“随时告诉我即可”等对内说明）。\n")
-	b.WriteString("要求：只输出最终回复正文，不要加引号、不要写“好的/以下是润色结果”等前后缀；信息密集时提炼到 150～400 字左右方便钉钉阅读（技术汇报风格可适当详尽）。\n")
+	b.WriteString("视角要求：如果草稿是 AI 助手向我汇报的排查/复盘长文，请自动转换为「我本人发给同事或群里」的自然口吻，先给明确结论（如能否发版、是否需改动、下一步动作），再补最关键的数据或依据；删除 AI 助手自述（如“之前版本漏查了”“已更新本地文档”“SHA-256 校验”“随时告诉我即可”等对内说明）。\n")
+	b.WriteString("忠实与精准要求：若下方提供了「本次正在直接回复的最新消息」，必须直接、正面回应这条最新消息里的核心诉求或待确认事项；严禁答非所问地去回答更早期的历史原问题，也严禁编造最新结论中未提及的判断。\n")
+	if isTechStyle {
+		b.WriteString("篇幅与颗粒度：技术汇报风格可保留关键指标、版本与核心原因，结构清晰，控制在 200～450 字。\n")
+	} else {
+		b.WriteString("篇幅与颗粒度：日常群聊/工作沟通控制在 80～240 字（信息密集时不超过 300 字），一屏读完；不要把大量底层错误码、英文状态字或内部排查流水账原样堆砌成超长列表，提炼成同事一眼看懂的结论和关键数字。\n")
+	}
+	b.WriteString("要求：只输出最终回复正文，不要加引号、不要写“好的/以下是润色结果”等前后缀；系统会自动挂载钉钉原生 @ 提醒和引用，正文开头无需重复手写 @姓名。\n")
 	b.WriteString("格式要求：必须输出纯文本，严禁使用任何 Markdown 语法（不要出现 # 标题、** 加粗、` 反引号、``` 代码块、--- 分隔线、Markdown 表格、HTML <br> 或 [文字](链接) 语法）；如需分点请用 1. / 2. 或 •。\n\n")
 	b.WriteString("【润色风格】" + styleLabel + "：" + styleGuide + "\n")
 	if strings.EqualFold(strings.TrimSpace(req.Style), "my_voice") {
@@ -3841,40 +4187,87 @@ func buildPolishPrompt(task *domain.Task, req domain.PolishReplyRequest, styleLa
 	if strings.TrimSpace(req.Target) != "" {
 		b.WriteString("【回复目标】" + strings.TrimSpace(req.Target) + "\n")
 	}
+	if len(req.Mentions) > 0 {
+		var cleanMentions []string
+		for _, m := range req.Mentions {
+			if s := strings.TrimSpace(m); s != "" {
+				cleanMentions = append(cleanMentions, s)
+			}
+		}
+		if len(cleanMentions) > 0 {
+			b.WriteString("【群内已自动挂载的 @对象】" + strings.Join(cleanMentions, "、") + "（发送时会自动带原生 @，正文无需重复手写 @）\n")
+		}
+	}
+
+	var extracted AgentReplyDraftExtraction
 	if task != nil {
-		b.WriteString("\n【任务上下文】\n")
-		b.WriteString("- 标题：" + task.Title + "\n")
-		if task.SourceChannel != "" {
-			b.WriteString("- 来源群聊/项目：" + task.SourceChannel + "\n")
+		extracted = ExtractLatestAgentReplyDraft(task)
+	}
+
+	// Determine the exact latest message this turn is replying to (caller-selected quote > active fed LinkedContext > latest USER step).
+	replyRefSender := strings.TrimSpace(req.RefSenderName)
+	replyRefText := strings.TrimSpace(req.RefText)
+	latestUserTurn := ""
+	if task != nil {
+		latestUserTurn = extractLatestUserTurnFromSteps(task.Steps)
+		if replyRefText == "" {
+			origCID, origMsgID := ParseDingTalkAnchor(task.DingTalkAnchor)
+			if lc, _ := selectActiveDingTalkLinkedContext(cfg, task, origCID, origMsgID, extracted); lc != nil {
+				if replyRefSender == "" {
+					replyRefSender = strings.TrimSpace(lc.Author)
+				}
+				replyRefText = cleanLinkedContextQuoteText(firstNonEmptyStr(lc.Detail, lc.Summary))
+			}
 		}
-		if task.SourceRequester != "" {
-			b.WriteString("- 提出人：" + task.SourceRequester + "\n")
+	}
+	if replyRefText != "" || latestUserTurn != "" {
+		b.WriteString("\n【本次正在直接回复的最新消息（请正面回应此消息）】\n")
+		if replyRefSender != "" {
+			b.WriteString("- 对方：" + replyRefSender + "\n")
 		}
-		if task.Description != "" {
-			b.WriteString("- 任务内容：" + truncate(task.Description, 420) + "\n")
+		if replyRefText != "" {
+			b.WriteString("- 消息内容：" + truncate(replyRefText, 500) + "\n")
 		}
-		extracted := ExtractLatestAgentReplyDraft(task)
+		if latestUserTurn != "" && !strings.Contains(latestUserTurn, replyRefText) {
+			b.WriteString("- 本轮追问上下文：" + truncate(latestUserTurn, 420) + "\n")
+		}
+	}
+
+	if task != nil {
+		b.WriteString("\n【智能体最新一轮结论（本次回复的核心事实依据）】\n")
 		if extracted.Draft != "" && extracted.Source == "reply_block" {
 			b.WriteString("- 智能体最新起草的回复：" + truncate(extracted.Draft, 1200) + "\n")
-			if (req.Style == "tech_report" || len([]rune(extracted.Draft)) < 120) && strings.TrimSpace(task.Summary) != "" && !strings.Contains(extracted.Draft, strings.TrimSpace(task.Summary)) {
+			if (isTechStyle || len([]rune(extracted.Draft)) < 120) && strings.TrimSpace(task.Summary) != "" && !strings.Contains(extracted.Draft, strings.TrimSpace(task.Summary)) {
 				b.WriteString("- 补充背景摘要：" + truncate(task.Summary, 600) + "\n")
 			}
 		} else if extracted.LatestTurn != "" {
-			b.WriteString("- 智能体最新一轮输出：" + truncate(extracted.LatestTurn, 1400) + "\n")
-			if (req.Style == "tech_report" || len([]rune(extracted.LatestTurn)) < 120) && strings.TrimSpace(task.Summary) != "" && !strings.Contains(extracted.LatestTurn, strings.TrimSpace(task.Summary)) {
+			b.WriteString("- 智能体最新一轮输出：" + truncate(extracted.LatestTurn, 1600) + "\n")
+			if (isTechStyle || len([]rune(extracted.LatestTurn)) < 120) && strings.TrimSpace(task.Summary) != "" && !strings.Contains(extracted.LatestTurn, strings.TrimSpace(task.Summary)) {
 				b.WriteString("- 补充背景摘要：" + truncate(task.Summary, 600) + "\n")
 			}
 		} else if task.Summary != "" {
-			b.WriteString("- 执行结果摘要：" + truncate(task.Summary, 1000) + "\n")
+			b.WriteString("- 执行结果摘要：" + truncate(task.Summary, 1200) + "\n")
 		}
 		if task.VerifyResult != "" {
 			b.WriteString("- 验证结果：" + truncate(task.VerifyResult, 240) + "\n")
 		}
+
+		b.WriteString("\n【历史原任务背景（仅作背景参考；若与上方「本次正在直接回复的最新消息」不同，切勿改答早期旧问题）】\n")
+		b.WriteString("- 任务标题：" + task.Title + "\n")
+		if task.SourceChannel != "" {
+			b.WriteString("- 来源群聊/项目：" + task.SourceChannel + "\n")
+		}
+		if task.SourceRequester != "" && !strings.EqualFold(strings.TrimSpace(task.SourceRequester), replyRefSender) {
+			b.WriteString("- 初始建单人：" + task.SourceRequester + "\n")
+		}
+		if task.Description != "" && replyRefText == "" {
+			b.WriteString("- 初始任务内容：" + truncate(task.Description, 360) + "\n")
+		}
 	}
 	if strings.TrimSpace(req.Draft) != "" {
-		b.WriteString("\n【用户草稿】\n" + strings.TrimSpace(req.Draft) + "\n")
+		b.WriteString("\n【待润色草稿】\n" + strings.TrimSpace(req.Draft) + "\n")
 	} else {
-		b.WriteString("\n【用户草稿】未提供草稿，请结合上述任务上下文和当前状态起草一条恰当的钉钉回复。\n")
+		b.WriteString("\n【待润色草稿】未提供草稿，请结合上述最新消息与智能体最新结论起草一条恰当的钉钉回复。\n")
 	}
 	return b.String()
 }

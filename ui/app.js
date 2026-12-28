@@ -123,7 +123,7 @@
     showHandedOff: (() => { try { return localStorage.getItem('starhelm_pref_show_handed_off') === '1'; } catch (_) { return false; } })(),
     showArchivedGrp: (() => { try { return localStorage.getItem('starhelm_pref_show_archived_grp') !== '0'; } catch (_) { return true; } })(),
     _sbForceCollapsed: new Set(),
-    _lastSbForceFilterKey: '',
+    _lastSbForceSearchQuery: '',
     taskByIdMap: new Map(),
     mediaCacheRev: 0,
     _rowHtmlCache: new Map(),
@@ -1320,7 +1320,7 @@
     }
     return aid === 'liveModel' || aid === 'liveEffort' || aid === 'liveMode' || aid === 'liveSandbox' ||
       aid === 'rwStationSel' || aid === 'rwFeedbackInput' || aid === 'taskCommentWysiwyg' || aid === 'cmtEditWysiwyg' ||
-      aid === 'etDescWysiwyg' || aid === 'etNotesWysiwyg' ||
+      aid === 'etDescWysiwyg' || aid === 'etNotesWysiwyg' || aid === 'dtReplyWysiwyg' ||
       aid === 'taskCommentInput' || aid === 'cmtEditInput' || aid === 'cpAnswerInput' || aid === 'wbEditInput';
   };
   const formatLocalYMD = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -7745,6 +7745,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   function renderSidebar() {
     if (!ui.snap) return;
     const tasks = ui.snap.tasks || [];
+    const sbSearchTrim = ui.searchQuery.trim();
+    if (sbSearchTrim && ui._lastSbForceSearchQuery !== sbSearchTrim) {
+      ui._sbForceCollapsed?.clear?.();
+      ui._lastSbForceSearchQuery = sbSearchTrim;
+    } else if (!sbSearchTrim && ui._lastSbForceSearchQuery) {
+      ui._lastSbForceSearchQuery = '';
+    }
 
     // Early selection-only fast path (<0.1ms): when snapshot & structural UI filters haven't changed,
     // skip all 500-task filtering/sorting/digests and surgically toggle .selected in place!
@@ -7923,9 +7930,28 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const archived = showArchSection ? sortSidebarTasks(archivedRaw) : [];
     _sbFilterFrameCache = null;
 
+    const hasAnyFilter = Boolean(sbSearchTrim || ui.timeFilter !== 'all' || ui.prioFilter !== 'all' || ui.reqFilter !== 'all' || ui.catFilter !== 'all' || (ui.splitFilter && ui.splitFilter !== 'all') || ui.srcFilter !== 'all' || ui.showArchived || ui.quickDueOnly || ui.quickPinnedOnly);
+    const histAutoSig = (history.length > 0 && hasAnyFilter && starred.length + attn.length + active.length + inbox.length + splitTrack.length + shelved.length === 0)
+      ? filterObjSig(currentSidebarFilterObj())
+      : '';
+    const archivableHistCnt = history.filter(t => !(t.st === 'done' && (t.writebackStatus === 'pending' || t.writebackStatus === 'failed'))).length;
+    const expStarred = !ui._sbForceCollapsed?.has('starred') && (ui.showStarred || Boolean(sbSearchTrim));
+    const expShelved = Boolean(ui.showShelved);
+    const expAttn = Boolean(ui.showAttn);
+    const expActive = Boolean(ui.showActive);
+    const expInbox = Boolean(ui.showInbox);
+    const expSplitTrack = !ui._sbForceCollapsed?.has('splitTrack') && (ui.showSplitTrack || ui.splitFilter === 'split_done' || Boolean(sbSearchTrim));
+    const expAutoTasks = !ui._sbForceCollapsed?.has('autoTasks') && (ui.showAutoTasks || Boolean(sbSearchTrim));
+    const expHistory = !ui._sbForceCollapsed?.has('history') && (ui.showHistory || (Boolean(histAutoSig) && ui.histAutoCollapsedSig !== histAutoSig));
+    const expHandedOff = !ui._sbForceCollapsed?.has('handedOff') && (ui.showHandedOff || Boolean(sbSearchTrim));
+    const expArchived = Boolean(ui.showArchivedGrp);
+    const overdueIdsSig = list => list.filter(x => isTaskOverdue(x, startOfTodayFrame)).map(x => x.id).join(',');
+
     // Fingerprint guard: if periodic sync returned identical visible sidebar data & UI state, skip ALL DOM mutations!
     // Exclude ui.canvasMode and ui.selectedId from uiStructPart so clicking tasks or switching Tasks <-> Matrix <-> Dashboard
     // reuses existing DOM nodes via zero-reflow surgical .selected toggling instead of wiping #sbScroll.innerHTML.
+    // Collapsed groups only hash their header-visible metadata (count/overdue/buttons) so background syncs touching
+    // tasks inside collapsed groups (e.g. 已转交 / 已完成 / 自动化) never wipe and rebuild the visible sidebar!
     const splitJobsMap = new Map();
     if (Array.isArray(ui.snap?.splitJobs)) {
       for (let i = 0; i < ui.snap.splitJobs.length; i++) {
@@ -7936,18 +7962,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const digFn = t => sidebarTaskDigest(t, startOfTodayFrame, splitJobsMap);
     const uiStatePart = `${ui.canvasMode}|${ui.selectedId}|${uiStructPart}`;
     const listsDigest = [
-      starred.map(digFn).join('\n'),
-      attn.map(digFn).join('\n'),
-      active.map(digFn).join('\n'),
-      splitTrack.map(digFn).join('\n'),
-      autoTasks.map(digFn).join('\n'),
-      shelved.map(digFn).join('\n'),
-      history.map(digFn).join('\n'),
-      handedOff.map(digFn).join('\n'),
-      archived.map(digFn).join('\n'),
+      expStarred ? starred.map(digFn).join('\n') : `c:${starred.length}:${overdueIdsSig(starred)}`,
+      expAttn ? attn.map(digFn).join('\n') : `c:${attn.length}:${overdueIdsSig(attn)}:${attn.filter(x => x.st === 'review').length}`,
+      expActive ? active.map(digFn).join('\n') : `c:${active.length}:${overdueIdsSig(active)}`,
+      expSplitTrack ? splitTrack.map(digFn).join('\n') : `c:${splitTrack.length}:${overdueIdsSig(splitTrack)}:${splitTrack.some(x => (x.splitChildren || []).some(c => c.yunxiaoId)) ? 1 : 0}`,
+      expAutoTasks ? autoTasks.map(digFn).join('\n') : `c:${autoTasks.length}:${autoRunningRaw.length}:${autoAttentionRaw.length}`,
+      expShelved ? shelved.map(digFn).join('\n') : `c:${shelved.length}:${overdueIdsSig(shelved)}`,
+      expHistory ? history.map(digFn).join('\n') : `c:${history.length}:${archivableHistCnt > 0 ? 1 : 0}:${histAutoSig}`,
+      expHandedOff ? handedOff.map(digFn).join('\n') : `c:${handedOff.length}`,
+      expArchived ? archived.map(digFn).join('\n') : `c:${archived.length}`,
+      `tot:${nonArchTotal}`,
       `dws:${ui.snap.settings?.dingTalkMode || 'native_dws'}:${ui.dwsOnboardDismissed ? 1 : 0}:${ui.dwsInstalling ? 1 : 0}:${ui.dwsLoggingIn ? 1 : 0}:${ui.dwsLoginURL ? 1 : 0}:${ui.dwsLoginOpenErr ? 1 : 0}:${(ui.snap.dingTalkRuntime?.issues || []).map(x => `${x.code}:${x.severity}`).join(',')}:${ui.snap.privilegeNotice?.code || ''}:${ui.snap.privilegeNotice?.canRelaunch ? 1 : 0}`
     ].join('##');
-    const inboxDigest = inbox.map(digFn).join('\n');
+    const inboxDigest = expInbox ? inbox.map(digFn).join('\n') : `c:${inbox.length}:${overdueIdsSig(inbox)}`;
     const corePart = uiStatePart + '||' + listsDigest;
     const structSig = uiStructPart + '||' + listsDigest + '##' + inboxDigest;
     const fullSig = corePart + '##' + inboxDigest;
@@ -8150,8 +8177,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
     }
     const shownHistory = ui.showOlderHistory ? history : recentHistory;
-    const archivableHistCnt = history.filter(t => !(t.st === 'done' && (t.writebackStatus === 'pending' || t.writebackStatus === 'failed'))).length;
-    const hasAnyFilter = Boolean(ui.searchQuery.trim() || ui.timeFilter !== 'all' || ui.prioFilter !== 'all' || ui.reqFilter !== 'all' || ui.catFilter !== 'all' || (ui.splitFilter && ui.splitFilter !== 'all') || ui.srcFilter !== 'all' || ui.showArchived || ui.quickDueOnly || ui.quickPinnedOnly);
     const activeFilterStrip = hasAnyFilter ? `
       <div class="sb-active-filter-bar">
         <span>已筛选：${totalMatched}${archived.length ? ` + ${archived.length} 归档` : ''} 条</span>
@@ -8167,10 +8192,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.activeSavedFilterId || '', ui.sortBy, ui.sortDir, ui.searchQuery,
       ui.showArchived ? 1 : 0,
     ].join('|');
-    if (ui._lastSbForceFilterKey !== sbFilterAnimKey) {
-      ui._sbForceCollapsed?.clear?.();
-      ui._lastSbForceFilterKey = sbFilterAnimKey;
-    }
     const sbExpandKey = [
       ui.showStarred ? 1 : 0, ui.showShelved ? 1 : 0, ui.showAttn ? 1 : 0, ui.showActive ? 1 : 0,
       ui.showInbox ? 1 : 0, ui.showSplitTrack ? 1 : 0, ui.showAutoTasks ? 1 : 0, ui.showHistory ? 1 : 0,
@@ -8214,21 +8235,26 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     // FLIP Phase 1 (FIRST): snapshot visible row & group-header positions before rebuilding #sbScroll
     const flipPrevRows = new Map();
     const flipPrevHeaders = new Map();
-    const flipPrevOrder = [];
+    const flipPrevFullOrder = [];
+    const flipPrevFullIds = new Set();
     if (shouldFlipSidebar) {
       const sbRect = sbScrollEl.getBoundingClientRect();
       const minY = sbRect.top - 180;
       const maxY = sbRect.bottom + 180;
       const prevRowEls = sbScrollEl.querySelectorAll('.row-item[data-select]');
+      let pastMaxY = false;
       for (let i = 0; i < prevRowEls.length; i++) {
         const el = prevRowEls[i];
+        const gKey = el.closest('.sb-group')?.dataset?.sbGroup || '';
+        const sid = el.dataset.select || '';
+        flipPrevFullOrder.push(`${gKey}:${sid}`);
+        flipPrevFullIds.add(sid);
+        if (pastMaxY) continue;
         const r = el.getBoundingClientRect();
         if (r.height <= 0) continue;
-        if (r.top > maxY) break;
+        if (r.top > maxY) { pastMaxY = true; continue; }
         if (r.bottom >= minY) {
-          const gKey = el.closest('.sb-group')?.dataset?.sbGroup || '';
-          flipPrevRows.set(el.dataset.select, { top: r.top, group: gKey });
-          flipPrevOrder.push(`${gKey}:${el.dataset.select}`);
+          flipPrevRows.set(sid, { top: r.top, group: gKey });
         }
       }
       const prevHdEls = sbScrollEl.querySelectorAll('.sb-group-hd[data-sb-hd]');
@@ -8280,7 +8306,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ${dwsBannerHTML}
       ${activeFilterStrip}
       ${starred.length ? (() => {
-        const autoExpandStarred = !ui._sbForceCollapsed?.has('starred') && (ui.showStarred || Boolean(ui.searchQuery.trim()));
+        const autoExpandStarred = expStarred;
         return `<div class="sb-group" id="sbStarredGroup" data-sb-group="starred">${sbGroupHd({ id: 'btnToggleStarred', key: 'starred', title: '收藏', count: starred.length, expanded: autoExpandStarred, tone: 'starred', rightHtml: mkPostponeGrpBtn('starred', starred, '收藏') })}${autoExpandStarred ? starred.map(t => rowHTML(t, 0)).join('') : ''}</div>`;
       })() : ''}
       <div class="sb-group${shelved.length ? '' : ' is-empty-shelved'}" id="sbShelvedGroup" data-sb-group="shelved">
@@ -8307,7 +8333,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         ${ui.showInbox ? (inbox.length ? inbox.map(t => rowHTML(t, ui.freshIds.has(t.id) ? (freshStagger++) * 70 : 0)).join('') : `<div data-inbox-empty="1" style="padding:10px 12px;font-size:11.5px;color:var(--text-3);text-align:center">${splitTrack.length ? '待派发已清空（已拆父单在下方拆分追踪）' : ((ui.searchQuery || isFilterObjNonEmpty(currentSidebarFilterObj())) ? '未找到匹配任务' : '收件箱已清空')}</div>`) : ''}
       </div>` : ''}
       ${splitTrack.length ? (() => {
-        const autoExpandSplit = !ui._sbForceCollapsed?.has('splitTrack') && (ui.showSplitTrack || ui.splitFilter === 'split_done' || Boolean(ui.searchQuery.trim()));
+        const autoExpandSplit = expSplitTrack;
         const hasYxSplit = splitTrack.some(x => (x.splitChildren || []).some(c => c.yunxiaoId));
         const postSplitBtn = mkPostponeGrpBtn('splitTrack', splitTrack, '拆分追踪');
         const refreshSplitBtn = hasYxSplit
@@ -8316,7 +8342,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         return `<div class="sb-group" id="sbSplitTrackGroup" data-sb-group="splitTrack">${sbGroupHd({ id: 'btnToggleSplitTrack', key: 'splitTrack', title: '拆分追踪', count: splitTrack.length, expanded: autoExpandSplit, tone: 'split', rightHtml: postSplitBtn + refreshSplitBtn })}${autoExpandSplit ? splitTrack.map(t => rowHTML(t, 0)).join('') : ''}</div>`;
       })() : ''}
       ${autoTasks.length ? (() => {
-        const autoExpandAuto = !ui._sbForceCollapsed?.has('autoTasks') && (ui.showAutoTasks || (autoRunningRaw.length + autoAttentionRaw.length) > 0 || Boolean(ui.searchQuery.trim()));
+        const autoExpandAuto = expAutoTasks;
         const autoStatusParts = [];
         if (autoRunningRaw.length > 0) autoStatusParts.push(`${autoRunningRaw.length} 运行中`);
         if (autoAttentionRaw.length > 0) autoStatusParts.push(`${autoAttentionRaw.length} 待处理`);
@@ -8324,11 +8350,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         return `<div class="sb-group" id="sbAutoTasksGroup" data-sb-group="autoTasks">${sbGroupHd({ id: 'btnToggleAutoTasks', key: 'autoTasks', title: autoTitle, count: autoTasks.length, expanded: autoExpandAuto, tone: 'auto' })}${autoExpandAuto ? autoTasks.map(t => rowHTML(t, 0)).join('') : ''}</div>`;
       })() : ''}
       ${history.length ? (() => {
-        const histAutoSig = (hasAnyFilter && starred.length + attn.length + active.length + inbox.length + splitTrack.length + shelved.length === 0)
-          ? filterObjSig(currentSidebarFilterObj())
-          : '';
         ui._histAutoFilterSig = histAutoSig;
-        const autoExpandHist = !ui._sbForceCollapsed?.has('history') && (ui.showHistory || (Boolean(histAutoSig) && ui.histAutoCollapsedSig !== histAutoSig));
+        const autoExpandHist = expHistory;
         const histRows = (ui.showOlderHistory || Boolean(histAutoSig)) ? history : shownHistory;
         return `
         <div class="sb-group" data-sb-group="history">
@@ -8345,7 +8368,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         </div>`;
       })() : (() => { ui._histAutoFilterSig = ''; return ''; })()}
       ${handedOff.length ? (() => {
-        const autoExpandHO = !ui._sbForceCollapsed?.has('handedOff') && (ui.showHandedOff || Boolean(ui.searchQuery.trim()));
+        const autoExpandHO = expHandedOff;
         return `
         <div class="sb-group" id="sbHandedOffGroup" data-sb-group="handedOff">
           ${sbGroupHd({ id: 'btnToggleHandedOff', key: 'handedOff', title: '已转交', count: handedOff.length, expanded: autoExpandHO, tone: 'handoff' })}
@@ -8392,18 +8415,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const minY = sbRectNow.top - 180;
       const maxY = sbRectNow.bottom + 180;
       const curRowEls = sbScrollEl.querySelectorAll('.row-item[data-select]');
-      const flipCurOrder = [];
+      const flipCurFullOrder = [];
       for (let i = 0; i < curRowEls.length; i++) {
         const el = curRowEls[i];
-        const r = el.getBoundingClientRect();
-        if (r.height <= 0) continue;
-        if (r.top > maxY) break;
-        if (r.bottom >= minY) {
-          const gKey = el.closest('.sb-group')?.dataset?.sbGroup || '';
-          flipCurOrder.push(`${gKey}:${el.dataset.select}`);
-        }
+        const gKey = el.closest('.sb-group')?.dataset?.sbGroup || '';
+        flipCurFullOrder.push(`${gKey}:${el.dataset.select || ''}`);
       }
-      const orderUnchanged = flipCurOrder.length === flipPrevOrder.length && flipCurOrder.every((k, idx) => k === flipPrevOrder[idx]);
+      const orderUnchanged = flipCurFullOrder.length === flipPrevFullOrder.length
+        && flipCurFullOrder.every((k, idx) => k === flipPrevFullOrder[idx]);
       const animItems = [];
       let sawCrossGroupMove = false;
       let appearCount = 0;
@@ -8416,7 +8435,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (r.bottom < minY) continue;
         const prev = flipPrevRows.get(el.dataset.select);
         if (!prev) {
-          if (sameExpandState && appearCount < 8) {
+          if (sameExpandState && !flipPrevFullIds.has(el.dataset.select) && appearCount < 8) {
             appearCount++;
             animItems.push({ el, dy: 0, crossGroup: false, isHeader: false, rowAppear: true });
           }
@@ -15435,6 +15454,62 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (target) target.focus();
   }
 
+  function getDtReplyEditorEls() {
+    const shell = document.querySelector('#dingTalkReplyModal .dt-md-shell[data-dt-editor="dt-reply"]');
+    return {
+      shell,
+      wysiwyg: $('#dtReplyWysiwyg'),
+      textarea: $('#dtReplyText'),
+      modeBtn: shell?.querySelector('[data-md-mode-toggle="dt-reply"]'),
+      isSrc: Boolean(ui.dtReplySourceMode),
+    };
+  }
+
+  function getDtReplyEditorMarkdown() {
+    const { wysiwyg, textarea, isSrc } = getDtReplyEditorEls();
+    if (isSrc) return textarea ? String(textarea.value || '') : '';
+    if (wysiwyg) return htmlToMarkdown(wysiwyg);
+    return textarea ? String(textarea.value || '') : '';
+  }
+
+  function applyDtReplyEditorModeVisibility() {
+    const { wysiwyg, textarea, modeBtn, isSrc } = getDtReplyEditorEls();
+    if (wysiwyg) wysiwyg.style.display = isSrc ? 'none' : '';
+    if (textarea) textarea.style.display = isSrc ? '' : 'none';
+    if (modeBtn) {
+      modeBtn.classList.toggle('active', isSrc);
+      modeBtn.textContent = isSrc ? '所见即所得' : '源码';
+      modeBtn.title = isSrc ? '切换回 Markdown 所见即所得编辑模式' : '切换到 Markdown 源码模式';
+    }
+  }
+
+  function setDtReplyEditorContent(mdText, taskId) {
+    const raw = String(mdText || '');
+    const { wysiwyg, textarea } = getDtReplyEditorEls();
+    if (textarea) {
+      textarea.value = raw;
+      textarea.scrollTop = 0;
+    }
+    if (wysiwyg) {
+      wysiwyg.innerHTML = raw.trim() ? renderMarkdown(raw, taskId || ui.dtReplyTaskId || '', { plain: true }) : '';
+      hydrateInlineImages(wysiwyg);
+      syncWysiwygEmptyClass(wysiwyg);
+      wysiwyg.scrollTop = 0;
+    }
+    applyDtReplyEditorModeVisibility();
+    renderDtReplyPreview();
+  }
+
+  function toggleDtReplyEditorMode() {
+    const currentMd = getDtReplyEditorMarkdown();
+    ui.dtReplySourceMode = !ui.dtReplySourceMode;
+    ui.dtReplyBodyMode = ui.dtReplySourceMode ? 'source' : 'wysiwyg';
+    setDtReplyEditorContent(currentMd, ui.dtReplyTaskId);
+    const { wysiwyg, textarea, isSrc } = getDtReplyEditorEls();
+    const target = isSrc ? textarea : wysiwyg;
+    if (target) target.focus();
+  }
+
   function refreshToolbarActiveStates() {
     const activeEl = document.activeElement;
     if (!activeEl || !activeEl.classList?.contains('md-wysiwyg')) return;
@@ -15448,6 +15523,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     } else if (activeEl.id === 'etNotesWysiwyg') {
       scope = 'et-notes';
       root = $('#editTaskModal') || document;
+    } else if (activeEl.id === 'dtReplyWysiwyg') {
+      scope = 'dt-reply';
+      root = $('#dingTalkReplyModal') || document;
     }
     const tb = root.querySelector(`.md-toolbar[data-md-scope="${scope}"]`);
     if (!tb) return;
@@ -15488,19 +15566,28 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
   function applyMdFormat(scope, act) {
     const isEtScope = scope === 'et-desc' || scope === 'et-notes';
-    const root = isEtScope ? ($('#editTaskModal') || document) : getActiveCommentRoot();
+    const isDtScope = scope === 'dt-reply';
+    const root = isEtScope
+      ? ($('#editTaskModal') || document)
+      : isDtScope
+        ? ($('#dingTalkReplyModal') || document)
+        : getActiveCommentRoot();
     const cmtTid = getActiveCommentTaskId();
     const isSrc = scope === 'et-desc'
       ? Boolean(ui.etSourceDesc)
       : scope === 'et-notes'
         ? Boolean(ui.etSourceNotes)
-        : (scope === 'edit' ? ui.cmtSourceEdit : ui.cmtSourceMain);
+        : isDtScope
+          ? Boolean(ui.dtReplySourceMode)
+          : (scope === 'edit' ? ui.cmtSourceEdit : ui.cmtSourceMain);
     if (isSrc) {
       const targetId = scope === 'et-desc'
         ? 'etDesc'
         : scope === 'et-notes'
           ? 'etExtraNotes'
-          : (scope === 'edit' ? 'cmtEditInput' : 'taskCommentInput');
+          : isDtScope
+            ? 'dtReplyText'
+            : (scope === 'edit' ? 'cmtEditInput' : 'taskCommentInput');
       const el = root.querySelector('#' + targetId);
       if (!el) return;
       el.focus();
@@ -15547,7 +15634,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
       el.value = val.slice(0, start) + ins + val.slice(end);
       el.setSelectionRange(curStart, curEnd);
-      if (!isEtScope) {
+      if (isDtScope) {
+        saveDtReplyDraftState({ editedText: true, debounce: true });
+        renderDtReplyMeta();
+        syncDtSendBtnState();
+      } else if (!isEtScope) {
         autoSizeMdTextarea(el);
         if (scope === 'main' && cmtTid) ui.drafts['cmt:' + cmtTid] = el.value;
         if (scope === 'main') syncCommentSubmitBtn(el);
@@ -15561,7 +15652,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ? 'etDescWysiwyg'
       : scope === 'et-notes'
         ? 'etNotesWysiwyg'
-        : (scope === 'edit' ? 'cmtEditWysiwyg' : 'taskCommentWysiwyg');
+        : isDtScope
+          ? 'dtReplyWysiwyg'
+          : (scope === 'edit' ? 'cmtEditWysiwyg' : 'taskCommentWysiwyg');
     const ed = root.querySelector('#' + wId);
     if (!ed) return;
     ed.focus();
@@ -15611,6 +15704,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     } else if (scope === 'et-notes') {
       const ta = $('#etExtraNotes');
       if (ta) ta.value = md;
+    } else if (isDtScope) {
+      const ta = $('#dtReplyText');
+      if (ta) ta.value = md;
+      saveDtReplyDraftState({ editedText: true, debounce: true });
+      renderDtReplyMeta();
+      syncDtSendBtnState();
     } else {
       if (scope === 'main' && ui.selectedId) ui.drafts['cmt:' + ui.selectedId] = md;
       if (scope === 'main') syncCommentSubmitBtn(ed);
@@ -24306,13 +24405,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           writebackError: '',
           manuallyReopened: true,
         });
-        if (prevSnap?.starred) ui.showStarred = true;
-        else if (nextSt === 'review') ui.showAttn = true;
-        else if (nextSt === 'inbox') {
-          if (isSplitBack) ui.showSplitTrack = true;
-          else ui.showInbox = true;
-        }
-        else if (nextSt === 'shelved') ui.showShelved = true;
         invalidateSplitOriginCache();
         renderSidebar();
         if (ui.canvasMode === 'focus' && ui.selectedId === taskId) renderFocus();
@@ -24329,13 +24421,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             lastError: res.task.lastError || '',
             writebackError: res.task.writebackError || '',
           };
-          if (cleanTask.starred) ui.showStarred = true;
-          else if (cleanTask.st === 'review') ui.showAttn = true;
-          else if (cleanTask.st === 'inbox') {
-            if (getTaskSplitChildCount(cleanTask) > 0) ui.showSplitTrack = true;
-            else ui.showInbox = true;
-          }
-          else if (cleanTask.st === 'shelved') ui.showShelved = true;
           applyTaskDelta(cleanTask, res.stateVersion, { preserveHydrated: true });
         } else if (res?.tasks) {
           setSnapshot(res);
@@ -24998,29 +25083,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const dashTask = e.target.closest('[data-dash-open-task]');
     if (dashTask) {
       const tid = dashTask.dataset.dashOpenTask;
-      const item = (ui.snap?.tasks || []).find(x => x.id === tid);
-      if (item) {
-        if (item.starred) {
-          ui.showStarred = true;
-          ui._sbForceCollapsed?.delete('starred');
-        } else if (isAutomationTask(item) && item.st !== 'archived' && !isHandedOffTask(item)) {
-          ui.showAutoTasks = true;
-        } else if (item.st === 'done' || item.st === 'failed' || item.st === 'cancelled') {
-          ui.showHistory = true;
-          ui.showOlderHistory = true;
-        } else if (item.st === 'archived') {
-          ui.showArchived = true;
-          ui.showArchivedGrp = true;
-        } else if (item.st === 'shelved') {
-          ui.showShelved = true;
-        } else if (item.st === 'inbox') {
-          ui.showInbox = true;
-        } else if (item.st === 'running' || item.st === 'queued') {
-          ui.showActive = true;
-        } else if (item.st === 'needs_me' || item.st === 'paused' || item.st === 'review') {
-          ui.showAttn = true;
-        }
-      }
       ui.selectedId = tid;
       activatePanel('tasks');
       requestAnimationFrame(() => {
@@ -26226,6 +26288,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const sc = mdModeBtn.dataset.mdModeToggle;
       if (sc === 'et-desc' || sc === 'et-notes') {
         toggleEtEditorMode(sc);
+        return;
+      }
+      if (sc === 'dt-reply') {
+        toggleDtReplyEditorMode();
         return;
       }
       const cmtTid = getActiveCommentTaskId();
@@ -29845,6 +29911,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (ta) ta.value = htmlToMarkdown(e.target);
       refreshToolbarActiveStates();
     }
+    if (e.target.id === 'dtReplyWysiwyg') {
+      syncWysiwygEmptyClass(e.target);
+      const ta = $('#dtReplyText');
+      if (ta) ta.value = htmlToMarkdown(e.target);
+      saveDtReplyDraftState({ editedText: true, debounce: true });
+      refreshToolbarActiveStates();
+    }
     if (e.target.id === 'sbSearch') {
       if (e.isComposing || ui.imeComposing) return;
       const val = e.target.value;
@@ -29878,7 +29951,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if ((e.target.id === 'taskCommentInput' || e.target.id === 'taskCommentWysiwyg') && ['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) {
       syncMentionMenuFromCaret(e.target);
     }
-    if (e.target.id === 'taskCommentWysiwyg' || e.target.id === 'cmtEditWysiwyg' || e.target.id === 'etDescWysiwyg' || e.target.id === 'etNotesWysiwyg') refreshToolbarActiveStates();
+    if (e.target.id === 'taskCommentWysiwyg' || e.target.id === 'cmtEditWysiwyg' || e.target.id === 'etDescWysiwyg' || e.target.id === 'etNotesWysiwyg' || e.target.id === 'dtReplyWysiwyg') refreshToolbarActiveStates();
   });
   document.addEventListener('click', e => {
     if (e.target.id === 'taskCommentInput' || e.target.id === 'taskCommentWysiwyg') syncMentionMenuFromCaret(e.target);
@@ -30987,29 +31060,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     d.updatedAt = Date.now();
     ui.dtReplyDrafts[key] = d;
     persistDtReplyDraftsToSession();
-    if ($('#dtReplyText')) {
-      $('#dtReplyText').value = suggested;
-      $('#dtReplyText').scrollTop = 0;
-    }
+    setDtReplyEditorContent(suggested, ui.dtReplyTaskId);
     if ($('#dtPolishEngine') && !ui.dtPolishInFlight[key]) {
       $('#dtPolishEngine').textContent = '';
     }
     renderDtVersionBar();
-    renderDtReplyPreview();
     renderDtReplyMeta();
     syncDtSendBtnState();
     toast('已重新填入智能体最新回复内容');
   }
   function renderDtReplyPreview() {
-    const prev = $('#dtReplyPreview');
-    if (!prev) return;
-    const val = ($('#dtReplyText')?.value || '');
-    const mentionSig = ui.dtReplyMode === 'group'
-      ? `${ui.dtReplyAtAll ? '1' : '0'}:${(ui.dtReplyMentions || []).map(m => `${m.openDingTalkId || ''}=${m.name || ''}`).join(',')}`
-      : '';
-    const previewSig = `${ui.dtReplyTaskId || ''}\x00${mentionSig}\x00${val}`;
-    if (prev.dataset.previewSig === previewSig) return;
-    prev.dataset.previewSig = previewSig;
+    const bar = $('#dtReplyMentionsBar');
+    if (!bar) return;
     const mentionTags = [];
     if (ui.dtReplyMode === 'group') {
       if (ui.dtReplyAtAll) mentionTags.push('<span class="dt-preview-mention-tag is-all">@所有人</span>');
@@ -31017,38 +31079,26 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         mentionTags.push(`<span class="dt-preview-mention-tag">@${esc(m.name || m.openDingTalkId)}</span>`);
       }
     }
-    const mentionBarHtml = mentionTags.length ? `<div class="dt-preview-mentions">${mentionTags.join('')}</div>` : '';
-    if (val.trim()) {
-      prev.classList.remove('is-empty');
-      prev.innerHTML = mentionBarHtml + renderMarkdown(val, ui.dtReplyTaskId);
-      hydrateInlineImages(prev);
-    } else if (mentionBarHtml) {
-      prev.classList.remove('is-empty');
-      prev.innerHTML = mentionBarHtml + '<span class="auto-prompt-empty-hint">暂无回复内容，双击此处或点击右上角「编辑」输入…</span>';
-    } else {
-      prev.classList.add('is-empty');
-      prev.innerHTML = '<span class="auto-prompt-empty-hint">暂无回复内容，双击此处或点击右上角「编辑」输入…</span>';
+    const sig = mentionTags.join('');
+    if (bar.dataset.mentionSig !== sig) {
+      bar.dataset.mentionSig = sig;
+      bar.innerHTML = sig;
     }
+    bar.style.display = mentionTags.length ? 'flex' : 'none';
   }
   function setDtReplyBodyMode(mode, focusEditor) {
-    const next = mode === 'preview' ? 'preview' : 'edit';
-    ui.dtReplyBodyMode = next;
-    $('#dtReplyModeSeg')?.querySelectorAll('button[data-dt-body-mode]').forEach(b => {
-      b.classList.toggle('active', b.dataset.dtBodyMode === next);
-    });
-    const prev = $('#dtReplyPreview');
-    const ta = $('#dtReplyText');
-    if (next === 'preview') {
-      renderDtReplyPreview();
-      if (prev) prev.style.display = 'block';
-      if (ta) ta.style.display = 'none';
-    } else {
-      if (prev) prev.style.display = 'none';
-      if (ta) {
-        ta.style.display = '';
-        if (focusEditor) {
-          ta.focus();
-          try { ta.setSelectionRange(ta.value.length, ta.value.length); } catch {}
+    const isSrc = mode === 'source';
+    ui.dtReplySourceMode = isSrc;
+    ui.dtReplyBodyMode = isSrc ? 'source' : 'wysiwyg';
+    applyDtReplyEditorModeVisibility();
+    renderDtReplyPreview();
+    if (focusEditor) {
+      const { wysiwyg, textarea } = getDtReplyEditorEls();
+      const target = isSrc ? textarea : wysiwyg;
+      if (target) {
+        target.focus();
+        if (isSrc && typeof target.setSelectionRange === 'function') {
+          try { target.setSelectionRange(target.value.length, target.value.length); } catch {}
         }
       }
     }
@@ -31087,19 +31137,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (ver === 'original') {
       d.activeVersion = 'original';
       d.currentText = d.originalText || '';
-      if ($('#dtReplyText')) $('#dtReplyText').value = d.currentText;
+      setDtReplyEditorContent(d.currentText, ui.dtReplyTaskId);
     } else if (ver === 'polished' && d.polishedText) {
       d.activeVersion = 'polished';
       d.currentText = d.polishedText;
-      if ($('#dtReplyText')) $('#dtReplyText').value = d.currentText;
+      setDtReplyEditorContent(d.currentText, ui.dtReplyTaskId);
     }
     d.updatedAt = Date.now();
     persistDtReplyDraftsToSession();
     renderDtVersionBar();
-    if (ui.dtReplyBodyMode === 'preview') renderDtReplyPreview();
     renderDtReplyMeta();
     syncDtSendBtnState();
-    if (ui.dtReplyBodyMode === 'edit') $('#dtReplyText')?.focus();
+    const { wysiwyg, textarea, isSrc } = getDtReplyEditorEls();
+    (isSrc ? textarea : wysiwyg)?.focus();
   }
   function clearDtReplyDraft(taskId) {
     loadDtReplyDraftsFromSession();
@@ -31226,6 +31276,23 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       quoteBox.style.display = canQ ? 'flex' : 'none';
       if (canQ) {
         const ctx = ui.dtReplyCtx;
+        const qSel = $('#dtQuoteSelect');
+        const cands = Array.isArray(ctx.quoteCandidates) ? ctx.quoteCandidates : [];
+        if (qSel) {
+          if (cands.length >= 2) {
+            const optSig = cands.map(c => `${c.msgId}:${c.label || ''}`).join('|');
+            if (qSel.dataset.optSig !== optSig) {
+              qSel.dataset.optSig = optSig;
+              qSel.innerHTML = cands.map(c => `<option value="${esc(c.msgId)}">${esc(c.label || c.senderName || c.msgId)}</option>`).join('');
+            }
+            if (ctx.refMsgId && [...qSel.options].some(o => o.value === ctx.refMsgId)) {
+              qSel.value = ctx.refMsgId;
+            }
+            qSel.style.display = 'inline-block';
+          } else {
+            qSel.style.display = 'none';
+          }
+        }
         const who = ctx.refSenderName ? `<span class="dt-quote-sender">${esc(ctx.refSenderName)}：</span>` : '';
         const txt = ctx.refText || '将自动引用该待办对应的原钉钉消息';
         const prev = $('#dtQuotePreview');
@@ -31262,7 +31329,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     renderDtMyVoiceBar();
     renderDtReplyMeta();
-    if (ui.dtReplyBodyMode === 'preview') renderDtReplyPreview();
+    renderDtReplyPreview();
   }
 
   function buildSettingsDtVoiceCardInnerHtml() {
@@ -31359,6 +31426,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         .replace(/^.*[].*$/gm, '')
         .replace(/^\?\s*for shortcuts.*$/gim, '')
         .replace(/^press esc again.*$/gim, '')
+        .replace(/^[\u2801-\u28FF]\s+\S.*$/gm, '')
+        .replace(/^\s*(?:[└╰⎿├│]\s*)?Tip:\s+.*$/gim, '')
+        .replace(/^[✳✶✻✽✢●○◯◌◐◑◒◓·•]\s+(?:Thinking|Working|Running|Loading|Searching|Reading|Editing|Writing|Analyzing|Planning|Checking|Evaluating|Fetching|Calling)\b[^\n]{0,64}(?:\.\.\.|…)\s*$/gim, '')
         .replace(/\n{3,}/g, '\n\n')
         .trim();
 
@@ -31634,8 +31704,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const initialText = hasExplicitInitDraft
       ? opts.initialDraft
       : (saved ? (saved.currentText ?? saved.polishedText ?? saved.originalText ?? defaultDraft) : defaultDraft);
-    $('#dtReplyText').value = initialText;
-    $('#dtReplyText').scrollTop = 0;
+    ui.dtReplySourceMode = opts?.bodyMode === 'source';
+    setDtReplyEditorContent(initialText, taskId);
     if (hasExplicitInitDraft) {
       ui.dtReplyDrafts[key] = {
         ...(saved || {}),
@@ -31690,7 +31760,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     const dtSubEl = $('#dtReplySub');
     if (dtSubEl) dtSubEl.textContent = t ? (t.title || '') : '';
-    const startBodyMode = opts?.bodyMode || (initialText.trim() ? 'preview' : 'edit');
+    const startBodyMode = opts?.bodyMode === 'source' ? 'source' : 'wysiwyg';
     setDtReplyBodyMode(startBodyMode, false);
     renderDtReplyControls();
     renderDtVersionBar();
@@ -31756,17 +31826,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           };
           ui.dtReplyDrafts[key] = nextDraftObj;
           persistDtReplyDraftsToSession();
-          if ($('#dtReplyText')) {
-            $('#dtReplyText').value = suggested;
-            $('#dtReplyText').scrollTop = 0;
-          }
+          setDtReplyEditorContent(suggested, taskId);
           if ($('#dtPolishEngine') && !ui.dtPolishInFlight[key]) {
             $('#dtPolishEngine').textContent = '';
           }
           renderDtVersionBar();
-          if (document.activeElement !== $('#dtReplyText')) {
-            setDtReplyBodyMode('preview', false);
-          }
           if (ctx.suggestAutoPolish && curSaved.autoPolishedRev !== (ctx.draftRevision || '')) {
             nextDraftObj.autoPolishedRev = ctx.draftRevision || '';
             ui.dtReplyDrafts[key] = nextDraftObj;
@@ -31783,13 +31847,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }).catch(() => {});
     }
     setTimeout(() => {
-      if (ui.dtReplyBodyMode === 'edit' && !opts?.lockDraft) {
-        const ta = $('#dtReplyText');
-        if (ta && document.activeElement !== ta) {
-          ta.focus();
-          try { ta.setSelectionRange(0, 0); } catch {}
-          ta.scrollTop = 0;
-        }
+      if (!opts?.lockDraft && !initialText.trim()) {
+        const { wysiwyg, textarea, isSrc } = getDtReplyEditorEls();
+        const ed = isSrc ? textarea : wysiwyg;
+        if (ed && document.activeElement !== ed) ed.focus();
       }
     }, 40);
   }
@@ -31833,6 +31894,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (engEl) engEl.textContent = isAuto ? 'AI 正在自动提炼为钉钉回复...' : 'AI 正在润色...';
 
     try {
+      const activeQuoteOn = Boolean(canQuoteCurrentDtTarget() && $('#dtQuoteToggle')?.checked);
       const res = await callBackend('polishDingTalkReply', {
         taskId: reqTaskId,
         draft: sourceDraft,
@@ -31840,6 +31902,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         customPrompt: reqCustom,
         target: reqTarget,
         engine: reqEngine,
+        refMsgId: activeQuoteOn ? (ui.dtReplyCtx?.refMsgId || '') : '',
+        refSenderName: ui.dtReplyCtx?.refSenderName || '',
+        refText: ui.dtReplyCtx?.refText || '',
+        mentions: ui.dtReplyMode === 'group'
+          ? (ui.dtReplyMentions || []).map(m => m.name || m.openDingTalkId).filter(Boolean)
+          : [],
       });
       if (ui.dtPolishInFlight[key] !== seq) return;
       delete ui.dtPolishInFlight[key];
@@ -31862,8 +31930,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           ui.dtReplyDrafts[key] = d;
           persistDtReplyDraftsToSession();
           if (isSameModalOpen && $('#dtReplyText')) {
-            $('#dtReplyText').value = res.reply;
-            if (ui.dtReplyBodyMode === 'preview') renderDtReplyPreview();
+            setDtReplyEditorContent(res.reply, reqTaskId);
             renderDtReplyMeta();
             syncDtSendBtnState();
           }
@@ -31891,10 +31958,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         persistDtReplyDraftsToSession();
 
         if (isSameModalOpen) {
-          if ($('#dtReplyText')) $('#dtReplyText').value = res.reply;
+          setDtReplyEditorContent(res.reply, reqTaskId);
           if (engEl) engEl.textContent = badge;
           renderDtVersionBar();
-          if (ui.dtReplyBodyMode === 'preview') renderDtReplyPreview();
           renderDtReplyMeta();
           syncDtSendBtnState();
           if (reqStyle === 'my_voice' && !ui.snap?.dingTalkVoiceProfile?.ready) {
@@ -32226,7 +32292,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             ` : ''}
             ${files.length ? `
               <div class="cp-ctx-files">
-                ${files.slice(0, 10).map(f => `<span class="att-pill">${esc(f.name)} ${esc(f.add)} ${esc(f.del)}</span>`).join('')}
+                ${files.slice(0, 10).map(f => {
+                  const fullPath = String(f.name || '');
+                  const slashIdx = Math.max(fullPath.lastIndexOf('/'), fullPath.lastIndexOf('\\'));
+                  const dirPart = slashIdx >= 0 ? fullPath.slice(0, slashIdx + 1) : '';
+                  const basePart = slashIdx >= 0 ? fullPath.slice(slashIdx + 1) : fullPath;
+                  return `<span class="cp-file-chip" title="${esc(fullPath)}">${dirPart ? `<span class="cp-file-dir">${esc(dirPart)}</span>` : ''}<span class="cp-file-base">${esc(basePart)}</span><span class="cp-file-stat"><span class="cp-stat-add">${esc(f.add || '')}</span><span class="cp-stat-del">${esc(f.del || '')}</span></span></span>`;
+                }).join('')}
               </div>
             ` : ''}
           </div>
@@ -32961,9 +33033,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const imgItems = [...(e.clipboardData?.items || [])].filter(it => it.kind === 'file');
       const plain = e.clipboardData?.getData('text/plain');
       const isEtWys = inWysiwyg.id === 'etDescWysiwyg' || inWysiwyg.id === 'etNotesWysiwyg';
+      const isDtWys = inWysiwyg.id === 'dtReplyWysiwyg';
       if (imgItems.length && !plain) {
-        if (isEtWys) {
-          // Let #editTaskModal's file/screenshot paste handler below attach the image cleanly!
+        if (isEtWys || isDtWys) {
+          // Let #editTaskModal or #dingTalkReplyModal's file/screenshot paste handler below attach the image cleanly!
         } else {
           e.preventDefault();
           toast('评论框请使用任务附件区添加图片或文件');
@@ -32985,6 +33058,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           } else if (inWysiwyg.id === 'etNotesWysiwyg') {
             const ta = $('#etExtraNotes');
             if (ta) ta.value = htmlToMarkdown(inWysiwyg);
+          } else if (isDtWys) {
+            const ta = $('#dtReplyText');
+            if (ta) ta.value = htmlToMarkdown(inWysiwyg);
+            saveDtReplyDraftState({ editedText: true, debounce: true });
           }
         }
         return;
@@ -33131,6 +33208,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           syncCommentSubmitBtn(dropWysiwyg);
         }
         if (dropWysiwyg.id === 'cmtEditWysiwyg' && ui.editingComment) ui.editingComment.content = htmlToMarkdown(dropWysiwyg);
+        if (dropWysiwyg.id === 'dtReplyWysiwyg') {
+          const ta = $('#dtReplyText');
+          if (ta) ta.value = htmlToMarkdown(dropWysiwyg);
+          saveDtReplyDraftState({ editedText: true, debounce: true });
+        }
       }
       return;
     }
@@ -34184,13 +34266,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     saveDtReplyDraftState({ touchedTarget: true, touchedMentions: clearedMentions, debounce: true });
   });
   $('#dtReplyText')?.addEventListener('input', () => saveDtReplyDraftState({ editedText: true, debounce: true }));
-  $('#dtReplyText')?.addEventListener('keydown', e => {
-    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-      e.preventDefault();
-      const btn = $('#btnDtSend');
-      if (btn && !btn.disabled) btn.click();
-    }
-  });
   $('#dtCustomPrompt')?.addEventListener('input', () => saveDtReplyDraftState({ debounce: true }));
   $('#dtCustomPrompt')?.addEventListener('keydown', e => {
     if (e.key === 'Enter' && !e.isComposing) {
@@ -34200,6 +34275,30 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
   });
   $('#dtQuoteToggle')?.addEventListener('change', () => saveDtReplyDraftState({ touchedQuote: true }));
+  $('#dtQuoteSelect')?.addEventListener('change', e => {
+    const pickedMsgId = String(e.target?.value || '').trim();
+    const ctx = ui.dtReplyCtx;
+    if (!pickedMsgId || !ctx || !Array.isArray(ctx.quoteCandidates)) return;
+    const cand = ctx.quoteCandidates.find(c => c.msgId === pickedMsgId);
+    if (!cand) return;
+    ctx.refMsgId = cand.msgId;
+    if (cand.convId) ctx.refConvId = cand.convId;
+    ctx.refSenderId = cand.senderId || '';
+    ctx.refSenderName = cand.senderName || '';
+    ctx.refText = cand.text || '';
+    const key = dtDraftKey(ui.dtReplyTaskId);
+    const curSaved = ui.dtReplyDrafts[key] || {};
+    if (!curSaved.userTouchedMentions && ui.dtReplyMode === 'group') {
+      let sid = cand.senderId || '';
+      let sname = cand.senderName || '';
+      if (!sid && sname) sid = findDtPersonIdByName(sname);
+      if (sid) {
+        ui.dtReplyMentions = [{ openDingTalkId: sid, name: sname || sid }];
+      }
+    }
+    renderDtReplyControls();
+    saveDtReplyDraftState({ touchedQuote: true });
+  });
   $('#dtAiTag')?.addEventListener('change', () => saveDtReplyDraftState());
   $('#dtMentionSearch')?.addEventListener('focus', () => {
     renderDtMentionPicker(true);
@@ -34895,6 +34994,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (mentionState.items.length) { e.preventDefault(); insertMentionMember(mentionState.activeIdx); return; }
       }
       if (e.key === 'Escape') { e.preventDefault(); closeMentionMenu(); return; }
+    }
+    if (topModal?.id === 'dingTalkReplyModal') {
+      const dtId = e.target?.id || '';
+      if (dtId === 'dtReplyWysiwyg' || dtId === 'dtReplyText') {
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') { e.preventDefault(); applyMdFormat('dt-reply', 'bold'); return; }
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'i') { e.preventDefault(); applyMdFormat('dt-reply', 'italic'); return; }
+        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+          e.preventDefault();
+          const btn = $('#btnDtSend');
+          if (btn && !btn.disabled) btn.click();
+          return;
+        }
+      }
     }
     if (topModal?.id === 'editTaskModal') {
       const etId = e.target?.id || '';
@@ -35662,6 +35774,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const prevAssignee = snapTask.sourceAssignee || '';
     const prevAssigneeId = snapTask.sourceAssigneeId || '';
     const isAssigneeEdit = patch.assignee !== undefined || patch.assigneeId !== undefined || Boolean(patch.reclaimToSelf);
+    const isBatchTask = Array.isArray(snapTask.subtasks) && snapTask.subtasks.length > 0;
+    const isRemoteStatusSync = isStatusEdit && (snapTask.source === 'yunxiao' || isDidaSyncedTask(snapTask));
+    const statusSidLow = String(patch.statusId || '').trim().toLowerCase();
+    const statusNameTrim = String(patch.statusName || '').trim();
+    const isCancelTarget = isStatusEdit && (
+      statusSidLow === 'cancelled' || statusSidLow === 'abandoned' ||
+      statusNameTrim === '已中止' || statusNameTrim === '已取消' || statusNameTrim === '暂不修复' || statusNameTrim === '已放弃'
+    );
+    const isDoneTarget = isStatusEdit && !isCancelTarget && isTerminalStatusOption(patch.statusId, patch.statusName);
+    const isInboxTarget = isStatusEdit && (
+      statusSidLow === 'inbox' || statusSidLow === 'undone' || statusNameTrim === '待派发' || statusNameTrim === '未完成'
+    );
+    const optimisticTargetSt = isDoneTarget ? 'done' : (isCancelTarget ? 'cancelled' : (isInboxTarget ? 'inbox' : ''));
     const req = {
       taskId: snapTask.id,
       title: patch.title !== undefined ? patch.title : (snapTask.title || ''),
@@ -35679,9 +35804,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       progress: patch.progress !== undefined ? patch.progress : (snapTask.progress || 0),
       hasProgress: patch.hasProgress !== undefined ? patch.hasProgress : false,
       preserveOmittedBody: patch.description === undefined && patch.extraNotes === undefined,
-      lean: !isStatusEdit,
+      lean: !isStatusEdit || (!isBatchTask && !isAssigneeEdit),
       asyncSync: !isStatusEdit,
     };
+    let optStatusPromo = null;
     if (!isStatusEdit) {
       const optimistic = {
         ...snapTask,
@@ -35706,12 +35832,23 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           renderFocus();
         }
       }
+    } else if (optimisticTargetSt && optimisticTargetSt !== prevSt && prevSt !== 'archived') {
+      optStatusPromo = beginOptimisticTaskPromotion(taskId, {
+        fromStatuses: [prevSt],
+        nextSt: optimisticTargetSt,
+        nextPhase: statusNameTrim || (optimisticTargetSt === 'done' ? '已完成' : (optimisticTargetSt === 'cancelled' ? '已中止' : '待派发')),
+        ttlMs: 25000,
+      });
+      if (isRemoteStatusSync) {
+        toast(`正在同步流转「${statusNameTrim || '已完成'}」…`);
+      }
     }
 
     const prev = ui.inlinePatchQueue[taskId] || Promise.resolve();
     const run = prev.catch(() => {}).then(async () => {
       try {
         const res = await callBackend('editTask', req);
+        optStatusPromo?.commit();
         const isLatest = ui.inlinePatchQueue[taskId] === run;
         if (res?.stateVersion && Number(res.stateVersion) > (ui.appliedStateVersion || 0)) {
           ui.appliedStateVersion = Number(res.stateVersion);
@@ -35725,8 +35862,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         );
         const justCompletedViaStatus = Boolean(
           isLatest && isStatusEdit && !opts.skipUndo &&
-          prevSnap.st !== 'done' && prevSnap.st !== 'archived' &&
-          nextTask && nextTask.st === 'done'
+          prevSnap.st !== 'done' && prevSnap.st !== 'cancelled' && prevSnap.st !== 'archived' &&
+          nextTask && (nextTask.st === 'done' || nextTask.st === 'cancelled')
         );
         if (isLatest) {
           if (justHandedOffActive) {
@@ -35765,19 +35902,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               }
             }
           } else if (justCompletedViaStatus) {
-            if (res?.snapshot) {
-              handleTasksCompleted([prevSnap], res.snapshot, { label: patch.statusName || '已完成' });
-            } else {
-              applyTaskDelta(nextTask, res.stateVersion, { metaOnly: false, preserveHydrated: true });
-              const stageRect = $('#mainStage')?.getBoundingClientRect?.();
-              requestAnimationFrame(() => {
-                playTaskCompletionCelebration(prevSnap, {
-                  count: 1,
-                  label: patch.statusName || '已完成',
-                  fromRect: stageRect,
-                });
-              });
-            }
+            handleTasksCompleted([prevSnap], res?.snapshot || res, {
+              label: patch.statusName || (nextTask?.st === 'cancelled' ? '已中止' : '已完成'),
+            });
           } else if (nextTask && !res?.snapshot) {
             applyTaskDelta(nextTask, res.stateVersion, { metaOnly: isMetaOnly && !isAssigneeEdit, preserveHydrated: true });
           } else if (res?.snapshot) {
@@ -35834,6 +35961,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         }
         return true;
       } catch (err) {
+        optStatusPromo?.rollback();
         // Rollback optimistic change on failure (only if no newer edit superseded this one)
         if (ui.inlinePatchQueue[taskId] === run && !isStatusEdit) {
           const curIdx = (ui.snap?.tasks || []).findIndex(x => x.id === taskId);
@@ -37095,11 +37223,16 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   });
 
   // Close inline popover & context menu when outer containers scroll
+  // Ignore live terminal/stream background auto-scrolls so they never dismiss an open right-click menu.
   document.addEventListener('scroll', e => {
-    if ($('#inlineEditPop')?.classList.contains('open') && !e.target?.closest?.('#inlineEditPop')) {
+    const tgt = e.target;
+    if (tgt && tgt !== document && tgt.closest?.('#termScreenBody, #streamScroll, .m-pane-body, .term-body')) {
+      return;
+    }
+    if ($('#inlineEditPop')?.classList.contains('open') && !tgt?.closest?.('#inlineEditPop')) {
       closeInlinePop();
     }
-    if ($('#taskCtxMenu')?.classList.contains('open') && !e.target?.closest?.('#taskCtxMenu')) {
+    if ($('#taskCtxMenu')?.classList.contains('open') && !tgt?.closest?.('#taskCtxMenu')) {
       closeTaskCtxMenu();
     }
   }, true);
@@ -38175,10 +38308,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               tObj.starred = prevStar;
             }
           }
-          if (targetStar && changed.length) {
-            ui.showStarred = true;
-            ui._sbForceCollapsed?.delete('starred');
-          }
           ui.batchChecked = ui.batchChecked.filter(id => !ids.includes(id));
           ui.snapSeq++;
           renderSidebar();
@@ -38250,7 +38379,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const tCur = (ui.snap?.tasks || []).find(x => x.id === tid);
       closeTaskCtxMenu();
       if (tCur && Array.isArray(tCur.subtasks) && tCur.subtasks.length > 0 && isTerminalStatusOption(sid, sname)) {
-        openCloseTaskModal(tCur);
+        openCloseTaskModal(tCur, tCur.st === 'review' ? { mode: 'accept', writeback: true, note: cleanLegacyWritebackText(tCur.wb || '') } : {});
         return;
       }
       await saveInlineTaskPatch(tid, { statusId: sid, statusName: sname });
@@ -43635,20 +43764,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (jumpTask) {
       const tid = jumpTask.dataset.autoJumpTask;
       if (tid) {
-        const targetTask = (ui.snap?.tasks || []).find(x => x.id === tid);
-        if (targetTask) {
-          if (isAutomationTask(targetTask) && targetTask.st !== 'archived') {
-            ui.showAutoTasks = true;
-            ui._sbForceCollapsed?.delete?.('autoTasks');
-          } else if (targetTask.st === 'done' || targetTask.st === 'failed' || targetTask.st === 'cancelled') {
-            ui.showHistory = true;
-            ui._sbForceCollapsed?.delete?.('history');
-          } else if (targetTask.st === 'archived') {
-            ui.showArchived = true;
-            ui.showArchivedGrp = true;
-            ui._sbForceCollapsed?.delete?.('archived');
-          }
-        }
         ui.selectedId = tid;
         activatePanel('tasks');
         notifyBackendFocusTask(tid, false);
@@ -45692,8 +45807,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const nextStar = !prevStar;
       tObj.starred = nextStar;
       if (nextStar) {
-        ui.showStarred = true;
-        ui._sbForceCollapsed?.delete('starred');
         if (ui.batchChecked.includes(tid)) ui.batchChecked = ui.batchChecked.filter(x => x !== tid);
       }
       ui.snapSeq++;
@@ -45717,10 +45830,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             const undoStar = !nowStarred;
             const target = (ui.snap?.tasks || []).find(x => x.id === tid);
             if (target) target.starred = undoStar;
-            if (undoStar) {
-              ui.showStarred = true;
-              ui._sbForceCollapsed?.delete('starred');
-            }
             ui.snapSeq++;
             renderSidebar();
             syncFocusStarHeader(tid, undoStar);
@@ -45774,18 +45883,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ui.lastSidebarSig = '';
       ui.lastSidebarStructSig = '';
     }
-    if (item.starred) { ui.showStarred = true; ui._sbForceCollapsed?.delete('starred'); }
-    else if (isAutomationTask(item) && item.st !== 'archived' && !isHandedOffTask(item)) { ui.showAutoTasks = true; ui._sbForceCollapsed?.delete('autoTasks'); }
-    else if (item.st === 'done' || item.st === 'failed' || item.st === 'cancelled') { ui.showHistory = true; ui.showOlderHistory = true; ui.histAutoCollapsedSig = ''; ui._sbForceCollapsed?.delete('history'); }
-    else if (isHandedOffTask(item)) { ui.showHandedOff = true; ui._sbForceCollapsed?.delete('handedOff'); }
-    else if (item.st === 'archived') { ui.showArchived = true; ui.showArchivedGrp = true; ui._sbForceCollapsed?.delete('archived'); }
-    else if (item.st === 'shelved') { ui.showShelved = true; ui._sbForceCollapsed?.delete('shelved'); }
-    else if (item.st === 'inbox') {
-      if (getTaskSplitChildCount(item) > 0) { ui.showSplitTrack = true; ui._sbForceCollapsed?.delete('splitTrack'); }
-      else { ui.showInbox = true; ui._sbForceCollapsed?.delete('inbox'); }
-    }
-    else if (item.st === 'running' || item.st === 'queued') { ui.showActive = true; }
-    else if (item.st === 'needs_me' || item.st === 'paused' || item.st === 'review') { ui.showAttn = true; }
 
     // If active sidebar filters hide the target task (e.g. jumping to child while filtered by `已拆分` or vice versa),
     // relax conflicting filters automatically so the user ALWAYS lands on the target cleanly in BOTH main stage and sidebar!

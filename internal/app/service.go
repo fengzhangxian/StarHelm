@@ -173,6 +173,16 @@ func (s *Service) leanTaskDelta(ctx context.Context, taskID string, extra map[st
 	for k, v := range extra {
 		out[k] = v
 	}
+	// Terminal tasks (done/cancelled/archived) do not need heavy LiveScreen/Steps or remote Relay
+	// blob hydration (which can block up to 15s) right after accept/close/edit completion.
+	if s.store != nil {
+		if meta, mErr := s.store.GetTaskMeta(ctx, taskID); mErr == nil && meta != nil &&
+			(meta.Status == domain.StatusDone || meta.Status == domain.StatusCancelled || meta.Status == domain.StatusArchived) {
+			out["task"] = meta
+			out["stateVersion"] = s.sched.CurrentStateVersion()
+			return out
+		}
+	}
 	if tk, err := s.sched.TaskDetail(ctx, taskID); err == nil && tk != nil {
 		out["task"] = tk
 	} else if tk2, err2 := s.store.GetTask(ctx, taskID); err2 == nil && tk2 != nil {
@@ -2753,9 +2763,12 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &req); err != nil {
 			return nil, err
 		}
+		if strings.TrimSpace(req.StatusID) != "" || strings.TrimSpace(req.StatusName) != "" {
+			s.bestEffortAbortRemoteActiveTask(ctx, req.TaskID)
+		}
 		task, err := s.sched.EditTask(ctx, req)
 		if req.Lean && err == nil {
-			return map[string]any{"task": task, "stateVersion": s.sched.CurrentStateVersion()}, nil
+			return s.leanTaskDelta(ctx, req.TaskID, nil), nil
 		}
 		snap, _ := s.sched.Snapshot(ctx)
 		if err != nil {
@@ -4569,47 +4582,55 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			return nil, err
 		}
 		if remote, ok := s.resolveOrDiscoverRemoteTaskOwner(ctx, p.TaskID); ok {
-			s.ensureRemoteScreenStream(ctx, remote)
-			if connMgr := s.currentConnectManager(); connMgr != nil {
-				connMgr.PokeRemoteTaskScreenWatch(remote.TaskID)
-			}
-			payload := map[string]any{
-				"taskId":                remote.TaskID,
-				"syncKey":               remote.SyncKey,
-				"writeback":             p.Writeback,
-				"note":                  p.Note,
-				"statusId":              p.StatusID,
-				"statusName":            p.StatusName,
-				"subtaskIds":            p.SubtaskIDs,
-				"subtaskStatuses":       p.SubtaskStatuses,
-				"releaseStage":          p.ReleaseStage,
-				"releaseBatch":          p.ReleaseBatch,
-				"releaseNotes":          p.ReleaseNotes,
-				"directProd":            p.DirectProd,
-				"markSourceReleasedIds": p.MarkSourceReleasedIDs,
-			}
-			if p.SubtaskIDs != nil && len(*p.SubtaskIDs) > 0 {
-				subSKs := make([]string, len(*p.SubtaskIDs))
-				for i, sid := range *p.SubtaskIDs {
-					subSKs[i] = s.resolveTaskSyncKey(ctx, sid, nil)
+			var (
+				resp connectproto.MobileRPCResponse
+				err  error
+			)
+			if s.isKnownOfflineDesktopPeer(ctx, remote.OwnerHostID) {
+				err = &connect.PeerUnreachableError{HostID: remote.OwnerHostID, HostName: remote.OwnerName, Reason: "peer_offline"}
+			} else {
+				payload := map[string]any{
+					"taskId":                remote.TaskID,
+					"syncKey":               remote.SyncKey,
+					"writeback":             p.Writeback,
+					"note":                  p.Note,
+					"statusId":              p.StatusID,
+					"statusName":            p.StatusName,
+					"subtaskIds":            p.SubtaskIDs,
+					"subtaskStatuses":       p.SubtaskStatuses,
+					"releaseStage":          p.ReleaseStage,
+					"releaseBatch":          p.ReleaseBatch,
+					"releaseNotes":          p.ReleaseNotes,
+					"directProd":            p.DirectProd,
+					"markSourceReleasedIds": p.MarkSourceReleasedIDs,
 				}
-				payload["subtaskSyncKeys"] = subSKs
-			}
-			if len(p.SubtaskStatuses) > 0 {
-				stSKs := make([]string, len(p.SubtaskStatuses))
-				for i, st := range p.SubtaskStatuses {
-					stSKs[i] = s.resolveTaskSyncKey(ctx, st.TaskID, nil)
+				if p.SubtaskIDs != nil && len(*p.SubtaskIDs) > 0 {
+					subSKs := make([]string, len(*p.SubtaskIDs))
+					for i, sid := range *p.SubtaskIDs {
+						subSKs[i] = s.resolveTaskSyncKey(ctx, sid, nil)
+					}
+					payload["subtaskSyncKeys"] = subSKs
 				}
-				payload["subtaskStatusSyncKeys"] = stSKs
-			}
-			if len(p.MarkSourceReleasedIDs) > 0 {
-				msSKs := make([]string, len(p.MarkSourceReleasedIDs))
-				for i, mid := range p.MarkSourceReleasedIDs {
-					msSKs[i] = s.resolveTaskSyncKey(ctx, mid, nil)
+				if len(p.SubtaskStatuses) > 0 {
+					stSKs := make([]string, len(p.SubtaskStatuses))
+					for i, st := range p.SubtaskStatuses {
+						stSKs[i] = s.resolveTaskSyncKey(ctx, st.TaskID, nil)
+					}
+					payload["subtaskStatusSyncKeys"] = stSKs
 				}
-				payload["markSourceReleasedSyncKeys"] = msSKs
+				if len(p.MarkSourceReleasedIDs) > 0 {
+					msSKs := make([]string, len(p.MarkSourceReleasedIDs))
+					for i, mid := range p.MarkSourceReleasedIDs {
+						msSKs[i] = s.resolveTaskSyncKey(ctx, mid, nil)
+					}
+					payload["markSourceReleasedSyncKeys"] = msSKs
+				}
+				acceptTimeout := 12 * time.Second
+				if !p.Writeback {
+					acceptTimeout = 6 * time.Second
+				}
+				resp, err = s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "mobile.reviewAccept", payload, acceptTimeout)
 			}
-			resp, err := s.callRemoteOwnerAction(ctx, remote.OwnerHostID, "mobile.reviewAccept", payload, 25*time.Second)
 			if err != nil {
 				if !isPeerUnreachable(err) {
 					return nil, err
@@ -5577,6 +5598,8 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			MergedTaskIDs         []string                       `json:"mergedTaskIds"`
 			MergedTaskIDsExplicit bool                           `json:"mergedTaskIdsExplicit"`
 			AnalyzeOnly           bool                           `json:"analyzeOnly"`
+			ClarifyFollowUp       bool                           `json:"clarifyFollowUp"`
+			PreserveDraftItems    bool                           `json:"preserveDraftItems"`
 			IgnoreAmbiguityBlock  bool                           `json:"ignoreAmbiguityBlock"`
 			AmbiguityPolicy       string                         `json:"ambiguityPolicy"`
 			Clarifications        []domain.SplitClarificationItem `json:"clarifications"`
@@ -5612,6 +5635,8 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			MergedTaskIDs:         p.MergedTaskIDs,
 			MergedTaskIDsExplicit: p.MergedTaskIDsExplicit,
 			AnalyzeOnly:           p.AnalyzeOnly,
+			ClarifyFollowUp:       p.ClarifyFollowUp,
+			PreserveDraftItems:    p.PreserveDraftItems,
 			IgnoreAmbiguityBlock:  p.IgnoreAmbiguityBlock,
 			AmbiguityPolicy:       p.AmbiguityPolicy,
 			Clarifications:        p.Clarifications,
@@ -5662,6 +5687,8 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			MergedTaskIDs         []string                       `json:"mergedTaskIds"`
 			MergedTaskIDsExplicit bool                           `json:"mergedTaskIdsExplicit"`
 			AnalyzeOnly           bool                           `json:"analyzeOnly"`
+			ClarifyFollowUp       bool                           `json:"clarifyFollowUp"`
+			PreserveDraftItems    bool                           `json:"preserveDraftItems"`
 			IgnoreAmbiguityBlock  bool                           `json:"ignoreAmbiguityBlock"`
 			AmbiguityPolicy       string                         `json:"ambiguityPolicy"`
 			Clarifications        []domain.SplitClarificationItem `json:"clarifications"`
@@ -5697,6 +5724,8 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			MergedTaskIDs:         p.MergedTaskIDs,
 			MergedTaskIDsExplicit: p.MergedTaskIDsExplicit,
 			AnalyzeOnly:           p.AnalyzeOnly,
+			ClarifyFollowUp:       p.ClarifyFollowUp,
+			PreserveDraftItems:    p.PreserveDraftItems,
 			IgnoreAmbiguityBlock:  p.IgnoreAmbiguityBlock,
 			AmbiguityPolicy:       p.AmbiguityPolicy,
 			Clarifications:        p.Clarifications,

@@ -679,3 +679,198 @@ func TestEnsureMentionPlaceholdersAvoidsDuplicateAtName(t *testing.T) {
 		t.Fatalf("expected missing mention <@oid_oyw_002> prepended, got %q", got)
 	}
 }
+
+func TestResolveDingTalkReplyContextPrefersFedLinkedContextOverOldAnchor(t *testing.T) {
+	oldDir, oldKnown := dtDirCache, dtKnownPeople
+	t.Cleanup(func() {
+		dtDirMu.Lock()
+		dtDirCache = oldDir
+		dtKnownPeople = oldKnown
+		dtDirMu.Unlock()
+	})
+	dtDirMu.Lock()
+	dtDirCache = domain.DingTalkDirectory{
+		Groups: []domain.DingTalkGroupOption{
+			{ID: "cidOonaGrp==", Name: "OONA 开发沟通群", MemberCount: 18},
+		},
+		People: []domain.DingTalkPersonOption{
+			{OpenDingTalkID: "oid_protea", Name: "李婷婷", Nick: "Protea", DisplayName: "李婷婷", GroupName: "OONA 开发沟通群"},
+			{OpenDingTalkID: "oid_wjj", Name: "伍娟娟", DisplayName: "伍娟娟", GroupName: "OONA 开发沟通群"},
+			{OpenDingTalkID: "oid_self", Name: "冯彰显", Nick: "黄芥子", DisplayName: "冯彰显(黄芥子)", GroupName: "OONA 开发沟通群"},
+		},
+	}
+	dtKnownPeople = nil
+	dtDirMu.Unlock()
+
+	now := time.Now().UTC()
+	fedAt := now.Add(-1 * time.Minute)
+	task := &domain.Task{
+		ID:               "dt_multi_round",
+		Source:           domain.SourceDingTalkDida,
+		Title:            "排查 OONA iPad 作品无法保存的影响范围",
+		SourceChannel:    "OONA 开发沟通群",
+		SourceRequester:  "Protea",
+		DingTalkConvType: "group",
+		DingTalkSenderID: "oid_protea",
+		DingTalkAnchor:   "dingtalk:cidOonaGrp==:msg_old_protea",
+		Description:      "原话\n@冯彰显 看下是个例还是大面积\n\ndingtalk:cidOonaGrp==:msg_old_protea",
+		Fields: []domain.TaskField{
+			{Key: "原话", Value: "@冯彰显 看下是个例还是大面积"},
+		},
+		LinkedContexts: []domain.LinkedContext{
+			{
+				ID:         "lc_self",
+				Kind:       "dingtalk",
+				State:      "confirmed",
+				CID:        "cidOonaGrp==",
+				MsgID:      "msg_self_1502",
+				Channel:    "OONA 开发沟通群",
+				Author:     "冯彰显(黄芥子)",
+				Detail:     "【进展】确认强杀重启 App 无法恢复。",
+				OccurredAt: "12-26 15:02",
+				UpdatedAt:  now.Add(-20 * time.Hour),
+			},
+			{
+				ID:           "lc_wjj_1226",
+				Kind:         "dingtalk",
+				State:        "confirmed",
+				CID:          "cidOonaGrp==",
+				MsgID:        "msg_wjj_1226",
+				Channel:      "OONA 开发沟通群",
+				Author:       "伍娟娟",
+				Detail:       "【进展】伍娟娟已完成 Android、iOS 和 iPad 复测，均未发现保存失败，待确认是否直接发版并观察线上数据。",
+				OccurredAt:   "12-26 20:35",
+				UpdatedAt:    now.Add(-15 * time.Hour),
+				FedToAgentAt: &fedAt,
+			},
+			{
+				ID:         "lc_wjj_1227",
+				Kind:       "dingtalk",
+				State:      "confirmed",
+				CID:        "cidOonaGrp==",
+				MsgID:      "msg_wjj_1227",
+				Channel:    "OONA 开发沟通群",
+				Author:     "伍娟娟",
+				Detail:     "【进展】伍娟娟已完成 V1.4.1 三端回归，请继续关注线上保存失败数据。",
+				OccurredAt: "12-27 13:26",
+				UpdatedAt:  now.Add(-2 * time.Hour),
+			},
+		},
+		Steps: []domain.StepEvent{
+			{
+				Kind:  "USER",
+				Title: "【新增关联上下文 · 请结合以下最新信息继续处理】\n- [钉钉] · OONA 开发沟通群 · 伍娟娟 (12-26 20:35)\n  内容：【进展】伍娟娟已完成 Android、iOS 和 iPad 复测，均未发现保存失败，待确认是否直接发版并观察线上数据。",
+			},
+			{
+				Kind:  "OUT",
+				Title: "已结合伍娟娟 12-26 20:35 的三端复测通过记录，复查了最新生产线上数据：\n\n### 核心结论\n- 1.4.1+698 保存成功率 97.86%，增量协议错误全部为 0。\n- 当前无需改动生产配置或发版，继续观察即可。",
+			},
+		},
+	}
+
+	cfg := domain.AppSettings{
+		DWSPath:             "/nonexistent/dws-binary",
+		DingTalkSelfAliases: []string{"冯彰显", "黄芥子"},
+	}
+	got, err := ResolveDingTalkReplyContext(context.Background(), cfg, task)
+	if err != nil {
+		t.Fatalf("ResolveDingTalkReplyContext error: %v", err)
+	}
+	if !got.CanQuote || got.RefMsgID != "msg_wjj_1226" {
+		t.Fatalf("expected active quote to switch to fed linked message msg_wjj_1226, got canQuote=%v refMsgID=%q", got.CanQuote, got.RefMsgID)
+	}
+	if got.RefSenderName != "伍娟娟" {
+		t.Fatalf("expected RefSenderName=伍娟娟, got %q", got.RefSenderName)
+	}
+	if !strings.Contains(got.RefText, "待确认是否直接发版") || strings.Contains(got.RefText, "个例还是大面积") {
+		t.Fatalf("expected RefText from 伍娟娟 follow-up, got %q", got.RefText)
+	}
+	if len(got.DefaultMentions) == 0 || got.DefaultMentions[0].OpenDingTalkID != "oid_wjj" {
+		t.Fatalf("expected DefaultMentions to @伍娟娟 (oid_wjj), got %+v", got.DefaultMentions)
+	}
+	if len(got.QuoteCandidates) != 3 {
+		t.Fatalf("expected 3 quote candidates (fed + newer + original, excluding self), got %d: %+v", len(got.QuoteCandidates), got.QuoteCandidates)
+	}
+	for _, c := range got.QuoteCandidates {
+		if c.MsgID == "msg_self_1502" {
+			t.Fatalf("self-authored linked context must not appear in QuoteCandidates: %+v", got.QuoteCandidates)
+		}
+	}
+}
+
+func TestBuildPolishPromptPrioritizesActiveFollowUpOverOldTaskDescription(t *testing.T) {
+	task := &domain.Task{
+		ID:              "dt_multi_round_polish",
+		Source:          domain.SourceDingTalkDida,
+		Title:           "排查 OONA iPad 作品无法保存的影响范围",
+		SourceChannel:   "OONA 开发沟通群",
+		SourceRequester: "Protea",
+		DingTalkAnchor:  "dingtalk:cidOonaGrp==:msg_old_protea",
+		Description:     "原话\n@冯彰显 看下是个例还是大面积",
+		Summary:         "当前无需改动生产配置或发版，1.4.1+698 保存成功率 97.86%，增量错误全部为 0。",
+	}
+	prompt := buildPolishPrompt(domain.AppSettings{}, task, domain.PolishReplyRequest{
+		TaskID:        task.ID,
+		Draft:         task.Summary,
+		Style:         "my_voice",
+		Target:        "OONA 开发沟通群",
+		RefMsgID:      "msg_wjj_1226",
+		RefSenderName: "伍娟娟",
+		RefText:       "伍娟娟已完成 Android、iOS 和 iPad 复测，均未发现保存失败，待确认是否直接发版并观察线上数据。",
+		Mentions:      []string{"伍娟娟"},
+	}, "我的口吻", "像本人自然沟通")
+
+	if !strings.Contains(prompt, "【本次正在直接回复的最新消息（请正面回应此消息）】") {
+		t.Fatalf("expected active reply section in prompt")
+	}
+	if !strings.Contains(prompt, "伍娟娟") || !strings.Contains(prompt, "待确认是否直接发版") {
+		t.Fatalf("expected 伍娟娟 follow-up text in prompt, got:\n%s", prompt)
+	}
+	if strings.Contains(prompt, "看下是个例还是大面积") {
+		t.Fatalf("old task description must not pollute prompt when newer active reply RefText is present:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "【群内已自动挂载的 @对象】伍娟娟") {
+		t.Fatalf("expected auto-mounted @mentions hint in prompt")
+	}
+}
+
+func TestExtractLatestAgentReplyDraftSkipsInProgressSpinnerAndTips(t *testing.T) {
+	liveScreen := strings.Join([]string{
+		"> 请复查 1.4.0 复盘报告并对齐数据",
+		"已完成复查：1.4.0 网关 5xx 占比修正为 0.017%，实质异常为 47 次，全量目录与时间线校验通过。",
+		"",
+		"> 再次审查，确认内容没有问题",
+		"⣿ Editing files...",
+		"  └ Tip: You can switch conversations with /resume.",
+		"────────────────────────────────────────",
+		">",
+		"────────────────────────────────────────",
+		"esc to cancel   auto · Gemini Neon · high",
+	}, "\n")
+
+	got := ExtractLatestAgentReplyDraft(&domain.Task{
+		ID:         "tsk_spinner_test",
+		Title:      "OONA 1.4.0 生产发版与性能问题复盘报告",
+		LiveScreen: liveScreen,
+	})
+	if strings.Contains(got.Draft, "Editing files") || strings.Contains(got.Draft, "Tip:") || strings.Contains(got.Draft, "/resume") {
+		t.Fatalf("transient spinner/tip lines must be stripped from Draft, got %q", got.Draft)
+	}
+	if !strings.Contains(got.Draft, "0.017%") || !strings.Contains(got.Draft, "47 次") {
+		t.Fatalf("expected fallback to previous completed turn output, got %q", got.Draft)
+	}
+
+	// Also verify pure loading spinner screen yields empty liveTail and falls back to task.Summary
+	got2 := ExtractLatestAgentReplyDraft(&domain.Task{
+		ID:         "tsk_loading_only",
+		Title:      "复盘报告",
+		LiveScreen: "> 再次审查\n⣟ Loading...\n  └ Tip: Press /help for commands.\n",
+		Summary:    "报告已核对完毕，核心指标与线上数据一致。",
+	})
+	if strings.Contains(got2.Draft, "Loading") || strings.Contains(got2.Draft, "Tip:") {
+		t.Fatalf("loading spinner leaked into Draft: %q", got2.Draft)
+	}
+	if !strings.Contains(got2.Draft, "报告已核对完毕") {
+		t.Fatalf("expected fallback to Summary when live screen only has loading spinner, got %q", got2.Draft)
+	}
+}

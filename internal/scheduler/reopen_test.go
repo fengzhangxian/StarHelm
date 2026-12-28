@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -170,11 +171,16 @@ func TestSplitParentAutoPromoteAndReturnToTrack(t *testing.T) {
 	}
 	defer st.Close()
 
-	var readyEvents []map[string]any
+	var (
+		readyMu     sync.Mutex
+		readyEvents []map[string]any
+	)
 	sched := New(st, nil, nil, nil, nil, func(ev string, payload any) {
 		if ev == "split:parent_ready" {
 			if m, ok := payload.(map[string]any); ok {
+				readyMu.Lock()
 				readyEvents = append(readyEvents, m)
+				readyMu.Unlock()
 			}
 		}
 	})
@@ -225,8 +231,21 @@ func TestSplitParentAutoPromoteAndReturnToTrack(t *testing.T) {
 	if p2.Status != domain.StatusReview || !p2.SplitReadyPrompted {
 		t.Fatalf("expected parent auto-promoted to review with SplitReadyPrompted=true, got st=%s prompted=%v", p2.Status, p2.SplitReadyPrompted)
 	}
-	if len(readyEvents) != 1 || readyEvents[0]["taskId"] != parent.ID {
-		t.Fatalf("expected exactly 1 split:parent_ready event for %s, got %+v", parent.ID, readyEvents)
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for {
+		readyMu.Lock()
+		n := len(readyEvents)
+		readyMu.Unlock()
+		if n >= 1 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	readyMu.Lock()
+	gotReady := append([]map[string]any(nil), readyEvents...)
+	readyMu.Unlock()
+	if len(gotReady) != 1 || gotReady[0]["taskId"] != parent.ID {
+		t.Fatalf("expected exactly 1 split:parent_ready event for %s, got %+v", parent.ID, gotReady)
 	}
 
 	// 3. User returns parent back to Split Tracking (inbox) -> MUST NOT immediately bounce back to review!

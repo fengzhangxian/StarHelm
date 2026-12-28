@@ -1235,10 +1235,13 @@ func (o *orcaSession) Abort() error {
 		cancel()
 	}
 	// Send Ctrl+C to interrupt the running turn cleanly without destroying the Orca Desktop tab/history.
+	// Run asynchronously so CloseTask / ReviewAccept / EditTask never stall up to 2.5s waiting on the Orca CLI subprocess.
 	if sid != "" && !strings.HasPrefix(sid, "orca_session_id:") {
-		cCtx, cCancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
-		_, _, _ = runCmdSplitOutput(cCtx, "", "", exePath, "terminal", "send", "--terminal", sid, "--text", "\x03")
-		cCancel()
+		go func(bin, termSID string) {
+			cCtx, cCancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+			defer cCancel()
+			_, _, _ = runCmdSplitOutput(cCtx, "", "", bin, "terminal", "send", "--terminal", termSID, "--text", "\x03")
+		}(exePath, sid)
 	}
 	return nil
 }

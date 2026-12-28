@@ -819,6 +819,25 @@ func cloneSplitClarification(rep *domain.SplitClarificationReport) *domain.Split
 			}
 		}
 	}
+	if len(rep.DismissedItems) > 0 {
+		cp.DismissedItems = append([]domain.SplitClarificationDismissed(nil), rep.DismissedItems...)
+	}
+	if rep.Coverage != nil {
+		cov := *rep.Coverage
+		if len(rep.Coverage.InspectedRepos) > 0 {
+			cov.InspectedRepos = append([]string(nil), rep.Coverage.InspectedRepos...)
+		}
+		if len(rep.Coverage.CheckedFiles) > 0 {
+			cov.CheckedFiles = append([]string(nil), rep.Coverage.CheckedFiles...)
+		}
+		if len(rep.Coverage.ExternalLinks) > 0 {
+			cov.ExternalLinks = append([]string(nil), rep.Coverage.ExternalLinks...)
+		}
+		if len(rep.Coverage.BlindSpots) > 0 {
+			cov.BlindSpots = append([]string(nil), rep.Coverage.BlindSpots...)
+		}
+		cp.Coverage = &cov
+	}
 	return &cp
 }
 
@@ -1240,6 +1259,24 @@ func (s *Scheduler) StartSplitJob(ctx context.Context, taskID string, opts domai
 			rat := ""
 			if h.Proposal != nil {
 				rat = h.Proposal.Rationale
+				if len(sums) == 0 && h.Proposal.Clarification != nil {
+					clar := h.Proposal.Clarification
+					if rat == "" {
+						rat = clar.Summary
+					}
+					for _, ci := range clar.Items {
+						if len(sums) >= 6 {
+							break
+						}
+						sums = append(sums, fmt.Sprintf("[待澄清/%s] %s", intelFallbackStr(ci.Severity, "advisory"), intelTruncateRunes(ci.Question, 60)))
+					}
+					for _, di := range clar.DismissedItems {
+						if len(sums) >= 8 {
+							break
+						}
+						sums = append(sums, fmt.Sprintf("[已消除] %s", intelTruncateRunes(di.Question, 52)))
+					}
+				}
 			}
 			opts.RevisionHistory = append(opts.RevisionHistory, domain.SplitRevisionTurn{
 				Round:         h.Round,
@@ -1506,6 +1543,61 @@ func (m *splitJobManager) runProposalWorker(runCtx context.Context, taskID strin
 		if len(prop.InspectedRepos) == 0 && len(e.prevProposal.InspectedRepos) > 0 {
 			prop.InspectedRepos = append([]string(nil), e.prevProposal.InspectedRepos...)
 		}
+		if prop.Clarification != nil && prop.Clarification.Coverage != nil && !prop.Clarification.Coverage.CodeInspected {
+			cov := prop.Clarification.Coverage
+			cov.CodeInspected = true
+			if len(cov.InspectedRepos) == 0 {
+				cov.InspectedRepos = append([]string(nil), prop.InspectedRepos...)
+			}
+			if len(cov.CheckedFiles) == 0 && e.prevProposal.Clarification != nil && e.prevProposal.Clarification.Coverage != nil {
+				cov.CheckedFiles = append([]string(nil), e.prevProposal.Clarification.Coverage.CheckedFiles...)
+			}
+			filteredBlind := make([]string, 0, len(cov.BlindSpots))
+			for _, bs := range cov.BlindSpots {
+				if !strings.Contains(bs, "未查证本地代码库") {
+					filteredBlind = append(filteredBlind, bs)
+				}
+			}
+			cov.BlindSpots = filteredBlind
+		}
+	}
+	if prop.Clarification != nil {
+		if opts.FreshReset {
+			prop.Clarification.ReviewRound = 1
+			prop.Clarification.DismissedItems = mergeSplitClarificationDismissed(nil, prop.Clarification.DismissedItems, 1)
+		} else {
+			prevRound := 0
+			var prevDismissed []domain.SplitClarificationDismissed
+			if e.prevProposal != nil && e.prevProposal.Clarification != nil {
+				prevRound = e.prevProposal.Clarification.ReviewRound
+				if prevRound <= 0 {
+					prevRound = 1
+				}
+				prevDismissed = e.prevProposal.Clarification.DismissedItems
+				if prop.Clarification.LastSyncedAt == "" {
+					prop.Clarification.LastSyncedAt = e.prevProposal.Clarification.LastSyncedAt
+					prop.Clarification.LastSyncedTo = append([]string(nil), e.prevProposal.Clarification.LastSyncedTo...)
+				}
+			}
+			if opts.ClarifyFollowUp || opts.AnalyzeOnly {
+				prop.Clarification.ReviewRound = prevRound + 1
+			} else if prevRound > 0 {
+				prop.Clarification.ReviewRound = prevRound
+			} else {
+				prop.Clarification.ReviewRound = 1
+			}
+			prop.Clarification.DismissedItems = mergeSplitClarificationDismissed(prevDismissed, prop.Clarification.DismissedItems, prop.Clarification.ReviewRound)
+		}
+	}
+	if opts.AnalyzeOnly && opts.PreserveDraftItems && !opts.FreshReset && len(e.prevItems) > 0 {
+		prop.Items = cloneSplitItems(e.prevItems)
+		if prop.Rationale == "" && e.prevProposal != nil {
+			prop.Rationale = e.prevProposal.Rationale
+		}
+		if prop.Clarification != nil {
+			prop.Clarification.DraftHeld = false
+			prop.Clarification.PolicyApplied = "draft_with_warning"
+		}
 	}
 	propCopy := cloneSplitProposal(&prop)
 	nextItems := cloneSplitItems(prop.Items)
@@ -1554,6 +1646,13 @@ func (m *splitJobManager) runProposalWorker(runCtx context.Context, taskID strin
 		} else {
 			e.job.Stage = "需求待澄清"
 		}
+	} else if opts.AnalyzeOnly && opts.PreserveDraftItems && prop.Clarification != nil {
+		clarTotal, _ := intelCountUnresolvedClarifications(prop.Clarification)
+		if clarTotal > 0 {
+			e.job.Stage = fmt.Sprintf("预审复核完成（剩余 %d 项待澄清）", clarTotal)
+		} else {
+			e.job.Stage = fmt.Sprintf("待澄清已消除（%d 条子任务）", len(nextItems))
+		}
 	} else {
 		e.job.Stage = fmt.Sprintf("方案已就绪（%d 条子任务）", len(nextItems))
 	}
@@ -1577,7 +1676,8 @@ func (m *splitJobManager) updateStage(taskID string, runID uint64, entry *splitJ
 	if e == nil {
 		return
 	}
-	if e.job.Status == st && e.job.Stage == stage && !resetStart {
+	statusChanged := e.job.Status != st
+	if !statusChanged && e.job.Stage == stage && !resetStart {
 		return
 	}
 	e.job.Status = st
@@ -1585,8 +1685,51 @@ func (m *splitJobManager) updateStage(taskID string, runID uint64, entry *splitJ
 	if resetStart {
 		e.job.StartedAt = &now
 	}
-	e.job.UpdatedAt = now
+	// Keep e.job.UpdatedAt stable during streaming stage text updates (e.g. "已生成 N 字")
+	// so concurrent split jobs do not constantly jump around in updatedAt-ordered lists.
+	if statusChanged || resetStart {
+		e.job.UpdatedAt = now
+	}
 	m.emitChangedLocked(curKey)
+}
+
+func mergeSplitClarificationDismissed(prev, next []domain.SplitClarificationDismissed, curRound int) []domain.SplitClarificationDismissed {
+	if len(prev) == 0 && len(next) == 0 {
+		return nil
+	}
+	out := make([]domain.SplitClarificationDismissed, 0, len(prev)+len(next))
+	seen := make(map[string]int, len(prev)+len(next))
+	add := func(item domain.SplitClarificationDismissed, fallbackRound int) {
+		q := strings.TrimSpace(item.Question)
+		if q == "" {
+			return
+		}
+		if item.Round <= 0 {
+			item.Round = fallbackRound
+		}
+		key := intelNormalizeClarificationKey(q)
+		if idx, exists := seen[key]; exists {
+			if strings.TrimSpace(item.Reason) != "" {
+				out[idx].Reason = strings.TrimSpace(item.Reason)
+			}
+			if item.Round > out[idx].Round {
+				out[idx].Round = item.Round
+			}
+			return
+		}
+		seen[key] = len(out)
+		out = append(out, item)
+	}
+	for _, p := range prev {
+		add(p, p.Round)
+	}
+	for _, n := range next {
+		add(n, curRound)
+	}
+	if len(out) > 20 {
+		out = out[len(out)-20:]
+	}
+	return out
 }
 
 func (m *splitJobManager) finishCancelled(taskID string, runID uint64, entry *splitJobEntry) {
@@ -1832,6 +1975,16 @@ func (s *Scheduler) UpdateSplitJobDraft(ctx context.Context, taskID string, patc
 			e.job.Proposal = &domain.SubtaskSplitProposal{TaskID: id, Mode: e.job.Mode}
 		}
 		e.job.Proposal.Clarification = cloneSplitClarification(patch.Clarification)
+	}
+	if patch.HasDraftItems && len(patch.DraftItems) == 0 && patch.HasClarification && patch.Clarification == nil && patch.HasHistory && len(patch.History) == 0 {
+		e.job.Stage = ""
+		e.job.Notice = ""
+		e.job.Error = ""
+		if e.job.Proposal != nil {
+			e.job.Proposal.Items = nil
+			e.job.Proposal.Rationale = ""
+			e.job.Proposal.Warnings = nil
+		}
 	}
 	if patch.HasHistory {
 		e.job.History = make([]domain.SplitRoundSnapshot, len(patch.History))

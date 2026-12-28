@@ -2184,6 +2184,29 @@ func (s *Service) getRemoteTaskScreen(ctx context.Context, remote *remoteTaskOwn
 	}
 }
 
+// isKnownOfflineDesktopPeer reports true when SyncStatus explicitly lists targetHostID as offline
+// or Connect-disabled, allowing terminal actions (e.g. reviewAccept) to fall back locally in 0ms
+// instead of blocking for the full RPC timeout against a sleeping/powered-off peer.
+func (s *Service) isKnownOfflineDesktopPeer(ctx context.Context, targetHostID string) bool {
+	hid := strings.TrimSpace(targetHostID)
+	if s == nil || hid == "" {
+		return false
+	}
+	st := s.currentSyncStatus(ctx)
+	if st == nil || !st.Enabled || len(st.Peers) == 0 {
+		return false
+	}
+	for _, p := range st.Peers {
+		if strings.EqualFold(strings.TrimSpace(p.HostID), hid) {
+			if !p.Online || (p.ConnectEnabled != nil && !*p.ConnectEnabled) {
+				return true
+			}
+			return false
+		}
+	}
+	return false
+}
+
 // onlineDesktopPeerHostIDs returns deduplicated hostIds of online same-space desktop peers (excluding self).
 func (s *Service) onlineDesktopPeerHostIDs(ctx context.Context) []string {
 	connMgr := s.currentConnectManager()

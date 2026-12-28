@@ -139,6 +139,34 @@ func (s *Scheduler) hasLiveManagedPTY(taskID string) bool {
 
 // closeManagedPTY gracefully shuts down any StarHelm-owned live PTY (active or parked) for taskID.
 func (s *Scheduler) closeManagedPTY(ctx context.Context, taskID string) {
+	h := s.detachManagedPTY(taskID)
+	if h == nil {
+		return
+	}
+	if plain := h.PlainScreen(); plain != "" {
+		_ = s.store.SaveTaskScreen(ctx, taskID, plain)
+	}
+	_ = h.GracefulQuit()
+}
+
+// closeManagedPTYAsync detaches any StarHelm-owned live PTY immediately and performs screen flush
+// and GracefulQuit (up to 1.5s) in the background so ReviewAccept / CloseTask / EditTask return instantly.
+func (s *Scheduler) closeManagedPTYAsync(taskID string) {
+	h := s.detachManagedPTY(taskID)
+	if h == nil {
+		return
+	}
+	go func() {
+		if plain := h.PlainScreen(); plain != "" {
+			sCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = s.store.SaveTaskScreen(sCtx, taskID, plain)
+			cancel()
+		}
+		_ = h.GracefulQuit()
+	}()
+}
+
+func (s *Scheduler) detachManagedPTY(taskID string) agents.NativePTYHandle {
 	s.mu.Lock()
 	h := s.livePTYs[taskID]
 	delete(s.livePTYs, taskID)
@@ -161,13 +189,7 @@ func (s *Scheduler) closeManagedPTY(ctx context.Context, taskID string) {
 		s.livePTYOrder = keep
 	}
 	s.mu.Unlock()
-	if h == nil {
-		return
-	}
-	if plain := h.PlainScreen(); plain != "" {
-		_ = s.store.SaveTaskScreen(ctx, taskID, plain)
-	}
-	_ = h.GracefulQuit()
+	return h
 }
 
 // AttachPTY returns the current native PTY buffer snapshot and metadata so xterm.js can hydrate
