@@ -1027,14 +1027,15 @@ type AgentReplyDraftExtraction struct {
 var (
 	reDTAnsiSeq             = regexp.MustCompile(`\x1b(?:\[[0-9;?=:]*[A-Za-z]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])`)
 	reDTPromptLine          = regexp.MustCompile(`^[>❯]\s+\S`)
-	reDTToolCallLine        = regexp.MustCompile(`^[●○◯◌◐◑◒◓✓✔✗✘▸▾▶▼└╰⎿]\s+(?:Called|Used|Ran|Read|Edited|Wrote|Searched|Explored|Thought|Listed|Checked|Created|Updated|Deleted|Agent)\b`)
+	reDTToolCallLine        = regexp.MustCompile(`^[●○◯◌◐◑◒◓✓✔✗✘▸▾▶▼└╰⎿]\s+(?:Called|Used|Using|Ran|Running|Read|Reading|Edited|Editing|Wrote|Writing|Searched|Searching|Explored|Exploring|Thought|Thinking|Listed|Checked|Created|Updated|Deleted|Agent)\b`)
 	reDTDurationLine        = regexp.MustCompile(`^(?:Worked|Churned|Baked|Brewed|Cooked)\s+for\s+\d+`)
 	reDTFooterChrome        = regexp.MustCompile(`(?i)^(?:how's the cli experience so far|\[1\]\s*good\s*\[2\]\s*fine|\?\s*for shortcuts|press esc again|press ctrl\+c again|double-tap esc|auto\s*·\s*gemini|plan\s*·\s*gemini|gemini\s+\w+\s*\()`)
-	reDTTransientTUI        = regexp.MustCompile(`(?i)^(?:shift\+tab|esc to cancel|esc to interrupt|ctrl\+c to interrupt|allow calling this tool\?|waiting for (?:user|approval|permission))|\(esc to interrupt\)\s*$`)
+	reDTTransientTUI        = regexp.MustCompile(`(?i)^(?:shift\+tab|esc to cancel|esc to interrupt|ctrl\+c to interrupt|allow calling this tool\?|yes,\s*allow\b|no,\s*deny\b|waiting for (?:user|approval|permission)|conversation compacted|context compacted|compacting conversation|compacting context|session resumed|model switched)|\((?:esc to interrupt|ctrl\+c to cancel)\)\s*$`)
+	reDTCollapsedActions    = regexp.MustCompile(`(?i)^(?:…|\.{3})\s*(?:\d+\s+more\s+(?:actions?|tools?|steps?|items?|lines?)|\+\d+\s+(?:lines?|more|tools?|actions?))\b`)
 	reDTBrailleSpinnerLine  = regexp.MustCompile("^[\u2801-\u28FF]\\s+\\S")
-	reDTTipLine             = regexp.MustCompile(`(?i)^(?:[└╰⎿├│]\s*)?Tip:\s+`)
+	reDTTipLine             = regexp.MustCompile(`(?i)^(?:[└╰⎿├│]\s*)?(?:Tip|Hint):\s+`)
 	reDTAgentSpinnerStatus  = regexp.MustCompile(`(?i)^[✳✶✻✽✢●○◯◌◐◑◒◓·•]\s+(?:Thinking|Working|Running|Loading|Searching|Reading|Editing|Writing|Analyzing|Planning|Checking|Evaluating|Fetching|Calling|Compacting|Connecting|Retrying)\b[^\n]{0,64}(?:\.\.\.|…)\s*$`)
-	reDTBoxRuleLine         = regexp.MustCompile(`^[─━═┄┅┈┉╌╍╭╮╰╯├┤┬┴┼]{4,}\s*$`)
+	reDTBoxRuleLine         = regexp.MustCompile(`^[─━═┄┅┈┉╌╍╭╮╰╯├┤┬┴┼_=-]{4,}\s*$`)
 	reDTBarePromptLine      = regexp.MustCompile(`^[>❯›│┃|]\s*$`)
 	reDTPowerlineBar        = regexp.MustCompile(`[]|(?:\b\d+(?:\.\d+)?[KM]\s*/\s*\d+(?:\.\d+)?[KM]\b.*%\))|(?:剩余\s*[│|]\s*.*重置[:：])`)
 	reDTLocalMirrorLine     = regexp.MustCompile(`^\s*(?:[-*•]\s+)?(?:\*\*)?(?:笔记镜像|笔记同步副本|镜像副本|本地镜像|同步副本)(?:\*\*)?[：:]`)
@@ -1365,7 +1366,8 @@ func cleanDingTalkDraftContent(raw string) string {
 			if isTUIFooterBoundary(lines, i) {
 				break
 			}
-			if reDTTransientTUI.MatchString(tr) || reDTBrailleSpinnerLine.MatchString(tr) ||
+			if reDTTransientTUI.MatchString(tr) || reDTCollapsedActions.MatchString(tr) ||
+				reDTBrailleSpinnerLine.MatchString(tr) ||
 				reDTTipLine.MatchString(tr) || reDTAgentSpinnerStatus.MatchString(tr) ||
 				reDTBoxRuleLine.MatchString(tr) ||
 				reDTLocalMirrorLine.MatchString(ln) || reDTIndentedDupFileLine.MatchString(ln) ||
@@ -1469,7 +1471,8 @@ func cleanTurnLines(turnLines []string) string {
 			break
 		}
 		if reDTToolCallLine.MatchString(tr) || reDTDurationLine.MatchString(tr) ||
-			reDTTransientTUI.MatchString(tr) || reDTBrailleSpinnerLine.MatchString(tr) ||
+			reDTTransientTUI.MatchString(tr) || reDTCollapsedActions.MatchString(tr) ||
+			reDTBrailleSpinnerLine.MatchString(tr) ||
 			reDTTipLine.MatchString(tr) || reDTAgentSpinnerStatus.MatchString(tr) {
 			continue
 		}
@@ -1631,6 +1634,29 @@ func extractLatestTurnFromSteps(steps []domain.StepEvent) string {
 		}
 	}
 	return ""
+}
+
+func extractLatestCompletedOutStep(steps []domain.StepEvent) string {
+	for i := len(steps) - 1; i >= 0; i-- {
+		if !strings.EqualFold(strings.TrimSpace(steps[i].Kind), "OUT") {
+			continue
+		}
+		cleaned := cleanDingTalkDraftContent(firstNonEmptyStr(steps[i].Raw, steps[i].Title))
+		if len([]rune(cleaned)) >= 8 && !isStarHelmHousekeepingText(cleaned) {
+			return cleaned
+		}
+	}
+	return ""
+}
+
+func stepsHaveUserTurn(steps []domain.StepEvent) bool {
+	for i := len(steps) - 1; i >= 0; i-- {
+		k := strings.ToUpper(strings.TrimSpace(steps[i].Kind))
+		if k == "USER" && !strings.HasPrefix(strings.TrimSpace(steps[i].Title), "钉钉回复") {
+			return true
+		}
+	}
+	return false
 }
 
 func isQuoteLine(ln string) (inner string, ok bool) {
@@ -1868,13 +1894,43 @@ func shortDraftRevision(source, draft string) string {
 }
 
 // ExtractLatestAgentReplyDraft extracts the freshest ready-to-send reply draft and recipient hints
-// strictly from the agent's latest substantive output turn, avoiding stale early turns, TUI chrome, or StarHelm housekeeping turns.
+// strictly from the agent's latest substantive output turn, preferring structured Steps(OUT)/Summary
+// over raw terminal LiveScreen so transient CLI TUI chrome (spinners, compaction banners, collapsed actions,
+// permission prompts) can never leak into DingTalk replies.
 func ExtractLatestAgentReplyDraft(task *domain.Task) AgentReplyDraftExtraction {
 	if task == nil {
 		return AgentReplyDraftExtraction{}
 	}
-	liveTail, skippedHousekeeping := extractLatestTurnFromLiveScreenWithMeta(task.LiveScreen)
-	rawHadTable := reDTTableSepLine.MatchString(task.LiveScreen) || reDTTableSepLine.MatchString(task.Summary)
+	stepTail := extractLatestTurnFromSteps(task.Steps)
+	if isStarHelmHousekeepingText(stepTail) {
+		stepTail = ""
+	}
+	completedOutStep := extractLatestCompletedOutStep(task.Steps)
+	summaryClean := cleanDingTalkDraftContent(task.Summary)
+	if isStarHelmHousekeepingText(summaryClean) {
+		summaryClean = ""
+	}
+	structuredBest := firstNonEmptyStr(stepTail, completedOutStep, summaryClean)
+	isMidTurnStatus := task.Status == domain.StatusRunning ||
+		task.Status == domain.StatusNeedsMe ||
+		task.Status == domain.StatusPaused ||
+		task.Status == domain.StatusQueued
+	hasStructuredTurnTracking := stepTail != "" && stepsHaveUserTurn(task.Steps)
+
+	// Architectural SSOT guard:
+	// 1. While the agent is mid-turn (running/needs_me/paused/queued), raw LiveScreen contains transient
+	//    TUI output (spinners, compaction dividers, collapsed actions, permission menus). If structured
+	//    completed OUT/Summary exists, NEVER scrape raw LiveScreen.
+	// 2. When structured Steps already recorded a completed USER -> OUT turn, trust the parsed OUT step
+	//    directly instead of re-scraping raw PTY frames.
+	var liveTail string
+	var skippedHousekeeping bool
+	if !(isMidTurnStatus && structuredBest != "") && !hasStructuredTurnTracking {
+		liveTail, skippedHousekeeping = extractLatestTurnFromLiveScreenWithMeta(task.LiveScreen)
+	}
+	rawHadTable := reDTTableSepLine.MatchString(task.Summary) ||
+		(stepTail != "" && reDTTableSepLine.MatchString(stepTail)) ||
+		(liveTail != "" && reDTTableSepLine.MatchString(task.LiveScreen))
 
 	var out AgentReplyDraftExtraction
 	out.HadMarkdownTable = rawHadTable
@@ -1892,16 +1948,7 @@ func ExtractLatestAgentReplyDraft(task *domain.Task) AgentReplyDraftExtraction {
 		}
 	}
 
-	stepTail := extractLatestTurnFromSteps(task.Steps)
-	if isStarHelmHousekeepingText(stepTail) {
-		stepTail = ""
-	}
-	summaryClean := cleanDingTalkDraftContent(task.Summary)
-	if isStarHelmHousekeepingText(summaryClean) {
-		summaryClean = ""
-	}
-
-	latestTurn := firstNonEmptyStr(liveTail, stepTail, summaryClean)
+	latestTurn := firstNonEmptyStr(liveTail, stepTail, completedOutStep, summaryClean)
 	if liveTail != "" && summaryClean != "" && len([]rune(liveTail)) >= 40 && strings.Contains(summaryClean, liveTail) {
 		latestTurn = summaryClean
 	}
@@ -1916,9 +1963,10 @@ func ExtractLatestAgentReplyDraft(task *domain.Task) AgentReplyDraftExtraction {
 			tailSample = liveTail
 		}
 	}
-	stepSuperseded := tailSample != "" && stepTail != "" && !strings.Contains(stepTail, tailSample)
-	if out.Draft == "" && stepTail != "" && !stepSuperseded {
-		if draft, hd, ok := extractExplicitReplyBlock(stepTail); ok {
+	stepCand := firstNonEmptyStr(stepTail, completedOutStep)
+	stepSuperseded := tailSample != "" && stepCand != "" && !strings.Contains(stepCand, tailSample)
+	if out.Draft == "" && stepCand != "" && !stepSuperseded {
+		if draft, hd, ok := extractExplicitReplyBlock(stepCand); ok {
 			out.Draft = draft
 			out.Heading = hd
 			out.Source = "reply_block"
@@ -1948,6 +1996,10 @@ func ExtractLatestAgentReplyDraft(task *domain.Task) AgentReplyDraftExtraction {
 			out.Draft = truncate(stepTail, 4000)
 			out.Source = "latest_turn"
 			out.SourceNote = "已填充智能体最新一轮输出"
+		} else if completedOutStep != "" {
+			out.Draft = truncate(completedOutStep, 4000)
+			out.Source = "latest_turn"
+			out.SourceNote = "当前轮次执行中，已填充上一轮已完成输出"
 		} else if summaryClean != "" {
 			out.Draft = truncate(summaryClean, 4000)
 			out.Source = "summary"

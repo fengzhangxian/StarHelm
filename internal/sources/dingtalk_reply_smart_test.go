@@ -874,3 +874,54 @@ func TestExtractLatestAgentReplyDraftSkipsInProgressSpinnerAndTips(t *testing.T)
 		t.Fatalf("expected fallback to Summary when live screen only has loading spinner, got %q", got2.Draft)
 	}
 }
+
+func TestExtractLatestAgentReplyDraftNeverScrapesLiveScreenMidTurnOrOverStructuredSteps(t *testing.T) {
+	// 1. Mid-turn running task with arbitrary/unknown TUI chrome (compaction banner, collapsed actions, future CLI strings):
+	//    must NEVER scrape LiveScreen when structured Summary / prior OUT exists.
+	runningTask := &domain.Task{
+		ID:     "tsk_running_compact",
+		Status: domain.StatusRunning,
+		Title:  "OONA 1.4.0 生产发版与性能问题复盘报告",
+		Summary: "已完成逐项复核，共定位并修正 6 处数据精度与时效性问题，实质异常为 47 次。",
+		Steps: []domain.StepEvent{
+			{Kind: "USER", Title: "再次审查，确认内容没有问题"},
+			{Kind: "TOOL", Title: "● Ran (python verify.py)"},
+		},
+		LiveScreen: strings.Join([]string{
+			"> 再次审查，确认内容没有问题",
+			"________________________________________",
+			"Conversation compacted",
+			"________________________________________",
+			"… 2 more actions (1 edit, 1 command) …",
+			"Some brand-new future CLI v99 transient status widget",
+		}, "\n"),
+	}
+	gotRunning := ExtractLatestAgentReplyDraft(runningTask)
+	if strings.Contains(gotRunning.Draft, "Conversation compacted") || strings.Contains(gotRunning.Draft, "more actions") || strings.Contains(gotRunning.Draft, "brand-new future CLI") {
+		t.Fatalf("mid-turn task must never leak LiveScreen TUI text, got %q", gotRunning.Draft)
+	}
+	if !strings.Contains(gotRunning.Draft, "6 处数据精度") {
+		t.Fatalf("expected clean structured Summary for mid-turn task, got %q", gotRunning.Draft)
+	}
+
+	// 2. Completed task with structured USER -> OUT in Steps must use the parsed OUT step directly
+	//    instead of scraping raw LiveScreen chrome.
+	reviewTask := &domain.Task{
+		ID:     "tsk_review_structured",
+		Status: domain.StatusReview,
+		Title:  "线上数据复查",
+		Steps: []domain.StepEvent{
+			{Kind: "USER", Title: "结合复测结果再看下线上数据"},
+			{Kind: "TOOL", Title: "● Called dbx_query"},
+			{Kind: "OUT", Title: "1.4.1 保存成功率 97.86%，增量错误为 0，当前无需发版或改配置。"},
+		},
+		LiveScreen: "> 结合复测结果再看下线上数据\n────────\nConversation compacted\n────────\n… 5 more actions (3 reads, 2 tools) …\n",
+	}
+	gotReview := ExtractLatestAgentReplyDraft(reviewTask)
+	if strings.Contains(gotReview.Draft, "Conversation compacted") || strings.Contains(gotReview.Draft, "more actions") {
+		t.Fatalf("structured review task must not leak LiveScreen noise, got %q", gotReview.Draft)
+	}
+	if !strings.Contains(gotReview.Draft, "97.86%") {
+		t.Fatalf("expected structured OUT step content, got %q", gotReview.Draft)
+	}
+}
