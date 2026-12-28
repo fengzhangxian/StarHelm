@@ -197,6 +197,47 @@ func TestOrcaMCPPickerPreservedInSnapshotAndDismissSourceUpdate(t *testing.T) {
 	if len(restored.SourceEvents) != 1 || restored.SourceEvents[0].Dismissed {
 		t.Fatalf("expected restored event marked Dismissed=false, got %+v", restored.SourceEvents)
 	}
+
+	// DeleteSourceNotices removes active source notice permanently without leaving dismissed residue
+	delCnt, err := sched.DeleteSourceNotices(ctx, []string{task.ID}, nil)
+	if err != nil || delCnt != 1 {
+		t.Fatalf("DeleteSourceNotices active: cnt=%d err=%v", delCnt, err)
+	}
+	afterDel, _ := st.GetTaskMeta(ctx, task.ID)
+	if afterDel.SourceChanged || afterDel.SourceUpdateMsg != "" || afterDel.DismissedSourceSig == "" || len(afterDel.SourceEvents) != 0 {
+		t.Fatalf("expected active notice permanently cleared with sig preserved, got %+v", afterDel)
+	}
+
+	// Dismissed events can be selectively deleted in batch
+	_, _ = st.UpdateTask(ctx, task.ID, func(cur *domain.Task) (bool, error) {
+		cur.SourceEvents = []domain.SourceNoticeEvent{
+			{ID: "ev_1", Kind: "updated", Message: "历史通知1", Dismissed: true},
+			{ID: "ev_2", Kind: "updated", Message: "历史通知2", Dismissed: true},
+		}
+		return true, nil
+	})
+	delDisCnt, err := sched.DeleteSourceNotices(ctx, nil, []SourceNoticeRef{{TaskID: task.ID, EventID: "ev_1"}})
+	if err != nil || delDisCnt != 1 {
+		t.Fatalf("DeleteSourceNotices dismissed: cnt=%d err=%v", delDisCnt, err)
+	}
+	afterDisDel, _ := st.GetTaskMeta(ctx, task.ID)
+	if len(afterDisDel.SourceEvents) != 1 || afterDisDel.SourceEvents[0].ID != "ev_2" {
+		t.Fatalf("expected only ev_2 to remain, got %+v", afterDisDel.SourceEvents)
+	}
+
+	// DeleteAutomationRuns deletes non-running runs in batch while safely skipping running runs
+	_ = st.SaveAutomation(ctx, domain.AutomationRule{ID: "auto_batch_1", Name: "定时同步", Prompt: "run", Enabled: true})
+	_ = st.SaveAutomationRun(ctx, domain.AutomationRun{ID: "arun_b1", AutomationID: "auto_batch_1", Status: "completed", StartedAt: time.Now().Add(-3 * time.Minute)})
+	_ = st.SaveAutomationRun(ctx, domain.AutomationRun{ID: "arun_b2", AutomationID: "auto_batch_1", Status: "failed", StartedAt: time.Now().Add(-2 * time.Minute)})
+	_ = st.SaveAutomationRun(ctx, domain.AutomationRun{ID: "arun_b3", AutomationID: "auto_batch_1", Status: "running", StartedAt: time.Now().Add(-1 * time.Minute)})
+	delRuns, err := sched.DeleteAutomationRuns(ctx, []string{"arun_b1", "arun_b2", "arun_b3"})
+	if err != nil || delRuns != 2 {
+		t.Fatalf("DeleteAutomationRuns: deleted=%d err=%v", delRuns, err)
+	}
+	remRuns, _ := st.ListAutomationRuns(ctx, "auto_batch_1", 10)
+	if len(remRuns) != 1 || remRuns[0].ID != "arun_b3" {
+		t.Fatalf("expected only running run arun_b3 to remain, got %+v", remRuns)
+	}
 }
 
 func TestDispatchOrcaAgentAndModelPropagation(t *testing.T) {

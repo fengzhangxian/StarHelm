@@ -265,6 +265,81 @@ func (s *Store) DeleteAutomationRun(ctx context.Context, runID string) (string, 
 	return strings.TrimSpace(autoID), strings.TrimSpace(taskID), nil
 }
 
+// DeleteAutomationRuns deletes multiple non-running execution runs by ID in a single transaction.
+// Running records are safely skipped. Returns deleted count, touched automation IDs, and linked task IDs.
+func (s *Store) DeleteAutomationRuns(ctx context.Context, runIDs []string) (int, []string, []string, error) {
+	seen := make(map[string]bool, len(runIDs))
+	cleanIDs := make([]string, 0, len(runIDs))
+	for _, raw := range runIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		cleanIDs = append(cleanIDs, id)
+	}
+	if len(cleanIDs) == 0 {
+		return 0, nil, nil, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	defer s.rollbackTx(tx)
+
+	placeholders := strings.Repeat("?,", len(cleanIDs))
+	placeholders = placeholders[:len(placeholders)-1]
+	args := make([]any, len(cleanIDs))
+	for i, id := range cleanIDs {
+		args[i] = id
+	}
+	rows, err := tx.QueryContext(ctx,
+		`SELECT id, automation_id, task_id FROM automation_runs WHERE status != 'running' AND id IN (`+placeholders+`)`,
+		args...,
+	)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	var refs []automationRunDeleteRef
+	var delArgs []any
+	autoSeen := make(map[string]bool)
+	var autoIDs []string
+	var taskIDs []string
+	for rows.Next() {
+		var rid, aid, tid string
+		if rows.Scan(&rid, &aid, &tid) == nil && rid != "" {
+			rid = strings.TrimSpace(rid)
+			aid = strings.TrimSpace(aid)
+			tid = strings.TrimSpace(tid)
+			refs = append(refs, automationRunDeleteRef{RunID: rid, AutomationID: aid})
+			delArgs = append(delArgs, rid)
+			if aid != "" && !autoSeen[aid] {
+				autoSeen[aid] = true
+				autoIDs = append(autoIDs, aid)
+			}
+			if tid != "" {
+				taskIDs = append(taskIDs, tid)
+			}
+		}
+	}
+	rows.Close()
+	if len(refs) == 0 {
+		return 0, nil, nil, nil
+	}
+	delPH := strings.Repeat("?,", len(delArgs))
+	delPH = delPH[:len(delPH)-1]
+	if _, err := tx.ExecContext(ctx, `DELETE FROM automation_runs WHERE id IN (`+delPH+`)`, delArgs...); err != nil {
+		return 0, nil, nil, err
+	}
+	if err := s.recordAutomationRunDeleteOpsTx(ctx, tx, refs); err != nil {
+		return 0, nil, nil, err
+	}
+	if err := s.commitTx(tx); err != nil {
+		return 0, nil, nil, err
+	}
+	return len(refs), autoIDs, taskIDs, nil
+}
+
 // ClearAutomationRuns deletes all non-running execution runs (for one rule or globally when automationID == "").
 // Returns deleted count and linked task IDs so callers can clean up orphaned automation tasks.
 func (s *Store) ClearAutomationRuns(ctx context.Context, automationID string) (int, []string, error) {

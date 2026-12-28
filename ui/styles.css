@@ -5582,6 +5582,11 @@ body.is-modal-resizing * {
 }
 #dingTalkReplyModal .dt-md-shell .md-wysiwyg.is-dt-reply > :first-child { margin-top: 0; }
 #dingTalkReplyModal .dt-md-shell .md-wysiwyg.is-dt-reply > :last-child { margin-bottom: 0; }
+#dingTalkReplyModal .dt-md-shell .md-wysiwyg.is-dt-reply p { margin: 0 0 8px; }
+#dingTalkReplyModal .dt-md-shell .md-wysiwyg.is-dt-reply p:last-child { margin-bottom: 0; }
+#dingTalkReplyModal .dt-md-shell .md-wysiwyg.is-dt-reply ul,
+#dingTalkReplyModal .dt-md-shell .md-wysiwyg.is-dt-reply ol { margin: 4px 0 8px 20px; }
+#dingTalkReplyModal .dt-md-shell .md-wysiwyg.is-dt-reply li { margin: 4px 0; }
 #dingTalkReplyModal .dt-md-shell .dt-md-src {
   flex: 1 1 0;
   min-height: 140px;

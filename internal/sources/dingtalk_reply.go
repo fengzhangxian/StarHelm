@@ -4028,10 +4028,10 @@ func PolishDingTalkReply(ctx context.Context, cfg domain.AppSettings, task *doma
 		pref = strings.TrimSpace(cfg.DingTalkAgentStation)
 	}
 
-	sysPrompt := "你是简洁专业的中文职场钉钉回复助手，只输出可直接发送到钉钉的纯文本回复正文，严禁使用任何 Markdown 语法。"
+	sysPrompt := "你是简洁专业的中文职场钉钉回复助手，只输出可直接发送到钉钉的纯文本回复正文，分段清晰易读，严禁使用任何 Markdown 语法。"
 	temp := 0.4
 	if strings.EqualFold(strings.TrimSpace(req.Style), "my_voice") {
-		sysPrompt = "请完全代入用户本人的真实钉钉沟通口吻代拟回复，保持与用户历史发言一致的语气、节奏、长短和习惯用词；只输出可直接发送到钉钉的纯文本正文，严禁使用任何 Markdown 语法，不要出现 AI 腔或客套模板。"
+		sysPrompt = "请完全代入用户本人的真实钉钉沟通口吻代拟回复，保持与用户历史发言一致的语气、节奏、长短和习惯用词；只输出可直接发送到钉钉的纯文本正文，注意合理分段换行、便于手机快速阅读，严禁使用任何 Markdown 语法，不要出现 AI 腔或客套模板。"
 		temp = 0.45
 	}
 
@@ -4223,8 +4223,14 @@ func buildPolishPrompt(cfg domain.AppSettings, task *domain.Task, req domain.Pol
 	} else {
 		b.WriteString("篇幅与颗粒度：日常群聊/工作沟通控制在 80～240 字（信息密集时不超过 300 字），一屏读完；不要把大量底层错误码、英文状态字或内部排查流水账原样堆砌成超长列表，提炼成同事一眼看懂的结论和关键数字。\n")
 	}
+	if !strings.EqualFold(strings.TrimSpace(req.Style), "one_liner") {
+		b.WriteString("排版与可读性要求（非常重要）：\n")
+		b.WriteString("- 必须合理分段换行，严禁把整段话或「1. ... 2. ... 3. ...」全部挤在同一行里造成大段密文。\n")
+		b.WriteString("- 当内容超过 2 句或包含多个要点时，优先采用清晰结构：首行单独一句直接给结论 → 空一行后逐条换行列出关键要点（每条独占一行，用 1. / 2. / 3. 或 • 开头，每条只说一个重点） → 如有待确认或下一步动作，再空一行单独收尾。\n")
+		b.WriteString("- 如果 1～2 句短话就能说清楚，自然输出即可，不要为凑格式强行分点。\n")
+	}
 	b.WriteString("要求：只输出最终回复正文，不要加引号、不要写“好的/以下是润色结果”等前后缀；系统会自动挂载钉钉原生 @ 提醒和引用，正文开头无需重复手写 @姓名。\n")
-	b.WriteString("格式要求：必须输出纯文本，严禁使用任何 Markdown 语法（不要出现 # 标题、** 加粗、` 反引号、``` 代码块、--- 分隔线、Markdown 表格、HTML <br> 或 [文字](链接) 语法）；如需分点请用 1. / 2. 或 •。\n\n")
+	b.WriteString("格式要求：必须输出纯文本，严禁使用任何 Markdown 语法（不要出现 # 标题、** 加粗、` 反引号、``` 代码块、--- 分隔线、Markdown 表格、HTML <br> 或 [文字](链接) 语法）；分点统一用独立的换行行首 `1. ` / `2. ` 或 `• `。\n\n")
 	b.WriteString("【润色风格】" + styleLabel + "：" + styleGuide + "\n")
 	if strings.EqualFold(strings.TrimSpace(req.Style), "my_voice") {
 		if vb := FormatDingTalkVoicePromptBlock(req.VoiceProfile); vb != "" {
@@ -4490,13 +4496,76 @@ func StripMarkdownForDingTalk(raw string) string {
 	return strings.TrimSpace(joined)
 }
 
+var reDTInlineNumberedItem = regexp.MustCompile(`([。！？；：:\s])([1-9])(?:\.\s+|、\s*)(\S)`)
+
+// expandInlineNumberedListForDingTalk splits flattened inline numbered lists (e.g. "结论。1. ... 2. ... 3. ...")
+// onto clean individual lines so DingTalk replies never collapse into a dense wall of text.
+func expandInlineNumberedListForDingTalk(s string) string {
+	lines := strings.Split(s, "\n")
+	changed := false
+	out := make([]string, 0, len(lines))
+	for _, ln := range lines {
+		hasOne := strings.Contains(ln, "1.") || strings.Contains(ln, "1、")
+		hasTwo := strings.Contains(ln, "2.") || strings.Contains(ln, "2、")
+		if utf8.RuneCountInString(ln) < 24 || !hasOne || !hasTwo {
+			out = append(out, ln)
+			continue
+		}
+		// Locate a strictly sequential inline 1., 2., (3., ...) run starting at col 0 or after sentence/space boundary.
+		var cuts []int
+		expected := 1
+		trimmed := strings.TrimLeft(ln, " \t")
+		if strings.HasPrefix(trimmed, "1. ") || strings.HasPrefix(trimmed, "1、") {
+			cuts = append(cuts, len(ln)-len(trimmed))
+			expected = 2
+		}
+		matches := reDTInlineNumberedItem.FindAllStringSubmatchIndex(ln, -1)
+		for _, m := range matches {
+			if len(cuts) > 0 && m[4] <= cuts[len(cuts)-1] {
+				continue
+			}
+			numStr := ln[m[4]:m[5]]
+			if expected <= 9 && len(numStr) == 1 && numStr[0] == byte('0'+expected) {
+				// Cut right before the digit (preserving preceding sentence punctuation on the prior line).
+				cuts = append(cuts, m[4])
+				expected++
+			}
+		}
+		if len(cuts) < 2 {
+			out = append(out, ln)
+			continue
+		}
+		changed = true
+		lead := strings.TrimSpace(ln[:cuts[0]])
+		if lead != "" {
+			out = append(out, lead, "")
+		}
+		for i, start := range cuts {
+			end := len(ln)
+			if i+1 < len(cuts) {
+				end = cuts[i+1]
+			}
+			item := strings.TrimSpace(ln[start:end])
+			if item != "" {
+				out = append(out, item)
+			}
+		}
+	}
+	if !changed {
+		return s
+	}
+	joined := strings.Join(out, "\n")
+	joined = dtMdBlankRunRe.ReplaceAllString(joined, "\n\n")
+	return strings.TrimSpace(joined)
+}
+
 func cleanPolishedOutput(raw string) string {
 	s := strings.TrimSpace(raw)
 	s = strings.TrimPrefix(s, "```markdown")
 	s = strings.TrimPrefix(s, "```text")
 	s = strings.TrimPrefix(s, "```")
 	s = strings.TrimSuffix(s, "```")
-	return StripMarkdownForDingTalk(s)
+	return expandInlineNumberedListForDingTalk(StripMarkdownForDingTalk(s))
 }
 
 func extractJSONBlob(raw []byte) []byte {

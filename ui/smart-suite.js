@@ -135,6 +135,10 @@
     actTab: (() => { try { const v = localStorage.getItem('starhelm_pref_act_tab'); return ['all', 'checkpoint', 'source', 'automation', 'dismissed'].includes(v) ? v : 'all'; } catch { return 'all'; } })(),
     actOpen: false,
     actSelected: new Set(),
+    actExpanded: new Set(),
+    actDelAllArmedUntil: 0,
+    actDelAllArmTimer: null,
+    actResizedAt: 0,
 
     cmdTab: 'all',
     cmdQuery: '',
@@ -608,9 +612,196 @@
     dismissed.sort((a, b) => new Date(b.event.createdAt || 0) - new Date(a.event.createdAt || 0));
     const autoRuns = [...(C()?.ui?.automationRuns || [])]
       .sort((a, b) => new Date(b.startedAt || b.createdAt || 0) - new Date(a.startedAt || a.createdAt || 0))
-      .slice(0, 18);
+      .slice(0, 50);
 
     return { checkpoints, activeSources, dismissed, autoRuns };
+  }
+
+  function isAutoRunActive(r) {
+    const st = String(r?.status || '').trim().toLowerCase();
+    return st === 'running' || st === 'queued' || st === 'pending';
+  }
+
+  function actKeyForSource(taskId) {
+    return `src:${taskId}`;
+  }
+
+  function actKeyForDismissed(taskId, eventId) {
+    return `dis:${taskId}::${eventId || ''}`;
+  }
+
+  function actKeyForAuto(runId) {
+    return `auto:${runId}`;
+  }
+
+  function getActivityDeletableKeys(data, tab) {
+    if (tab === 'source') {
+      return data.activeSources.map(it => actKeyForSource(it.task.id));
+    }
+    if (tab === 'dismissed') {
+      return data.dismissed.map(it => actKeyForDismissed(it.task.id, it.event.id));
+    }
+    if (tab === 'automation') {
+      return data.autoRuns.filter(r => !isAutoRunActive(r)).map(r => actKeyForAuto(r.id));
+    }
+    if (tab === 'all') {
+      return [
+        ...data.activeSources.map(it => actKeyForSource(it.task.id)),
+        ...data.autoRuns.filter(r => !isAutoRunActive(r)).map(r => actKeyForAuto(r.id)),
+      ];
+    }
+    return [];
+  }
+
+  function clearActDelAllArm() {
+    S.actDelAllArmedUntil = 0;
+    if (S.actDelAllArmTimer) {
+      clearTimeout(S.actDelAllArmTimer);
+      S.actDelAllArmTimer = null;
+    }
+  }
+
+  function getSavedActPopSize() {
+    try {
+      const raw = localStorage.getItem('starhelm_pref_act_size');
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      const w = Number(parsed?.w);
+      const h = Number(parsed?.h);
+      if (Number.isFinite(w) && Number.isFinite(h) && w >= 360 && h >= 260) {
+        return { w, h };
+      }
+    } catch {}
+    return null;
+  }
+
+  function positionAndSizeActPopover(pop) {
+    if (!pop) return;
+    const bell = $('#btnActivityBell');
+    let topPx = 46;
+    let rightPx = 16;
+    if (bell) {
+      const rect = bell.getBoundingClientRect();
+      topPx = Math.min(window.innerHeight - 160, Math.max(40, Math.round(rect.bottom + 8)));
+      rightPx = Math.max(12, Math.round(window.innerWidth - rect.right));
+    }
+    pop.style.top = `${topPx}px`;
+    if (!pop.dataset.actCustomRight) {
+      pop.style.right = `${rightPx}px`;
+    } else {
+      const curRight = Math.max(8, Math.min(window.innerWidth - 380, Number(pop.dataset.actCustomRight) || rightPx));
+      pop.style.right = `${curRight}px`;
+    }
+    const curRightNum = Math.max(8, parseFloat(pop.style.right) || rightPx);
+    const maxW = Math.max(380, window.innerWidth - curRightNum - 12);
+    const maxH = Math.max(280, window.innerHeight - topPx - 12);
+    const saved = getSavedActPopSize();
+    if (saved) {
+      const w = Math.max(380, Math.min(maxW, Math.round(saved.w)));
+      const h = Math.max(280, Math.min(maxH, Math.round(saved.h)));
+      pop.style.width = `${w}px`;
+      pop.style.height = `${h}px`;
+      pop.style.maxHeight = 'none';
+    } else {
+      pop.style.width = '';
+      pop.style.height = '';
+      pop.style.maxHeight = `${Math.min(Math.round(window.innerHeight * 0.78), 660, maxH)}px`;
+    }
+  }
+
+  function bindActPopoverResize() {
+    const pop = $('#activityPop');
+    if (!pop || pop.dataset.smActResizeBound === '1') return;
+    pop.dataset.smActResizeBound = '1';
+
+    pop.addEventListener('dblclick', e => {
+      const handle = e.target?.closest?.('[data-sm-act-resize]');
+      if (!handle) return;
+      e.preventDefault();
+      e.stopPropagation();
+      try { localStorage.removeItem('starhelm_pref_act_size'); } catch {}
+      delete pop.dataset.actCustomRight;
+      positionAndSizeActPopover(pop);
+      toast('已恢复全局动态中心默认尺寸');
+    });
+
+    pop.addEventListener('mousedown', e => {
+      if (e.button !== 0) return;
+      const handle = e.target?.closest?.('[data-sm-act-resize]');
+      if (!handle) return;
+      e.preventDefault();
+      e.stopPropagation();
+
+      const dir = handle.dataset.smActResize || '';
+      const rect = pop.getBoundingClientRect();
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const startW = rect.width;
+      const startH = rect.height;
+      const startRight = Math.max(8, window.innerWidth - rect.right);
+      const topPx = rect.top;
+
+      pop.style.width = `${Math.round(startW)}px`;
+      pop.style.height = `${Math.round(startH)}px`;
+      pop.style.maxHeight = 'none';
+      pop.classList.add('is-resizing');
+
+      const cursorMap = { l: 'ew-resize', r: 'ew-resize', b: 'ns-resize', bl: 'nesw-resize', br: 'nwse-resize' };
+      const prevCursor = document.body.style.cursor;
+      const prevSelect = document.body.style.userSelect;
+      document.body.style.cursor = cursorMap[dir] || 'default';
+      document.body.style.userSelect = 'none';
+
+      let lastW = startW;
+      let lastH = startH;
+
+      const onMove = ev => {
+        const dx = ev.clientX - startX;
+        const dy = ev.clientY - startY;
+        if (dir.includes('l')) {
+          const maxW = Math.max(380, window.innerWidth - startRight - 12);
+          lastW = Math.max(380, Math.min(maxW, startW - dx));
+          pop.style.width = `${Math.round(lastW)}px`;
+        } else if (dir.includes('r')) {
+          const maxGrowRight = Math.max(0, startRight - 8);
+          const appliedDx = Math.max(380 - startW, Math.min(maxGrowRight, dx));
+          lastW = startW + appliedDx;
+          const nextRight = Math.max(8, startRight - appliedDx);
+          pop.style.width = `${Math.round(lastW)}px`;
+          pop.style.right = `${Math.round(nextRight)}px`;
+          pop.dataset.actCustomRight = String(Math.round(nextRight));
+        }
+        if (dir.includes('b')) {
+          const maxH = Math.max(280, window.innerHeight - topPx - 12);
+          lastH = Math.max(280, Math.min(maxH, startH + dy));
+          pop.style.height = `${Math.round(lastH)}px`;
+        }
+      };
+
+      const onUp = () => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        pop.classList.remove('is-resizing');
+        document.body.style.cursor = prevCursor;
+        document.body.style.userSelect = prevSelect;
+        S.actResizedAt = performance.now();
+        try {
+          localStorage.setItem('starhelm_pref_act_size', JSON.stringify({
+            w: Math.round(lastW),
+            h: Math.round(lastH),
+          }));
+        } catch {}
+      };
+
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    });
+
+    window.addEventListener('resize', () => {
+      if (S.actOpen || pop.classList.contains('open')) {
+        positionAndSizeActPopover(pop);
+      }
+    });
   }
 
   function updateActivityBellBadge() {
@@ -640,13 +831,76 @@
     const bell = $('#btnActivityBell');
     if (bell) bell.setAttribute('aria-expanded', next ? 'true' : 'false');
     if (next) {
-      if (bell) {
-        const rect = bell.getBoundingClientRect();
-        pop.style.top = `${Math.min(window.innerHeight - 120, Math.max(40, rect.bottom + 8))}px`;
-        pop.style.right = `${Math.max(12, window.innerWidth - rect.right)}px`;
-      }
+      bindActPopoverResize();
+      delete pop.dataset.actCustomRight;
+      positionAndSizeActPopover(pop);
       renderActivityPopover();
+    } else {
+      clearActDelAllArm();
     }
+  }
+
+  function renderActMdMessage(cardKey, rawText, taskId = '') {
+    const text = String(rawText ?? '').trim();
+    if (!text) return '';
+    const isLong = text.length > 300 || text.split('\n').length > 8;
+    const expanded = !isLong || S.actExpanded.has(cardKey);
+    return `
+      <div class="sm-act-msg sm-md-compact md-prose${isLong && !expanded ? ' is-collapsed' : ''}">${mdBlock(text, taskId)}</div>
+      ${isLong ? `<button type="button" class="sm-act-expand-btn" data-sm-act-expand="${esc(cardKey)}">${expanded ? '收起内容 ▴' : '展开全文 ▾'}</button>` : ''}`;
+  }
+
+  async function executeActivityDeleteKeys(keys, btn) {
+    const core = C();
+    const activeTaskIds = [];
+    const dismissed = [];
+    const autoRunIds = [];
+    for (const k of keys) {
+      if (k.startsWith('src:')) {
+        const tid = k.slice(4);
+        if (tid) activeTaskIds.push(tid);
+      } else if (k.startsWith('dis:')) {
+        const rest = k.slice(4);
+        const sep = rest.indexOf('::');
+        if (sep > 0) {
+          dismissed.push({ taskId: rest.slice(0, sep), eventId: rest.slice(sep + 2) });
+        }
+      } else if (k.startsWith('auto:')) {
+        const rid = k.slice(5);
+        if (rid) autoRunIds.push(rid);
+      }
+    }
+    if (!activeTaskIds.length && !dismissed.length && !autoRunIds.length) return;
+    await runGuarded('sm:actDel:' + keys.length, btn, async () => {
+      try {
+        let totalDeleted = 0;
+        const tasks = [];
+        if (activeTaskIds.length || dismissed.length) {
+          tasks.push(
+            callBackend('deleteSourceNotices', { activeTaskIds, dismissed }).then(res => {
+              totalDeleted += Number(res?.deleted || 0);
+              if (res?.snapshot) core.setSnapshot(res.snapshot);
+            })
+          );
+        }
+        if (autoRunIds.length) {
+          tasks.push(
+            callBackend('deleteAutomationRuns', { ids: autoRunIds }).then(async res => {
+              totalDeleted += Number(res?.deleted || 0);
+              if (core?.loadAutomationsData) await core.loadAutomationsData(false);
+            })
+          );
+        }
+        await Promise.all(tasks);
+        keys.forEach(k => S.actSelected.delete(k));
+        clearActDelAllArm();
+        updateActivityBellBadge();
+        renderActivityPopover();
+        toast(totalDeleted > 0 ? `已删除 ${totalDeleted} 条动态记录` : '没有可删除的记录（运行中的自动化任务不可删除）');
+      } catch (err) {
+        toast('删除失败：' + errMsg(err), 'warn');
+      }
+    }, '删除中…');
   }
 
   function renderActivityPopover() {
@@ -654,12 +908,24 @@
     if (!pop) return;
     const prevScroll = pop.querySelector('.sm-act-body')?.scrollTop || 0;
     const data = collectActivityData();
-    const activeSrcIds = new Set(data.activeSources.map(it => it.task.id));
-    for (const id of [...S.actSelected]) {
-      if (!activeSrcIds.has(id)) S.actSelected.delete(id);
+    const taskIdSet = new Set(getTasks().map(t => t.id));
+
+    const validKeys = new Set([
+      ...getActivityDeletableKeys(data, 'source'),
+      ...getActivityDeletableKeys(data, 'dismissed'),
+      ...getActivityDeletableKeys(data, 'automation'),
+    ]);
+    for (const k of [...S.actSelected]) {
+      if (!validKeys.has(k)) S.actSelected.delete(k);
     }
-    const selCount = S.actSelected.size;
-    const allSrcSelected = data.activeSources.length > 0 && selCount === data.activeSources.length;
+
+    const tabDeletableKeys = getActivityDeletableKeys(data, S.actTab);
+    const tabSelectedKeys = tabDeletableKeys.filter(k => S.actSelected.has(k));
+    const selInTab = tabSelectedKeys.length;
+    const allInTabSelected = tabDeletableKeys.length > 0 && selInTab === tabDeletableKeys.length;
+    const someInTabSelected = selInTab > 0 && selInTab < tabDeletableKeys.length;
+    const isDelAllArmed = Boolean(S.actDelAllArmedUntil && Date.now() < S.actDelAllArmedUntil);
+
     const totalActive = data.checkpoints.length + data.activeSources.length;
     const tabs = [
       { id: 'all', label: '全部', cnt: totalActive + data.autoRuns.length },
@@ -676,49 +942,60 @@
           <span class="sm-act-title" data-sm-jump-task="${esc(t.id)}" title="${esc(t.title)}">${esc(t.title)}</span>
           <span class="sm-muted">${esc(fmtShortTime(t.needsMeSince || t.updatedAt))}</span>
         </div>
-        <div class="sm-act-msg">${mdInline(t.activeCheckpoint?.title || t.activeCheckpoint?.prompt || '智能体正在等待你的决策', t.id, { plain: true })}</div>
+        ${renderActMdMessage(`cp:${t.id}`, t.activeCheckpoint?.title || t.activeCheckpoint?.prompt || '智能体正在等待你的决策', t.id)}
         <div class="sm-act-acts">
           <button type="button" class="btn primary sm-mini-btn" data-sm-act-cp="${esc(t.id)}">前往拍板</button>
           <button type="button" class="btn sm-mini-btn" data-sm-jump-task="${esc(t.id)}">查看任务</button>
         </div>
       </div>`;
 
-    const showSrcCheck = data.activeSources.length >= 2;
-    const renderSourceCard = it => `
-      <div class="sm-act-item${S.actSelected.has(it.task.id) ? ' is-selected' : ''}">
+    const renderSourceCard = it => {
+      const key = actKeyForSource(it.task.id);
+      const checked = S.actSelected.has(key);
+      return `
+      <div class="sm-act-item${checked ? ' is-selected' : ''}">
         <div class="sm-act-item-top">
-          ${showSrcCheck ? `<input type="checkbox" class="sm-act-chk" data-sm-act-check="${esc(it.task.id)}" ${S.actSelected.has(it.task.id) ? 'checked' : ''} title="勾选以批量忽略" />` : ''}
+          <input type="checkbox" class="sm-act-chk" data-sm-act-check="${esc(key)}" ${checked ? 'checked' : ''} title="勾选以批量操作" />
           <span class="sm-badge-pill accent">${esc(it.task.srcLbl || it.kind || '来源动态')}</span>
           <span class="sm-act-title" data-sm-jump-task="${esc(it.task.id)}" title="${esc(it.task.title)}">${esc(it.task.title)}</span>
           <span class="sm-muted">${esc(fmtShortTime(it.createdAt))}</span>
         </div>
-        <div class="sm-act-msg">${mdInline(it.message, it.task.id, { plain: true })}</div>
+        ${renderActMdMessage(key, it.message, it.task.id)}
         <div class="sm-act-acts">
           <button type="button" class="btn sm-mini-btn" data-sm-jump-task="${esc(it.task.id)}">定位任务</button>
           <button type="button" class="btn sm-mini-btn" data-sm-act-close="${esc(it.task.id)}">本地完结</button>
           <button type="button" class="btn sm-mini-btn" data-sm-act-dismiss="${esc(it.task.id)}">忽略</button>
+          <button type="button" class="btn sm-mini-btn sm-act-del-btn" data-sm-act-del-key="${esc(key)}">删除</button>
         </div>
       </div>`;
+    };
 
-    const renderDismissedCard = it => `
-      <div class="sm-act-item">
+    const renderDismissedCard = it => {
+      const key = actKeyForDismissed(it.task.id, it.event.id);
+      const checked = S.actSelected.has(key);
+      return `
+      <div class="sm-act-item${checked ? ' is-selected' : ''}">
         <div class="sm-act-item-top">
+          <input type="checkbox" class="sm-act-chk" data-sm-act-check="${esc(key)}" ${checked ? 'checked' : ''} title="勾选以批量删除" />
           <span class="sm-badge-pill">${esc(it.task.srcLbl || '已忽略')}</span>
           <span class="sm-act-title" data-sm-jump-task="${esc(it.task.id)}" title="${esc(it.task.title)}">${esc(it.task.title)}</span>
           <span class="sm-muted">${esc(fmtShortTime(it.event.createdAt))}</span>
         </div>
-        <div class="sm-act-msg">${mdInline(it.event.message || '远端动态通知', it.task.id, { plain: true })}</div>
+        ${renderActMdMessage(key, it.event.message || '远端动态通知', it.task.id)}
         <div class="sm-act-acts">
           <button type="button" class="btn primary sm-mini-btn" data-sm-act-restore="${esc(it.task.id)}" data-sm-event-id="${esc(it.event.id)}">恢复提醒</button>
           <button type="button" class="btn sm-mini-btn" data-sm-act-close="${esc(it.task.id)}">本地完结</button>
           <button type="button" class="btn sm-mini-btn" data-sm-jump-task="${esc(it.task.id)}">查看</button>
+          <button type="button" class="btn sm-mini-btn sm-act-del-btn" data-sm-act-del-key="${esc(key)}">删除</button>
         </div>
       </div>`;
+    };
 
     const renderAutoCard = r => {
       const statusKey = String(r.status || '').trim().toLowerCase();
       const ok = ['completed', 'succeeded', 'done', 'ok'].includes(statusKey);
       const bad = statusKey === 'failed' || statusKey === 'error';
+      const active = isAutoRunActive(r);
       const cls = ok ? 'ok' : (bad ? 'danger' : 'accent');
       const statusLabelMap = {
         completed: '已完成',
@@ -734,30 +1011,38 @@
         canceled: '已中止',
       };
       const statusLabel = statusLabelMap[statusKey] || (r.status ? String(r.status) : '运行中');
+      const key = actKeyForAuto(r.id);
+      const checked = !active && S.actSelected.has(key);
+      const hasLinkedTask = Boolean(r.taskId && taskIdSet.has(r.taskId));
       return `
-      <div class="sm-act-item">
+      <div class="sm-act-item${checked ? ' is-selected' : ''}">
         <div class="sm-act-item-top">
+          ${!active ? `<input type="checkbox" class="sm-act-chk" data-sm-act-check="${esc(key)}" ${checked ? 'checked' : ''} title="勾选以批量删除" />` : ''}
           <span class="sm-badge-pill ${cls}">${esc(statusLabel)}</span>
-          <span class="sm-act-title" title="${esc(r.automationName || r.ruleName || r.automationId || '自动化任务')}">${esc(r.automationName || r.ruleName || r.automationId || '自动化任务')}</span>
+          <span class="sm-act-title" ${hasLinkedTask ? `data-sm-jump-task="${esc(r.taskId)}"` : 'data-sm-act-auto="1"'} title="${esc(r.automationName || r.ruleName || r.automationId || '自动化任务')}">${esc(r.automationName || r.ruleName || r.automationId || '自动化任务')}</span>
           <span class="sm-muted">${esc(fmtShortTime(r.finishedAt || r.startedAt || r.createdAt))}</span>
         </div>
-        ${r.error ? `<div class="sm-act-msg">${esc(r.error)}</div>` : (r.summary ? `<div class="sm-act-msg">${mdInline(r.summary, r.taskId || '', { plain: true })}</div>` : '')}
+        ${r.error ? `<div class="sm-act-msg sm-act-err">${esc(r.error)}</div>` : (r.summary ? renderActMdMessage(key, r.summary, r.taskId || '') : '')}
         <div class="sm-act-acts">
+          ${hasLinkedTask ? `<button type="button" class="btn sm-mini-btn" data-sm-jump-task="${esc(r.taskId)}">查看任务</button>` : ''}
           <button type="button" class="btn sm-mini-btn" data-sm-act-auto="1">查看自动化</button>
+          ${!active ? `<button type="button" class="btn sm-mini-btn sm-act-del-btn" data-sm-act-del-key="${esc(key)}">删除</button>` : ''}
         </div>
       </div>`;
     };
 
-    const showBatchBar = (S.actTab === 'all' || S.actTab === 'source') && data.activeSources.length >= 2;
+    const selSrcInTab = tabSelectedKeys.filter(k => k.startsWith('src:')).length;
+    const showBatchBar = tabDeletableKeys.length > 0;
     const batchBarHtml = showBatchBar ? `
       <div class="sm-act-batch-bar">
         <label class="sm-act-selall">
-          <input type="checkbox" data-sm-act-select-all="1" ${allSrcSelected ? 'checked' : ''} />
-          <span>${selCount > 0 ? `已选 ${selCount}/${data.activeSources.length} 条` : `全选来源动态 (${data.activeSources.length})`}</span>
+          <input type="checkbox" data-sm-act-select-all="1" ${allInTabSelected ? 'checked' : ''} />
+          <span>${selInTab > 0 ? `已选 ${selInTab}/${tabDeletableKeys.length} 条` : `全选 (${tabDeletableKeys.length})`}</span>
         </label>
-        <div style="display:flex;gap:5px;align-items:center">
-          ${selCount > 0 ? `<button type="button" class="btn primary sm-mini-btn" data-sm-act-dismiss-batch="selected">批量忽略所选 (${selCount})</button>` : ''}
-          <button type="button" class="btn sm-mini-btn" data-sm-act-dismiss-batch="all" title="一键忽略全部来源动态（可在「已忽略」随时恢复）">全部忽略 (${data.activeSources.length})</button>
+        <div class="sm-act-batch-acts">
+          ${selSrcInTab > 0 && S.actTab === 'source' ? `<button type="button" class="btn sm-mini-btn" data-sm-act-dismiss-batch="selected">忽略所选 (${selSrcInTab})</button>` : ''}
+          ${selInTab > 0 ? `<button type="button" class="btn danger sm-mini-btn" data-sm-act-del-batch="selected">删除所选 (${selInTab})</button>` : ''}
+          <button type="button" class="btn${isDelAllArmed ? ' danger' : ' sm-act-del-btn'} sm-mini-btn" data-sm-act-del-batch="all" title="一键删除当前列表中全部可删除动态">${isDelAllArmed ? `确认全选删除 (${tabDeletableKeys.length})` : `全选删除 (${tabDeletableKeys.length})`}</button>
         </div>
       </div>` : '';
 
@@ -774,7 +1059,7 @@
       const parts = [];
       if (data.checkpoints.length) parts.push(...data.checkpoints.map(renderCpCard));
       if (data.activeSources.length) parts.push(...data.activeSources.map(renderSourceCard));
-      if (data.autoRuns.length) parts.push(...data.autoRuns.slice(0, 6).map(renderAutoCard));
+      if (data.autoRuns.length) parts.push(...data.autoRuns.map(renderAutoCard));
       bodyHtml = parts.length ? parts.join('') : '<div class="sm-empty">全局动态清空，节奏非常顺畅</div>';
     }
 
@@ -790,7 +1075,16 @@
         ${tabs.map(tb => `<button type="button" class="chip-toggle${S.actTab === tb.id ? ' active' : ''}" data-sm-act-tab="${tb.id}">${esc(tb.label)}${tb.cnt ? ` (${tb.cnt})` : ''}</button>`).join('')}
       </div>
       ${batchBarHtml}
-      <div class="sm-act-body">${bodyHtml}</div>`;
+      <div class="sm-act-body">${bodyHtml}</div>
+      <div class="sm-act-rz sm-act-rz-l" data-sm-act-resize="l" title="拖拽调整宽度（双击恢复默认）"></div>
+      <div class="sm-act-rz sm-act-rz-r" data-sm-act-resize="r" title="拖拽调整宽度（双击恢复默认）"></div>
+      <div class="sm-act-rz sm-act-rz-b" data-sm-act-resize="b" title="拖拽调整高度（双击恢复默认）"></div>
+      <div class="sm-act-rz sm-act-rz-bl" data-sm-act-resize="bl" title="拖拽左下角调整尺寸（双击恢复默认）"></div>
+      <div class="sm-act-rz sm-act-rz-br" data-sm-act-resize="br" title="拖拽右下角调整尺寸（双击恢复默认）"></div>`;
+
+    const selAllChk = pop.querySelector('[data-sm-act-select-all]');
+    if (selAllChk) selAllChk.indeterminate = someInTabSelected;
+    C()?.hydrateInlineImages?.(pop);
     const nextBody = pop.querySelector('.sm-act-body');
     if (nextBody && prevScroll > 0) nextBody.scrollTop = prevScroll;
   }
@@ -7982,7 +8276,7 @@
 
     // Close activity popover and release extract popover when clicking outside
     const actPop = $('#activityPop');
-    if (actPop?.classList.contains('open') && !target.closest('#activityPop') && !target.closest('#btnActivityBell')) {
+    if (actPop?.classList.contains('open') && !target.closest('#activityPop') && !target.closest('#btnActivityBell') && (performance.now() - (S.actResizedAt || 0) > 180)) {
       toggleActivityPopover(false);
     }
     if ($('#smRelExtractPopover') && !target.closest('#smRelExtractPopover') && !target.closest('[data-sm-rel-reextract], [data-sm-rel-modal-reextract], #smRelCtxReextractBtn')) {
@@ -8012,8 +8306,57 @@
     const actTabBtn = target.closest('[data-sm-act-tab]');
     if (actTabBtn) {
       S.actTab = actTabBtn.dataset.smActTab;
+      clearActDelAllArm();
       try { localStorage.setItem('starhelm_pref_act_tab', S.actTab); } catch {}
       renderActivityPopover();
+      return;
+    }
+
+    const actExpandBtn = target.closest('[data-sm-act-expand]');
+    if (actExpandBtn) {
+      const k = actExpandBtn.dataset.smActExpand;
+      if (k) {
+        if (S.actExpanded.has(k)) S.actExpanded.delete(k);
+        else S.actExpanded.add(k);
+        renderActivityPopover();
+      }
+      return;
+    }
+
+    const actDelKeyBtn = target.closest('[data-sm-act-del-key]');
+    if (actDelKeyBtn) {
+      const k = actDelKeyBtn.dataset.smActDelKey;
+      if (k) await executeActivityDeleteKeys([k], actDelKeyBtn);
+      return;
+    }
+
+    const actDelBatchBtn = target.closest('[data-sm-act-del-batch]');
+    if (actDelBatchBtn) {
+      const mode = actDelBatchBtn.dataset.smActDelBatch;
+      const data = collectActivityData();
+      const tabKeys = getActivityDeletableKeys(data, S.actTab);
+      if (!tabKeys.length) return;
+      if (mode === 'all') {
+        const nowMs = Date.now();
+        if (!S.actDelAllArmedUntil || nowMs >= S.actDelAllArmedUntil) {
+          tabKeys.forEach(k => S.actSelected.add(k));
+          S.actDelAllArmedUntil = nowMs + 4000;
+          if (S.actDelAllArmTimer) clearTimeout(S.actDelAllArmTimer);
+          S.actDelAllArmTimer = setTimeout(() => {
+            S.actDelAllArmedUntil = 0;
+            S.actDelAllArmTimer = null;
+            if (S.actOpen || $('#activityPop')?.classList.contains('open')) renderActivityPopover();
+          }, 4100);
+          renderActivityPopover();
+          return;
+        }
+        clearActDelAllArm();
+        await executeActivityDeleteKeys(tabKeys, actDelBatchBtn);
+        return;
+      }
+      const selectedKeys = tabKeys.filter(k => S.actSelected.has(k));
+      if (!selectedKeys.length) return;
+      await executeActivityDeleteKeys(selectedKeys, actDelBatchBtn);
       return;
     }
 
@@ -8045,13 +8388,13 @@
       const mode = actDismissBatchBtn.dataset.smActDismissBatch;
       const data = collectActivityData();
       const ids = mode === 'selected'
-        ? data.activeSources.map(it => it.task.id).filter(id => S.actSelected.has(id))
+        ? data.activeSources.map(it => it.task.id).filter(id => S.actSelected.has(actKeyForSource(id)))
         : data.activeSources.map(it => it.task.id);
       if (!ids.length) return;
       await runGuarded('sm:dismissSrcBatch:' + mode, actDismissBatchBtn, async () => {
         try {
           const res = await callBackend('dismissSourceUpdates', { taskIds: ids });
-          ids.forEach(id => S.actSelected.delete(id));
+          ids.forEach(id => S.actSelected.delete(actKeyForSource(id)));
           if (res?.snapshot) core.setSnapshot(res.snapshot);
           updateActivityBellBadge();
           renderActivityPopover();
@@ -8066,7 +8409,7 @@
       const tid = actDismissBtn.dataset.smActDismiss;
       await runGuarded('sm:dismissSrc:' + tid, actDismissBtn, async () => {
         try {
-          S.actSelected.delete(tid);
+          S.actSelected.delete(actKeyForSource(tid));
           core.setSnapshot(await callBackend('dismissSourceUpdate', { taskId: tid }));
           updateActivityBellBadge();
           toast('已忽略该条来源动态（可在「已忽略」随时恢复）');
@@ -11452,15 +11795,18 @@
     }
 
     if (t.matches('[data-sm-act-check]')) {
-      const id = t.dataset.smActCheck;
-      if (t.checked) S.actSelected.add(id); else S.actSelected.delete(id);
+      const key = t.dataset.smActCheck;
+      clearActDelAllArm();
+      if (t.checked) S.actSelected.add(key); else S.actSelected.delete(key);
       renderActivityPopover();
       return;
     }
     if (t.matches('[data-sm-act-select-all]')) {
       const data = collectActivityData();
-      if (t.checked) data.activeSources.forEach(it => S.actSelected.add(it.task.id));
-      else S.actSelected.clear();
+      const tabKeys = getActivityDeletableKeys(data, S.actTab);
+      clearActDelAllArm();
+      if (t.checked) tabKeys.forEach(k => S.actSelected.add(k));
+      else tabKeys.forEach(k => S.actSelected.delete(k));
       renderActivityPopover();
       return;
     }

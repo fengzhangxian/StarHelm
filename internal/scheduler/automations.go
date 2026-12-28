@@ -327,6 +327,25 @@ func (s *Scheduler) DeleteAutomationRun(ctx context.Context, runID string) error
 	return nil
 }
 
+func (s *Scheduler) DeleteAutomationRuns(ctx context.Context, runIDs []string) (int, error) {
+	deleted, autoIDs, taskIDs, err := s.store.DeleteAutomationRuns(ctx, runIDs)
+	if err != nil {
+		return 0, err
+	}
+	if deleted == 0 {
+		return 0, nil
+	}
+	for _, aid := range autoIDs {
+		s.syncAutomationLastStatus(ctx, aid)
+	}
+	if len(taskIDs) > 0 && s.cleanupPrunedAutoTasks(ctx, taskIDs) {
+		s.refreshTrayBadge(ctx)
+		s.emit("state:changed", nil)
+	}
+	s.emit("automation:changed", nil)
+	return deleted, nil
+}
+
 func isAutomationTaskID(taskID string) bool {
 	return strings.HasPrefix(strings.TrimSpace(taskID), "auto_tsk_")
 }

@@ -3900,6 +3900,19 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		return map[string]bool{"ok": true}, nil
 
+	case "deleteAutomationRuns":
+		var p struct {
+			IDs []string `json:"ids"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		deleted, err := s.sched.DeleteAutomationRuns(ctx, p.IDs)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "deleted": deleted}, nil
+
 	case "clearAutomationRuns":
 		var p struct {
 			AutomationID string `json:"automationId"`
@@ -4392,6 +4405,24 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			return nil, err
 		}
 		return s.sched.Snapshot(ctx)
+
+	case "deleteSourceNotices":
+		var p struct {
+			ActiveTaskIDs []string                    `json:"activeTaskIds"`
+			Dismissed     []scheduler.SourceNoticeRef `json:"dismissed"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		deleted, err := s.sched.DeleteSourceNotices(ctx, p.ActiveTaskIDs, p.Dismissed)
+		if err != nil {
+			return nil, err
+		}
+		snap, err := s.sched.Snapshot(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "deleted": deleted, "snapshot": snap}, nil
 
 	case "pickAndAttachFile":
 		var p struct {

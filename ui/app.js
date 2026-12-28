@@ -42603,6 +42603,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         }
       }
       renderNavRail();
+      window.StarHelmSmart?.updateActivityBellBadge?.();
       if (ui.activePanel === 'automations') {
         const stage = $('#mainStage');
         const editingRight = Boolean(document.activeElement && document.activeElement.closest('#autoStudio .auto-detail-col'));

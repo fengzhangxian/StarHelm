@@ -925,3 +925,30 @@ func TestExtractLatestAgentReplyDraftNeverScrapesLiveScreenMidTurnOrOverStructur
 		t.Fatalf("expected structured OUT step content, got %q", gotReview.Draft)
 	}
 }
+
+func TestCleanPolishedOutputExpandsFlattenedInlineNumberedList(t *testing.T) {
+	flat := "复盘报告复核完了，数据和口径都对上了。1. 内存统一按 MiB/1024 换算，白天 4.45-4.66 GiB，摘要里改成 6 分钟内 OOM。2. 12-24 夜莺告警共 60 次，和摘要一致。3. release/prod 回 main 还差 community 和 apigw 两个仓，看下什么时候补。"
+	got := cleanPolishedOutput(flat)
+	lines := strings.Split(got, "\n")
+	if len(lines) < 4 {
+		t.Fatalf("expected flattened numbered list expanded into readable paragraphs/lines, got %q", got)
+	}
+	if lines[0] != "复盘报告复核完了，数据和口径都对上了。" {
+		t.Fatalf("expected clean lead-in line, got %q", lines[0])
+	}
+	if !strings.HasPrefix(lines[2], "1. 内存统一") || !strings.HasPrefix(lines[3], "2. 12-24 夜莺告警") || !strings.HasPrefix(lines[4], "3. release/prod") {
+		t.Fatalf("expected each numbered item on its own line, got:\n%s", got)
+	}
+	// Starts directly with "1. " at col 0 + inline "2. "
+	direct := "1. 内存按 MiB/1024 换算后口径一致。2. release/prod 回 main 还差两个仓，晚点补齐。"
+	gotDirect := cleanPolishedOutput(direct)
+	directLines := strings.Split(gotDirect, "\n")
+	if len(directLines) != 2 || !strings.HasPrefix(directLines[0], "1. 内存") || !strings.HasPrefix(directLines[1], "2. release/prod") {
+		t.Fatalf("expected col-0 inline numbered list expanded, got %q", gotDirect)
+	}
+	// Version numbers like 1.4.1 / 2.0 must NOT be falsely split
+	normal := "1.4.1 已经上架了，保存成功率 97.86%，比 1.4.0 稳定很多，服务端配置先不动。"
+	if cleanPolishedOutput(normal) != normal {
+		t.Fatalf("normal sentence with version numbers was altered: %q", cleanPolishedOutput(normal))
+	}
+}

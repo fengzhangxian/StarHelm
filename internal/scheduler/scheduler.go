@@ -12441,6 +12441,105 @@ func (s *Scheduler) RestoreSourceNotice(ctx context.Context, taskID, eventID str
 	return nil
 }
 
+// SourceNoticeRef identifies a specific source notice event on a task (empty EventID matches all dismissed notices).
+type SourceNoticeRef struct {
+	TaskID  string `json:"taskId"`
+	EventID string `json:"eventId"`
+}
+
+// DeleteSourceNotices permanently removes selected active source notices and/or dismissed source history events
+// in one batch while preserving DismissedSourceSig so deleted active notices do not immediately resurrect on next poll.
+func (s *Scheduler) DeleteSourceNotices(ctx context.Context, activeTaskIDs []string, dismissedItems []SourceNoticeRef) (int, error) {
+	activeSet := make(map[string]bool, len(activeTaskIDs))
+	for _, rawID := range activeTaskIDs {
+		if tid := strings.TrimSpace(rawID); tid != "" {
+			activeSet[tid] = true
+		}
+	}
+	dismissedByTask := make(map[string]map[string]bool)
+	dismissedAllForTask := make(map[string]bool)
+	for _, ref := range dismissedItems {
+		tid := strings.TrimSpace(ref.TaskID)
+		if tid == "" {
+			continue
+		}
+		eid := strings.TrimSpace(ref.EventID)
+		if eid == "" {
+			dismissedAllForTask[tid] = true
+			continue
+		}
+		if dismissedByTask[tid] == nil {
+			dismissedByTask[tid] = make(map[string]bool)
+		}
+		dismissedByTask[tid][eid] = true
+	}
+
+	taskIDs := make(map[string]bool, len(activeSet)+len(dismissedByTask)+len(dismissedAllForTask))
+	for tid := range activeSet {
+		taskIDs[tid] = true
+	}
+	for tid := range dismissedByTask {
+		taskIDs[tid] = true
+	}
+	for tid := range dismissedAllForTask {
+		taskIDs[tid] = true
+	}
+
+	deleted := 0
+	for tid := range taskIDs {
+		delActive := activeSet[tid]
+		delAllDismissed := dismissedAllForTask[tid]
+		delEventIDs := dismissedByTask[tid]
+		var removedHere int
+		_, err := s.store.UpdateTask(ctx, tid, func(cur *domain.Task) (bool, error) {
+			changed := false
+			removedHere = 0
+			if delActive && (cur.SourceChanged || strings.TrimSpace(cur.SourceUpdateMsg) != "") {
+				cur.SourceChanged = false
+				cur.SourceUpdateMsg = ""
+				cur.DismissedSourceSig = sources.SourceUpdateSignature(*cur)
+				changed = true
+				removedHere++
+			}
+			if len(cur.SourceEvents) > 0 {
+				kept := cur.SourceEvents[:0]
+				for _, ev := range cur.SourceEvents {
+					drop := false
+					if delActive && !ev.Dismissed {
+						drop = true
+					}
+					if !drop && ev.Dismissed && (delAllDismissed || (delEventIDs != nil && delEventIDs[ev.ID])) {
+						drop = true
+						removedHere++
+					}
+					if drop {
+						changed = true
+						continue
+					}
+					kept = append(kept, ev)
+				}
+				if changed {
+					if len(kept) == 0 {
+						cur.SourceEvents = nil
+					} else {
+						out := make([]domain.SourceNoticeEvent, len(kept))
+						copy(out, kept)
+						cur.SourceEvents = out
+					}
+				}
+			}
+			return changed, nil
+		})
+		if err == nil && removedHere > 0 {
+			deleted += removedHere
+		}
+	}
+	if deleted > 0 {
+		s.emit("state:changed", nil)
+	}
+	return deleted, nil
+}
+
 func inferSourceNoticeKind(sourceStatus, msg string) string {
 	switch {
 	case strings.Contains(msg, "已删除") || sourceStatus == "已删除":
