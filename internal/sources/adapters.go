@@ -2673,6 +2673,43 @@ type SplitChildStatusUpdate struct {
 	Status       string
 	AssigneeID   string
 	AssigneeName string
+	SprintID     string
+	SprintName   string
+}
+
+// YunxiaoSubWorkItem describes an existing Yunxiao child/bound work item fetched read-only for split tracking.
+type YunxiaoSubWorkItem struct {
+	OrgID            string
+	ProjectID        string
+	ID               string
+	SerialNumber     string
+	Title            string
+	Description      string
+	Status           string
+	Category         string
+	WorkitemTypeID   string
+	WorkitemTypeName string
+	AssigneeID       string
+	AssigneeName     string
+	SprintID         string
+	SprintName       string
+	URL              string
+	RelationType     string
+	DependsOnYXIDs   []string
+	CreatedAt        time.Time
+}
+
+// ExistingSplitChildrenResult bundles fetched Yunxiao sub work items with org/current-user metadata for owner inference.
+type ExistingSplitChildrenResult struct {
+	OrgID           string
+	CurrentUserID   string
+	CurrentUserName string
+	Items           []YunxiaoSubWorkItem
+}
+
+// ExistingSplitChildrenFetcher is optionally implemented by RequirementSplitAdapter to read existing Yunxiao SUB/bound children.
+type ExistingSplitChildrenFetcher interface {
+	FetchExistingSubWorkItems(ctx context.Context, cfg domain.AppSettings, parent domain.Task, explicitWorkItemIDs []string) (ExistingSplitChildrenResult, error)
 }
 
 // RequirementSplitAdapter is optionally implemented by adapters supporting linked child work item decomposition (Yunxiao).
@@ -4356,6 +4393,8 @@ func (y *YunxiaoAdapter) RefreshSplitChildrenStatuses(ctx context.Context, cfg d
 				Status:       extractObjectName(wi["status"], wi["statusName"]),
 				AssigneeID:   extractObjectID(wi["assignedTo"], wi["assignee"]),
 				AssigneeName: extractObjectName(wi["assignedTo"], wi["assignee"]),
+				SprintID:     extractObjectID(wi["sprint"]),
+				SprintName:   extractObjectName(wi["sprint"]),
 			}
 			mu.Lock()
 			res[id] = upd
@@ -4364,6 +4403,300 @@ func (y *YunxiaoAdapter) RefreshSplitChildrenStatuses(ctx context.Context, cfg d
 	}
 	wg.Wait()
 	return res
+}
+
+func parseYunxiaoTimeAny(v any) time.Time {
+	switch tv := v.(type) {
+	case float64:
+		if tv > 1e12 {
+			return time.UnixMilli(int64(tv)).UTC()
+		}
+		if tv > 1e9 {
+			return time.Unix(int64(tv), 0).UTC()
+		}
+	case int64:
+		if tv > 1e12 {
+			return time.UnixMilli(tv).UTC()
+		}
+		if tv > 1e9 {
+			return time.Unix(tv, 0).UTC()
+		}
+	case json.Number:
+		if iv, err := tv.Int64(); err == nil {
+			if iv > 1e12 {
+				return time.UnixMilli(iv).UTC()
+			}
+			if iv > 1e9 {
+				return time.Unix(iv, 0).UTC()
+			}
+		}
+	case string:
+		s := strings.TrimSpace(tv)
+		if s == "" {
+			return time.Time{}
+		}
+		if iv, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return parseYunxiaoTimeAny(iv)
+		}
+		for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02 15:04:05"} {
+			if ts, err := time.Parse(layout, s); err == nil {
+				return ts.UTC()
+			}
+		}
+	}
+	return time.Time{}
+}
+
+func extractYunxiaoRelationTargetID(rec map[string]any) string {
+	for _, k := range []string{"resourceId", "relatedWorkItemId", "workItemId"} {
+		if v := strings.TrimSpace(strAny(rec[k])); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// FetchExistingSubWorkItems reads existing Yunxiao SUB child work items of parent (or explicitly specified work item
+// IDs/serial numbers) along with their details and DEPEND_ON relations. Strictly read-only — never creates work items.
+func (y *YunxiaoAdapter) FetchExistingSubWorkItems(ctx context.Context, cfg domain.AppSettings, parent domain.Task, explicitWorkItemIDs []string) (ExistingSplitChildrenResult, error) {
+	var out ExistingSplitChildrenResult
+	ep := resolveYunxiaoEndpoint(cfg)
+	if ep == "" {
+		return out, errors.New("未配置云效访问地址，无法同步云效子单")
+	}
+	client := newYunxiaoMCPClient(ep, cfg.YunxiaoToken, 15*time.Second)
+
+	orgID := strings.TrimSpace(parent.SourceOrgID)
+	if orgID == "" {
+		orgID = strings.TrimSpace(cfg.YunxiaoOrgID)
+	}
+	curUID, curUName := y.currentUser(ctx, cfg)
+	if orgID == "" {
+		if orgRaw, err := client.CallTool(ctx, "yunxiao__get_current_organization_info", map[string]any{}); err == nil {
+			orgID = strings.TrimSpace(extractJSONField(orgRaw, "lastOrganization", "organizationId", "id"))
+			if curUID == "" {
+				curUID = strings.TrimSpace(extractJSONField(orgRaw, "userId"))
+			}
+			if curUName == "" {
+				curUName = strings.TrimSpace(extractJSONField(orgRaw, "userName", "name"))
+			}
+		}
+	}
+	if orgID == "" {
+		return out, errors.New("未能解析云效组织 ID，请检查云效 Token 或组织配置")
+	}
+	out.OrgID = orgID
+	out.CurrentUserID = curUID
+	out.CurrentUserName = curUName
+
+	parentYXID := strings.TrimSpace(parent.ExternalID)
+	if parentYXID == "" && parent.Source == domain.SourceYunxiao {
+		if keys := ExtractIssueKeys(parent.SourceLabel + " " + parent.Title); len(keys) > 0 {
+			parentYXID = keys[0]
+		}
+	}
+
+	explicitMode := len(explicitWorkItemIDs) > 0
+	var targetLookups []string
+	seenLookup := map[string]bool{}
+	if explicitMode {
+		for _, rawID := range explicitWorkItemIDs {
+			tok := strings.TrimSpace(rawID)
+			if tok == "" {
+				continue
+			}
+			if parentYXID != "" && strings.EqualFold(tok, parentYXID) {
+				continue
+			}
+			normKey := strings.ToLower(tok)
+			if seenLookup[normKey] {
+				continue
+			}
+			seenLookup[normKey] = true
+			targetLookups = append(targetLookups, tok)
+		}
+		if len(targetLookups) == 0 {
+			return out, errors.New("请提供有效的云效子单 ID 或单号")
+		}
+	} else {
+		if parentYXID == "" {
+			return out, errors.New("当前任务未关联云效工作项，无法自动拉取 SUB 子单；可传入指定的云效单号进行绑定")
+		}
+		rawRel, err := client.CallTool(ctx, "yunxiao__list_workitem_relation_records", map[string]any{
+			"organizationId": orgID,
+			"workItemId":     parentYXID,
+			"relationType":   "SUB",
+		})
+		if err != nil {
+			return out, fmt.Errorf("查询云效 SUB 子单关系失败: %w", err)
+		}
+		recs := decodeJSONObjects(rawRel, "records", "data", "result")
+		for _, rec := range recs {
+			if rt := strings.TrimSpace(strAny(rec["relationType"])); rt != "" && !strings.EqualFold(rt, "SUB") {
+				continue
+			}
+			resID := extractYunxiaoRelationTargetID(rec)
+			if resID == "" || strings.EqualFold(resID, parentYXID) {
+				continue
+			}
+			normKey := strings.ToLower(resID)
+			if seenLookup[normKey] {
+				continue
+			}
+			seenLookup[normKey] = true
+			targetLookups = append(targetLookups, resID)
+		}
+		if len(targetLookups) == 0 {
+			return out, nil
+		}
+	}
+
+	type fetchedEntry struct {
+		order int
+		item  YunxiaoSubWorkItem
+		ok    bool
+		err   error
+	}
+	results := make([]fetchedEntry, len(targetLookups))
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	for idx, lookup := range targetLookups {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(i int, qid string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			rawWI, err := client.CallTool(ctx, "yunxiao__get_work_item", map[string]any{
+				"organizationId": orgID,
+				"workItemId":     qid,
+			})
+			if err != nil {
+				results[i] = fetchedEntry{order: i, err: err}
+				return
+			}
+			objs := decodeJSONObjects(rawWI, "workitem", "data", "result")
+			if len(objs) == 0 {
+				results[i] = fetchedEntry{order: i, err: fmt.Errorf("未查到工作项 %s", qid)}
+				return
+			}
+			wi := objs[0]
+			if strings.EqualFold(strings.TrimSpace(strAny(wi["logicalStatus"])), "DELETED") {
+				return
+			}
+			id := strings.TrimSpace(fallbackStr(strAny(wi["id"]), strAny(wi["identifier"])))
+			if id == "" || (parentYXID != "" && strings.EqualFold(id, parentYXID)) {
+				return
+			}
+			serial := strings.ToUpper(strings.TrimSpace(fallbackStr(strAny(wi["serialNumber"]), strAny(wi["serial"]))))
+			title := strings.TrimSpace(fallbackStr(fallbackStr(strAny(wi["subject"]), strAny(wi["title"])), fallbackStr(serial, id)))
+			desc := cleanRichDescription(fallbackStr(strAny(wi["description"]), strAny(wi["content"])))
+			status := extractObjectName(wi["status"], wi["statusName"])
+			cat := fallbackStr(fallbackStr(strings.TrimSpace(strAny(wi["categoryId"])), extractObjectID(wi["category"])), "Task")
+			wtID := extractObjectID(wi["workitemType"])
+			wtName := extractObjectName(wi["workitemType"])
+			assigneeID := extractObjectID(wi["assignedTo"], wi["assignee"])
+			assigneeName := extractObjectName(wi["assignedTo"], wi["assignee"])
+			sprintID := extractObjectID(wi["sprint"])
+			sprintName := extractObjectName(wi["sprint"])
+			projID := fallbackStr(fallbackStr(extractObjectID(wi["space"]), strings.TrimSpace(strAny(wi["spaceId"]))), strings.TrimSpace(parent.SourceProjectID))
+			webURL := strings.TrimSpace(fallbackStr(strAny(wi["url"]), strAny(wi["webUrl"])))
+			if webURL == "" {
+				if projID != "" {
+					webURL = fmt.Sprintf("https://devops.aliyun.com/projex/project/%s/workitem/%s", projID, id)
+				} else {
+					webURL = fmt.Sprintf("https://devops.aliyun.com/projex/req/%s", id)
+				}
+			}
+			relType := "ASSOCIATED"
+			wiParentID := strings.TrimSpace(strAny(wi["parentId"]))
+			if !explicitMode || (parentYXID != "" && strings.EqualFold(wiParentID, parentYXID)) {
+				relType = "PARENT_CHILD"
+			}
+			createdAt := parseYunxiaoTimeAny(wi["gmtCreate"])
+			if createdAt.IsZero() {
+				createdAt = parseYunxiaoTimeAny(wi["createdAt"])
+			}
+
+			var deps []string
+			if rawDep, dErr := client.CallTool(ctx, "yunxiao__list_workitem_relation_records", map[string]any{
+				"organizationId": orgID,
+				"workItemId":     id,
+				"relationType":   "DEPEND_ON",
+			}); dErr == nil {
+				depRecs := decodeJSONObjects(rawDep, "records", "data", "result")
+				depSeen := map[string]bool{}
+				for _, dr := range depRecs {
+					if rt := strings.TrimSpace(strAny(dr["relationType"])); rt != "" && !strings.EqualFold(rt, "DEPEND_ON") {
+						continue
+					}
+					depID := extractYunxiaoRelationTargetID(dr)
+					if depID == "" || strings.EqualFold(depID, id) || depSeen[depID] {
+						continue
+					}
+					depSeen[depID] = true
+					deps = append(deps, depID)
+				}
+			}
+
+			results[i] = fetchedEntry{
+				order: i,
+				ok:    true,
+				item: YunxiaoSubWorkItem{
+					OrgID:            orgID,
+					ProjectID:        projID,
+					ID:               id,
+					SerialNumber:     serial,
+					Title:            title,
+					Description:      desc,
+					Status:           status,
+					Category:         cat,
+					WorkitemTypeID:   wtID,
+					WorkitemTypeName: wtName,
+					AssigneeID:       assigneeID,
+					AssigneeName:     assigneeName,
+					SprintID:         sprintID,
+					SprintName:       sprintName,
+					URL:              webURL,
+					RelationType:     relType,
+					DependsOnYXIDs:   deps,
+					CreatedAt:        createdAt,
+				},
+			}
+		}(idx, lookup)
+	}
+	wg.Wait()
+
+	seenCanon := map[string]bool{}
+	var firstErr error
+	for _, r := range results {
+		if !r.ok {
+			if firstErr == nil && r.err != nil {
+				firstErr = r.err
+			}
+			continue
+		}
+		if seenCanon[r.item.ID] {
+			continue
+		}
+		seenCanon[r.item.ID] = true
+		out.Items = append(out.Items, r.item)
+	}
+	if len(out.Items) == 0 && firstErr != nil {
+		return out, fmt.Errorf("拉取云效子单详情失败: %w", firstErr)
+	}
+	if !explicitMode && len(out.Items) > 1 {
+		sort.SliceStable(out.Items, func(i, j int) bool {
+			ti, tj := out.Items[i].CreatedAt, out.Items[j].CreatedAt
+			if !ti.IsZero() && !tj.IsZero() && !ti.Equal(tj) {
+				return ti.Before(tj)
+			}
+			if out.Items[i].SerialNumber != "" && out.Items[j].SerialNumber != "" && out.Items[i].SerialNumber != out.Items[j].SerialNumber {
+				return out.Items[i].SerialNumber < out.Items[j].SerialNumber
+			}
+			return out.Items[i].ID < out.Items[j].ID
+		})
+	}
+	return out, nil
 }
 
 // UpdateRemoteTask pushes subject/description/status/assignedTo edits back to Yunxiao for two-way sync.

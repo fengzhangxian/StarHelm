@@ -94,10 +94,12 @@ interface TaskDetailScreenProps {
   aiSplitEnabled?: boolean;
   splitRoles?: SplitRoleConfig[];
   onRefreshSplitChildren: () => void;
+  onSyncSplitChildren?: () => void;
   onRetrySplitChild: (childId: string) => void;
   onRemoveSplitChild: (childId: string) => void;
   onJumpToTask: (taskId: string) => void;
   refreshingSplit?: boolean;
+  syncingSplit?: boolean;
   onOpenCheckpoint: () => void;
   onQuickReplyCheckpointOption?: (opt: string) => void;
   onReviewAccept: () => void;
@@ -282,10 +284,12 @@ export function TaskDetailScreen({
   aiSplitEnabled = false,
   splitRoles,
   onRefreshSplitChildren,
+  onSyncSplitChildren,
   onRetrySplitChild,
   onRemoveSplitChild,
   onJumpToTask,
   refreshingSplit = false,
+  syncingSplit = false,
   onOpenCheckpoint,
   onQuickReplyCheckpointOption,
   onReviewAccept,
@@ -2757,9 +2761,51 @@ export function TaskDetailScreen({
                 </View>
 
                 {/* Split Children Collaboration Tracker */}
+                {(!Array.isArray(task.splitChildren) || task.splitChildren.length === 0) &&
+                  task.source === 'yunxiao' &&
+                  Boolean(task.externalId) &&
+                  !task.isSplitChild &&
+                  Boolean(onSyncSplitChildren) && (
+                    <GlassSurface theme={theme} strong blur={false} radius={RADIUS.lg}>
+                      <View style={styles.cardInner}>
+                        <View style={styles.splitHeadRow}>
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
+                            <Ionicons name="git-branch-outline" size={14.5} color={theme.accent} />
+                            <Text style={[styles.secLbl, { color: theme.text2 }]}>拆分子单</Text>
+                          </View>
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                            <Pressable
+                              disabled={!online || syncingSplit}
+                              hitSlop={6}
+                              onPress={onSyncSplitChildren}
+                              style={[styles.splitMiniBtn, { backgroundColor: theme.sub, borderColor: theme.border }]}
+                            >
+                              <Ionicons name="sync-outline" size={12} color={theme.text2} />
+                              <Text style={{ color: theme.text2, fontSize: 11, fontWeight: '600' }}>
+                                {syncingSplit ? '同步中' : '同步云效子单'}
+                              </Text>
+                            </Pressable>
+                            {aiSplitEnabled && (
+                              <Pressable
+                                disabled={!online}
+                                hitSlop={6}
+                                onPress={onOpenSplit}
+                                style={[styles.splitMiniBtn, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}
+                              >
+                                <Ionicons name="sparkles-outline" size={12} color={theme.accent} />
+                                <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }}>AI 拆单</Text>
+                              </Pressable>
+                            )}
+                          </View>
+                        </View>
+                      </View>
+                    </GlassSurface>
+                  )}
+
                 {Array.isArray(task.splitChildren) && task.splitChildren.length > 0 && (() => {
                   const list = task.splitChildren!;
                   const yxCount = list.filter(c => c.yunxiaoId).length;
+                  const canSyncYx = task.source === 'yunxiao' && Boolean(task.externalId) && Boolean(onSyncSplitChildren);
                   const doneCount = list.filter(c =>
                     /完成|已关闭|已修复|done|closed/i.test(String(c.yunxiaoStatus || '')),
                   ).length;
@@ -2774,16 +2820,16 @@ export function TaskDetailScreen({
                             </Text>
                           </View>
                           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                            {yxCount > 0 && (
+                            {(yxCount > 0 || canSyncYx) && (
                               <Pressable
-                                disabled={!online || refreshingSplit}
+                                disabled={!online || refreshingSplit || syncingSplit}
                                 hitSlop={6}
-                                onPress={onRefreshSplitChildren}
+                                onPress={yxCount > 0 ? onRefreshSplitChildren : onSyncSplitChildren}
                                 style={[styles.splitMiniBtn, { backgroundColor: theme.sub, borderColor: theme.border }]}
                               >
                                 <Ionicons name="refresh-outline" size={12} color={theme.text2} />
                                 <Text style={{ color: theme.text2, fontSize: 11, fontWeight: '600' }}>
-                                  {refreshingSplit ? '刷新中' : '刷新'}
+                                  {refreshingSplit || syncingSplit ? '同步中' : (yxCount > 0 ? '刷新' : '同步云效')}
                                 </Text>
                               </Pressable>
                             )}

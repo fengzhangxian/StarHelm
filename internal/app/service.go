@@ -5970,16 +5970,66 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		rCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
 		defer cancel()
-		children, updatedCount, err := s.sched.RefreshSplitChildren(rCtx, p.TaskID)
+		res, err := s.sched.RefreshSplitChildrenEx(rCtx, p.TaskID)
 		if err != nil {
 			return nil, err
 		}
 		if p.Lean {
 			task, _ := s.store.GetTask(ctx, strings.TrimSpace(p.TaskID))
-			return map[string]any{"splitChildren": children, "updatedCount": updatedCount, "task": task, "stateVersion": s.sched.CurrentStateVersion()}, nil
+			return map[string]any{
+				"splitChildren": res.SplitChildren,
+				"addedCount":    res.AddedCount,
+				"updatedCount":  res.UpdatedCount,
+				"totalCount":    res.TotalCount,
+				"task":          task,
+				"stateVersion":  s.sched.CurrentStateVersion(),
+			}, nil
 		}
 		snap, _ := s.sched.Snapshot(ctx)
-		return map[string]any{"splitChildren": children, "updatedCount": updatedCount, "snapshot": snap}, nil
+		return map[string]any{
+			"splitChildren": res.SplitChildren,
+			"addedCount":    res.AddedCount,
+			"updatedCount":  res.UpdatedCount,
+			"totalCount":    res.TotalCount,
+			"snapshot":      snap,
+		}, nil
+
+	case "syncSplitChildrenFromYunxiao":
+		var p struct {
+			TaskID      string   `json:"taskId"`
+			WorkItemIDs []string `json:"workItemIds"`
+			Lean        bool     `json:"lean"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		rCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
+		defer cancel()
+		res, err := s.sched.SyncYunxiaoSplitChildren(rCtx, p.TaskID, p.WorkItemIDs)
+		if err != nil {
+			return nil, err
+		}
+		if p.Lean {
+			task, _ := s.store.GetTask(ctx, strings.TrimSpace(p.TaskID))
+			return map[string]any{
+				"splitChildren": res.SplitChildren,
+				"addedCount":    res.AddedCount,
+				"updatedCount":  res.UpdatedCount,
+				"totalCount":    res.TotalCount,
+				"warnings":      res.Warnings,
+				"task":          task,
+				"stateVersion":  s.sched.CurrentStateVersion(),
+			}, nil
+		}
+		snap, _ := s.sched.Snapshot(ctx)
+		return map[string]any{
+			"splitChildren": res.SplitChildren,
+			"addedCount":    res.AddedCount,
+			"updatedCount":  res.UpdatedCount,
+			"totalCount":    res.TotalCount,
+			"warnings":      res.Warnings,
+			"snapshot":      snap,
+		}, nil
 
 	case "refreshAllSplitParents":
 		var p struct {

@@ -367,3 +367,115 @@ func TestWave46CreateLinkedSubWorkItemParentVerificationAndRepair(t *testing.T) 
 		})
 	}
 }
+
+func TestFetchExistingSubWorkItemsAutoAndExplicit(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	createCalls := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var rpc map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&rpc)
+		method, _ := rpc["method"].(string)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Mcp-Session-Id", "sess_w46_sync")
+		if method == "initialize" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": rpc["id"],
+				"result": map[string]any{"protocolVersion": "2025-03-26"},
+			})
+			return
+		}
+		params, _ := rpc["params"].(map[string]any)
+		toolName := strings.TrimPrefix(strAny(params["name"]), "yunxiao__")
+		args, _ := params["arguments"].(map[string]any)
+
+		send := func(text string) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": rpc["id"],
+				"result": map[string]any{"content": []map[string]any{{"type": "text", "text": text}}},
+			})
+		}
+
+		switch toolName {
+		case "create_work_item":
+			mu.Lock()
+			createCalls++
+			mu.Unlock()
+			send(`{}`)
+		case "get_current_user":
+			send(`{"id":"uid_me","name":"冯彰显"}`)
+		case "list_workitem_relation_records":
+			wiID := strAny(args["workItemId"])
+			rel := strAny(args["relationType"])
+			if wiID == "wi_2148" && rel == "SUB" {
+				// Yunxiao returns relation record id != resourceId!
+				send(`[
+					{"id":"rel_3","relationType":"SUB","resourceId":"wi_2155","resourceType":"Task"},
+					{"id":"rel_2","relationType":"SUB","resourceId":"wi_2154","resourceType":"Task"},
+					{"id":"rel_1","relationType":"SUB","resourceId":"wi_2153","resourceType":"Task"}
+				]`)
+				return
+			}
+			if wiID == "wi_2155" && rel == "DEPEND_ON" {
+				send(`[{"id":"dep_1","relationType":"DEPEND_ON","resourceId":"wi_2154","resourceType":"Task"}]`)
+				return
+			}
+			send(`[]`)
+		case "get_work_item":
+			switch strAny(args["workItemId"]) {
+			case "wi_2153", "WTFP-2153":
+				send(`{"id":"wi_2153","serialNumber":"WTFP-2153","subject":"【App】曝光点击上报","status":{"name":"已完成"},"categoryId":"Task","workitemType":{"id":"wt_t","name":"任务"},"parentId":"wi_2148","assignedTo":{"id":"uid_app","name":"陈念鹏"},"space":{"id":"proj_1","name":"APP & Darwin"},"sprint":{"id":"sp_140","name":"OONA-1.4.0"},"gmtCreate":1798117447000}`)
+			case "wi_2154", "WTFP-2154":
+				send(`{"id":"wi_2154","serialNumber":"WTFP-2154","subject":"【算法】分来源事件归因","status":{"name":"处理中"},"categoryId":"Task","workitemType":{"id":"wt_t","name":"任务"},"parentId":"wi_2148","assignedTo":{"id":"uid_algo","name":"张新锋"},"space":{"id":"proj_1","name":"APP & Darwin"},"sprint":{"id":"sp_150","name":"OONA-1.5.0"},"gmtCreate":1798117448000}`)
+			case "wi_2155", "WTFP-2155":
+				send(`{"id":"wi_2155","serialNumber":"WTFP-2155","subject":"【服务端/后台】推荐池监控扩展","status":{"name":"已完成"},"categoryId":"Task","workitemType":{"id":"wt_t","name":"任务"},"parentId":"wi_2148","assignedTo":{"id":"uid_be","name":"曹胜东"},"space":{"id":"proj_1","name":"APP & Darwin"},"sprint":{"id":"sp_140","name":"OONA-1.4.0"},"gmtCreate":1798117449000}`)
+			default:
+				send(`{}`)
+			}
+		default:
+			send(`{}`)
+		}
+	}))
+	defer srv.Close()
+
+	y := &YunxiaoAdapter{}
+	cfg := domain.DefaultSettings()
+	cfg.YunxiaoEndpoint = srv.URL
+	cfg.YunxiaoToken = "tok_w46_sync"
+	cfg.YunxiaoOrgID = "org_w46"
+	parent := domain.Task{
+		ID:              "tsk_2148",
+		Source:          domain.SourceYunxiao,
+		ExternalID:      "wi_2148",
+		SourceOrgID:     "org_w46",
+		SourceProjectID: "proj_1",
+	}
+
+	// 1. Auto SUB discovery
+	got, err := y.FetchExistingSubWorkItems(ctx, cfg, parent, nil)
+	if err != nil {
+		t.Fatalf("FetchExistingSubWorkItems auto: %v", err)
+	}
+	if createCalls != 0 {
+		t.Fatalf("must NEVER call create_work_item, got %d", createCalls)
+	}
+	if len(got.Items) != 3 {
+		t.Fatalf("expected 3 SUB items, got %d: %+v", len(got.Items), got.Items)
+	}
+	if got.Items[0].SerialNumber != "WTFP-2153" || got.Items[1].SerialNumber != "WTFP-2154" || got.Items[2].SerialNumber != "WTFP-2155" {
+		t.Fatalf("expected chronological order 2153,2154,2155, got %s,%s,%s", got.Items[0].SerialNumber, got.Items[1].SerialNumber, got.Items[2].SerialNumber)
+	}
+	if len(got.Items[2].DependsOnYXIDs) != 1 || got.Items[2].DependsOnYXIDs[0] != "wi_2154" {
+		t.Fatalf("expected WTFP-2155 DEPEND_ON wi_2154, got %+v", got.Items[2].DependsOnYXIDs)
+	}
+
+	// 2. Explicit binding by serial numbers
+	exp, err := y.FetchExistingSubWorkItems(ctx, cfg, parent, []string{"WTFP-2154", "WTFP-2155"})
+	if err != nil {
+		t.Fatalf("FetchExistingSubWorkItems explicit: %v", err)
+	}
+	if len(exp.Items) != 2 || exp.Items[0].ID != "wi_2154" || exp.Items[1].ID != "wi_2155" {
+		t.Fatalf("explicit binding mismatch: %+v", exp.Items)
+	}
+}

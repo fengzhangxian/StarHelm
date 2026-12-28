@@ -603,9 +603,21 @@ func ToolDefinitions() []ToolDefinition {
 		},
 		{
 			Name:        "refresh_split_children",
-			Description: "刷新某需求下所有已拆分云效子单的实时状态与负责人。",
+			Description: "刷新某需求下所有已拆分云效子单的实时状态与负责人，并同步发现云效新增的 SUB 子单。",
 			InputSchema: objSchema(map[string]any{
 				"taskId": map[string]any{"type": "string", "description": "父需求任务 ID"},
+			}, []string{"taskId"}),
+		},
+		{
+			Name:        "sync_split_children_from_yunxiao",
+			Description: "从云效同步父需求下已有的 SUB 子单（或按指定云效单号/ID 列表绑定已有子单）到父任务的 splitChildren 拆单追踪中；严格只读云效、绝不重复建单，按 YunxiaoID 幂等去重并自动触发父任务追踪/待验收状态评估。",
+			InputSchema: objSchema(map[string]any{
+				"taskId": map[string]any{"type": "string", "description": "父需求任务 ID"},
+				"workItemIds": map[string]any{
+					"type":        "array",
+					"items":       map[string]any{"type": "string"},
+					"description": "可选；指定要绑定的云效子单 ID 或单号列表（如 [\"WTFP-2153\", \"WTFP-2154\"]）。留空时自动按父需求在云效的 SUB 子项关系拉取。",
+				},
 			}, []string{"taskId"}),
 		},
 		{
@@ -1830,6 +1842,8 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 		return s.proxyAction(ctx, "applyTaskSplit", args)
 	case "refresh_split_children":
 		return s.proxyAction(ctx, "refreshSplitChildren", args)
+	case "sync_split_children_from_yunxiao":
+		return s.proxyAction(ctx, "syncSplitChildrenFromYunxiao", args)
 	case "retry_split_child_yunxiao":
 		return s.proxyAction(ctx, "retrySplitChildYunxiao", args)
 	case "remove_split_child":

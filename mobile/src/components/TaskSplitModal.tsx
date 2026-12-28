@@ -253,6 +253,7 @@ function TaskSplitModalInner({
   const [preparing, setPreparing] = useState(false);
   const [loading, setLoading] = useState(false);
   const [applying, setApplying] = useState(false);
+  const [syncingYunxiao, setSyncingYunxiao] = useState(false);
   const [savingRules, setSavingRules] = useState(false);
   const [uploadingImg, setUploadingImg] = useState(false);
   const [uploadingItemAttIdx, setUploadingItemAttIdx] = useState<number | null>(null);
@@ -4345,9 +4346,50 @@ function TaskSplitModalInner({
                   size="sm"
                   icon="add"
                   label="子任务"
-                  disabled={effectiveLoading || applying}
+                  disabled={effectiveLoading || applying || syncingYunxiao}
                   onPress={addEmptyItem}
                 />
+                {!isSplitChild && task.source === 'yunxiao' && Boolean(task.externalId) && (
+                  <GlassButton
+                    theme={theme}
+                    variant="glass"
+                    size="sm"
+                    icon="sync-outline"
+                    label={syncingYunxiao ? '同步中' : '同步云效子单'}
+                    disabled={effectiveLoading || applying || syncingYunxiao}
+                    onPress={async () => {
+                      if (syncingYunxiao) return;
+                      setSyncingYunxiao(true);
+                      try {
+                        const res = await callRpc<{
+                          addedCount?: number;
+                          updatedCount?: number;
+                          totalCount?: number;
+                        }>(
+                          'mobile.syncSplitChildrenFromYunxiao',
+                          { taskId: task.id },
+                          { idempotent: true, timeoutMs: 40_000 },
+                        );
+                        const added = Number(res?.addedCount || 0);
+                        const updated = Number(res?.updatedCount || 0);
+                        if (added > 0 && updated > 0) {
+                          setBannerMsg(`已同步关联 ${added} 条云效子单，并刷新 ${updated} 条已有子单`);
+                        } else if (added > 0) {
+                          setBannerMsg(`已从云效同步关联 ${added} 条已有子单`);
+                        } else if (updated > 0) {
+                          setBannerMsg(`云效子单均已关联，已刷新 ${updated} 条状态`);
+                        } else {
+                          setBannerMsg('云效该需求下暂无关联 SUB 子单');
+                        }
+                        onReviewedChanged?.();
+                      } catch (e) {
+                        setBannerMsg(`同步云效子单失败：${e instanceof Error ? e.message : String(e)}`);
+                      } finally {
+                        setSyncingYunxiao(false);
+                      }
+                    }}
+                  />
+                )}
                 {existingChildren.length === 0 && !isSplitChild && !task.splitReviewed && task.source === 'yunxiao' && (
                   <GlassButton
                     theme={theme}

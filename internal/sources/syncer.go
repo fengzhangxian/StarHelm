@@ -304,6 +304,29 @@ func (s *Syncer) RefreshSplitChildrenStatuses(ctx context.Context, cfg domain.Ap
 	return sa.RefreshSplitChildrenStatuses(ctx, cfg, orgID, children)
 }
 
+// SupportsExistingSubWorkItems reports whether the registered split adapter supports fetching existing Yunxiao SUB/bound children.
+func (s *Syncer) SupportsExistingSubWorkItems() bool {
+	sa := s.splitAdapter()
+	if sa == nil {
+		return false
+	}
+	_, ok := sa.(ExistingSplitChildrenFetcher)
+	return ok
+}
+
+// FetchExistingSubWorkItems fetches existing Yunxiao SUB child work items (or explicitly specified IDs/serials) read-only.
+func (s *Syncer) FetchExistingSubWorkItems(ctx context.Context, cfg domain.AppSettings, parent domain.Task, explicitWorkItemIDs []string) (ExistingSplitChildrenResult, error) {
+	sa := s.splitAdapter()
+	if sa == nil {
+		return ExistingSplitChildrenResult{}, fmt.Errorf("未注册云效拆单适配器")
+	}
+	fetcher, ok := sa.(ExistingSplitChildrenFetcher)
+	if !ok {
+		return ExistingSplitChildrenResult{}, fmt.Errorf("当前云效适配器不支持同步已有子工作项")
+	}
+	return fetcher.FetchExistingSubWorkItems(ctx, cfg, parent, explicitWorkItemIDs)
+}
+
 // IsPureNativeDingTalk reports whether a DingTalk task was ingested purely via native dws (no Dida365 backing project/task).
 func IsPureNativeDingTalk(task domain.Task) bool {
 	if task.Source != domain.SourceDingTalkDida {

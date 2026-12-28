@@ -2023,6 +2023,7 @@
           <span class="sm-muted" style="font-weight:600">智能预检</span>
           ${originChipHtml}
           <button type="button" class="btn sm-mini-btn${(splitOrigin || isSplitReviewed) ? ' is-split-secondary' : ''}" data-sm-open-split="${esc(t.id)}" title="${esc(splitBtnTitle)}">${SM_ICONS.spark}<span>${esc(splitBtnLabel)}</span></button>
+          ${t.source === 'yunxiao' && t.externalId && !splitOrigin && splitChildCnt === 0 ? `<button type="button" class="btn sm-mini-btn" data-sm-split-sync-yx="${esc(t.id)}" title="从云效同步该需求下已有的 SUB 子单（不重复建单）"${S.splitRefreshing[t.id] ? ' disabled' : ''}>${SM_ICONS.refresh}<span>${S.splitRefreshing[t.id] ? '同步中…' : '同步云效子单'}</span></button>` : ''}
           ${splitReviewedHtml}
           <button type="button" class="btn sm-mini-btn" data-sm-inbox-preflight="${esc(t.id)}" title="AI 需求体检：检查清晰度与缺失信息"${pfLoading ? ' disabled' : ''}>${pfLoading ? '体检中…' : `${SM_ICONS.search}<span>体检</span>`}</button>
           <button type="button" class="btn sm-mini-btn" data-sm-toggle-dep="${esc(t.id)}" title="设置前置依赖任务与自动接力">${SM_ICONS.link}<span>依赖</span></button>
@@ -2383,9 +2384,35 @@
       ? C().getInferredSplitChildren(t)
       : [];
     const totalCount = directList.length + inferredList.length;
-    if (!t || totalCount === 0) return '';
     const compact = Boolean(opts.compact);
-    const refreshing = Boolean(S.splitRefreshing[t.id]);
+    const canSyncYx = Boolean(t && t.source === 'yunxiao' && t.externalId);
+    const isSplitChild = Boolean(t && C()?.getTaskSplitOrigin?.(t));
+    const refreshing = Boolean(t && S.splitRefreshing[t.id]);
+    if (!t || totalCount === 0) {
+      if (!t || !canSyncYx || isSplitChild) return '';
+      if (compact) {
+        return `
+          <div class="insp-sec sm-spc-sec">
+            <div class="insp-hd">
+              <span>已拆子单（0）</span>
+              <div style="display:flex;gap:4px">
+                <button type="button" class="sb-mini-act" data-sm-split-sync-yx="${esc(t.id)}" title="从云效拉取该需求已有的 SUB 子单"${refreshing ? ' disabled' : ''}>${refreshing ? '同步中…' : '同步云效子单'}</button>
+                <button type="button" class="sb-mini-act" data-sm-open-split="${esc(t.id)}" title="打开 AI 智能拆单">+ 拆单</button>
+              </div>
+            </div>
+          </div>`;
+      }
+      return `
+        <div class="sheet-sec sm-spc-sec">
+          <div class="sm-spc-hd">
+            <h4><span>拆分子单</span></h4>
+            <div style="display:flex;gap:6px;align-items:center">
+              <button type="button" class="btn sm-mini-btn" data-sm-split-sync-yx="${esc(t.id)}" title="从云效同步该需求下已有的 SUB 子单（不重复建单）"${refreshing ? ' disabled' : ''}>${SM_ICONS.refresh}<span>${refreshing ? '同步中…' : '同步云效子单'}</span></button>
+              <button type="button" class="btn sm-mini-btn" data-sm-open-split="${esc(t.id)}" title="AI 智能拆单">${SM_ICONS.spark}<span>AI 拆单</span></button>
+            </div>
+          </div>
+        </div>`;
+    }
     const yxCount = directList.filter(c => c.yunxiaoId).length;
     const directRowsHtml = directList.map((ch, idx) => {
       const rm = splitRoleMeta(ch.role);
@@ -2423,6 +2450,7 @@
               return `<button type="button" class="sm-spc-link" data-open-url="${esc(ch.yunxiaoUrl || '')}" title="在云效打开该${catTag}">${esc(linkLbl)} ↗</button>`;
             })() : ''}
             ${relTag ? `<span class="sm-spc-tag">${esc(catTag)} · ${esc(relTag)}</span>` : ''}
+            ${ch.sprintName ? `<span class="sm-spc-tag">${esc(ch.sprintName)}</span>` : ''}
             ${ch.localTaskId ? (linkedLocal ? `<button type="button" class="sm-spc-jump" data-jump-task="${esc(ch.localTaskId)}" title="跳转到星舵本地任务（${esc(localStLabel)}）">我的待办 →</button>` : `<span class="sm-spc-tag">本地任务已移除</span>`) : `<span class="sm-spc-tag is-collab">协作追踪</span>`}
           </div>
           ${ch.assigneeReason ? `<div class="sm-spc-assignee-reason"><span class="sm-split-local-only-tag">指派依据 · 仅本地</span><span>${esc(ch.assigneeReason)}</span></div>` : ''}
@@ -2476,7 +2504,7 @@
           <div class="insp-hd">
             <span>已拆子单（${prog.done}/${prog.total}）</span>
             <div style="display:flex;gap:4px">
-              ${yxCount > 0 ? `<button type="button" class="sb-mini-act" data-sm-split-refresh="${esc(t.id)}" title="刷新云效子单最新状态"${refreshing ? ' disabled' : ''}>${refreshing ? '刷新中…' : '刷新'}</button>` : ''}
+              ${(yxCount > 0 || canSyncYx) ? `<button type="button" class="sb-mini-act" data-sm-split-refresh="${esc(t.id)}" title="刷新云效子单状态并同步新增 SUB 子单"${refreshing ? ' disabled' : ''}>${refreshing ? '刷新中…' : '刷新'}</button>` : ''}
               <button type="button" class="sb-mini-act" data-sm-open-split="${esc(t.id)}" title="补充拆解更多子单">+ 拆单</button>
             </div>
           </div>
@@ -2489,6 +2517,7 @@
         <div class="sm-spc-hd">
           <h4><span>已拆分子单 · 协作追踪（${totalCount}）</span>${progPillHtml}</h4>
           <div style="display:flex;gap:6px;align-items:center">
+            ${canSyncYx ? `<button type="button" class="btn sm-mini-btn" data-sm-split-sync-yx="${esc(t.id)}" title="从云效同步并关联已有 SUB 子单"${refreshing ? ' disabled' : ''}>${SM_ICONS.refresh}<span>${refreshing ? '同步中…' : '同步云效子单'}</span></button>` : ''}
             ${yxCount > 0 ? `<button type="button" class="btn sm-mini-btn" data-sm-split-refresh="${esc(t.id)}" title="拉取云效子单最新状态与负责人"${refreshing ? ' disabled' : ''}>${SM_ICONS.refresh}<span>${refreshing ? '刷新中…' : '刷新进度'}</span></button>` : ''}
             <button type="button" class="btn sm-mini-btn" data-sm-open-split="${esc(t.id)}" title="继续拆解补充子单">${SM_ICONS.spark}<span>继续拆</span></button>
           </div>
@@ -4432,6 +4461,7 @@
           <span id="smSplitSummaryHint" class="sm-muted${(stats.unassignedOtherCount > 0 || stats.hasCycle) ? ' is-warn' : ''}" title="${esc(stats.summaryTitle || stats.summaryHint || '')}" style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;${stats.summaryHint ? '' : 'display:none'}">${esc(stats.summaryHint)}</span>
         </div>
         <div style="display:flex;gap:7px;flex-shrink:0">
+          ${t?.source === 'yunxiao' && t?.externalId && !isSplitChild ? `<button type="button" class="btn sm-mini-btn" data-sm-split-sync-yx="${esc(S.splitTaskId)}"${(isJobBusy || S.splitRefreshing[S.splitTaskId]) ? ' disabled' : ''} title="从云效同步该需求下已有的 SUB 子单（不重复建单）">${SM_ICONS.refresh}<span>${S.splitRefreshing[S.splitTaskId] ? '同步中…' : '同步云效子单'}</span></button>` : ''}
           ${totalSplitCnt === 0
             ? (t?.splitReviewed
                 ? `<button type="button" class="btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="0" data-sm-close-after="1"${isJobBusy ? ' disabled' : ''} title="撤销「不拆」标记，恢复为未拆分">${SM_ICONS.undo}<span>取消不拆</span></button>`
@@ -5471,8 +5501,8 @@
             </div>`).join('')}</div>`
         : `<div class="sm-empty">暂无评论记录</div>`;
     } else if (origTab === 'children') {
-      tabBody = childCnt > 0
-        ? renderSplitChildrenSection(t, { compact: true })
+      tabBody = (childCnt > 0 || (t.source === 'yunxiao' && t.externalId))
+        ? (renderSplitChildrenSection(t, { compact: true }) || `<div class="sm-empty">尚未拆分子单</div>`)
         : `<div class="sm-empty">尚未拆分子单</div>`;
     } else {
       const descMd = String(t.description || '')
@@ -5578,7 +5608,7 @@
         <div class="sm-swb-orig-tabs" role="tablist">
           <button type="button" class="${origTab === 'desc' ? 'active' : ''}" data-sm-swb-orig-tab="desc">需求描述</button>
           <button type="button" class="${origTab === 'comments' ? 'active' : ''}" data-sm-swb-orig-tab="comments">评论${comments.length ? ` <em class="sm-swb-tab-cnt">${comments.length}</em>` : ''}</button>
-          ${childCnt > 0 ? `<button type="button" class="${origTab === 'children' ? 'active' : ''}" data-sm-swb-orig-tab="children">已拆子单 <em class="sm-swb-tab-cnt">${childCnt}</em></button>` : ''}
+          ${(childCnt > 0 || (t.source === 'yunxiao' && t.externalId)) ? `<button type="button" class="${origTab === 'children' ? 'active' : ''}" data-sm-swb-orig-tab="children">已拆子单${childCnt > 0 ? ` <em class="sm-swb-tab-cnt">${childCnt}</em>` : ''}</button>` : ''}
         </div>
       </div>
       <div class="sm-swb-mid-body">${tabBody}</div>`;
@@ -5633,13 +5663,16 @@
         const { bodyHtml, stats, isReqMode, isJobBusy, totalSplitCnt, isSplitChild, curJob } = renderSplitEditorBodyHtml(curTask);
         const hasDraftItems = S.splitItems.length > 0;
         const isEmptyIdleFooter = !hasDraftItems && !isJobBusy;
-        const noSplitActsHtml = totalSplitCnt === 0
+        const syncYxActHtml = (curTask?.source === 'yunxiao' && curTask?.externalId && !isSplitChild)
+          ? `<button type="button" class="btn sm-mini-btn" data-sm-split-sync-yx="${esc(S.splitTaskId)}"${(isJobBusy || S.splitRefreshing[S.splitTaskId]) ? ' disabled' : ''} title="从云效拉取该需求下已有的 SUB 子单（不重复建单）">${SM_ICONS.refresh}<span>${S.splitRefreshing[S.splitTaskId] ? '同步中…' : '同步云效子单'}</span></button>`
+          : '';
+        const noSplitActsHtml = syncYxActHtml + (totalSplitCnt === 0
           ? (curTask?.splitReviewed
               ? `<button type="button" class="btn sm-mini-btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="0"${isJobBusy ? ' disabled' : ''}>${SM_ICONS.undo}<span>取消不拆</span></button>`
               : (!isSplitChild
                   ? `${curTask?.source === 'yunxiao' ? `<button type="button" class="btn sm-mini-btn${S.splitHandoffOpen ? ' active' : ''}" data-sm-split-handoff-toggle="1"${isJobBusy ? ' disabled' : ''} title="不创建子任务，将原云效单直接转派给指定同事并移入已转交"><span>转派原单 ▾</span></button>` : ''}<button type="button" class="btn sm-mini-btn" data-sm-split-reviewed="${esc(S.splitTaskId)}" data-sm-reviewed="1" data-sm-reviewed-note="评估后无需拆子单，直接用原需求单"${isJobBusy ? ' disabled' : ''} title="不创建子任务，保留在自己名下用原单推进">${SM_ICONS.check}<span>不拆·自研</span></button>`
                   : ''))
-          : '';
+          : '');
         rightPaneHtml = `
         <div class="sm-swb-right-hd">
           <div class="sm-swb-right-hd-l">
@@ -8629,6 +8662,45 @@
     }
 
     // Task Split Modal buttons & Collaboration Traceability buttons
+    const splitSyncYxBtn = target.closest('[data-sm-split-sync-yx]');
+    if (splitSyncYxBtn) {
+      const tid = splitSyncYxBtn.dataset.smSplitSyncYx;
+      if (tid) {
+        S.splitRefreshing[tid] = true;
+        const stopLoading = beginBtnLoad(splitSyncYxBtn, '同步中…');
+        try {
+          const res = await callBackend('syncSplitChildrenFromYunxiao', { taskId: tid });
+          delete S.splitRefreshing[tid];
+          if (res?.snapshot) core.setSnapshot(res.snapshot);
+          core?.refreshTaskReqModal?.(true);
+          if (core?.ui?.activePanel === 'split' && tid === S.splitTaskId) {
+            if (Number(res?.totalCount || 0) > 0) S.splitWbOrigTab = 'children';
+            renderSplitWorkbenchPanel($('#mainStage'));
+          }
+          if ($('#taskSplitModal')?.classList.contains('open') && tid === S.splitTaskId) {
+            renderTaskSplitModal();
+          }
+          const added = Number(res?.addedCount || 0);
+          const updated = Number(res?.updatedCount || 0);
+          if (added > 0 && updated > 0) {
+            toast(`已同步关联 ${added} 条新子单，并刷新 ${updated} 条已有子单`);
+          } else if (added > 0) {
+            toast(`已从云效同步关联 ${added} 条已有子单`);
+          } else if (updated > 0) {
+            toast(`云效子单均已关联，已刷新 ${updated} 条最新状态`);
+          } else {
+            toast('云效该需求下暂无 SUB 子单');
+          }
+        } catch (err) {
+          toast('同步云效子单失败：' + errMsg(err), 'warn');
+        } finally {
+          delete S.splitRefreshing[tid];
+          stopLoading();
+          core?.refreshTaskReqModal?.(true);
+        }
+      }
+      return;
+    }
     const splitRefreshBtn = target.closest('[data-sm-split-refresh]');
     if (splitRefreshBtn) {
       const tid = splitRefreshBtn.dataset.smSplitRefresh;
@@ -8643,8 +8715,13 @@
           if (core?.ui?.activePanel === 'split' && tid === S.splitTaskId) {
             renderSplitWorkbenchPanel($('#mainStage'), { panes: 'mid' });
           }
+          const added = Number(res?.addedCount || 0);
           const cnt = Number(res?.updatedCount || 0);
-          toast(cnt > 0 ? `已刷新 ${cnt} 条云效子单状态` : '云效子单状态已是最新');
+          if (added > 0) {
+            toast(`已同步新增 ${added} 条云效子单${cnt > 0 ? `，并刷新 ${cnt} 条状态` : ''}`);
+          } else {
+            toast(cnt > 0 ? `已刷新 ${cnt} 条云效子单状态` : '云效子单状态已是最新');
+          }
         } catch (err) {
           toast('刷新子单状态失败：' + errMsg(err), 'warn');
         } finally {

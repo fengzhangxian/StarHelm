@@ -2260,85 +2260,559 @@ func (s *Scheduler) applyTaskSplitCore(ctx context.Context, parentTaskID string,
 	return result, saveErr
 }
 
-// RefreshSplitChildren queries live Yunxiao status/assignee for all tracked Yunxiao child work items on a parent task.
+// RefreshSplitChildren queries live Yunxiao status/assignee for all tracked Yunxiao child work items on a parent task,
+// and also discovers any newly added Yunxiao SUB children when supported by the adapter.
 func (s *Scheduler) RefreshSplitChildren(ctx context.Context, parentTaskID string) ([]domain.SplitChildRecord, int, error) {
+	res, err := s.RefreshSplitChildrenEx(ctx, parentTaskID)
+	if err != nil {
+		return res.SplitChildren, 0, err
+	}
+	return res.SplitChildren, res.UpdatedCount + res.AddedCount, nil
+}
+
+// RefreshSplitChildrenEx refreshes tracked Yunxiao split children statuses/assignees/sprints and discovers
+// any newly created Yunxiao SUB children on the parent requirement, returning detailed added/updated counts.
+func (s *Scheduler) RefreshSplitChildrenEx(ctx context.Context, parentTaskID string) (domain.SyncSplitChildrenResult, error) {
+	var out domain.SyncSplitChildrenResult
 	parent, err := s.store.GetTask(ctx, strings.TrimSpace(parentTaskID))
 	if err != nil {
-		return nil, 0, err
+		return out, err
 	}
 	if parent == nil {
-		return nil, 0, errors.New("任务不存在")
+		return out, errors.New("任务不存在")
 	}
-	if len(parent.SplitChildren) == 0 {
-		return parent.SplitChildren, 0, nil
-	}
-	yxTotal := 0
-	orgID := strings.TrimSpace(parent.SourceOrgID)
-	for _, ch := range parent.SplitChildren {
-		if strings.TrimSpace(ch.YunxiaoID) != "" {
-			yxTotal++
-			if orgID == "" && strings.TrimSpace(ch.YunxiaoOrgID) != "" {
-				orgID = strings.TrimSpace(ch.YunxiaoOrgID)
-			}
-		}
-	}
-	if yxTotal == 0 {
-		return parent.SplitChildren, 0, nil
-	}
+	out.SplitChildren = parent.SplitChildren
+	out.TotalCount = len(parent.SplitChildren)
+
 	if s.syncer == nil {
-		return parent.SplitChildren, 0, errors.New("云效适配器未初始化")
+		if len(parent.SplitChildren) == 0 {
+			return out, nil
+		}
+		return out, errors.New("云效适配器未初始化")
 	}
 	cfg, _ := s.store.LoadSettings(ctx)
+
+	// When adapter supports SUB discovery and parent is a Yunxiao requirement, discover any newly added SUB children too!
+	canDiscoverSub := s.syncer.SupportsExistingSubWorkItems() &&
+		(parent.Source == domain.SourceYunxiao || strings.TrimSpace(parent.ExternalID) != "") &&
+		strings.TrimSpace(parent.ExternalID) != ""
+
+	var fetchedSub sources.ExistingSplitChildrenResult
+	var subFetched bool
+	if canDiscoverSub {
+		if res, fErr := s.syncer.FetchExistingSubWorkItems(ctx, cfg, *parent, nil); fErr == nil {
+			fetchedSub = res
+			subFetched = true
+		} else if len(parent.SplitChildren) == 0 {
+			return out, fErr
+		}
+	}
+
+	if len(parent.SplitChildren) == 0 && (!subFetched || len(fetchedSub.Items) == 0) {
+		return out, nil
+	}
+
+	// Collect any tracked Yunxiao children not covered by the SUB fetch (e.g. ASSOCIATED or manually bound items).
+	coveredYX := make(map[string]bool, len(fetchedSub.Items))
+	for _, it := range fetchedSub.Items {
+		if id := strings.TrimSpace(it.ID); id != "" {
+			coveredYX[id] = true
+		}
+	}
+	var remainingChildren []domain.SplitChildRecord
+	orgID := strings.TrimSpace(fetchedSub.OrgID)
+	if orgID == "" {
+		orgID = strings.TrimSpace(parent.SourceOrgID)
+	}
+	for _, ch := range parent.SplitChildren {
+		yxID := strings.TrimSpace(ch.YunxiaoID)
+		if yxID == "" {
+			continue
+		}
+		if orgID == "" && strings.TrimSpace(ch.YunxiaoOrgID) != "" {
+			orgID = strings.TrimSpace(ch.YunxiaoOrgID)
+		}
+		if !coveredYX[yxID] {
+			remainingChildren = append(remainingChildren, ch)
+		}
+	}
 	if orgID == "" {
 		orgID = strings.TrimSpace(cfg.YunxiaoOrgID)
 	}
-	updates := s.syncer.RefreshSplitChildrenStatuses(ctx, cfg, orgID, parent.SplitChildren)
-	if len(updates) == 0 {
-		return parent.SplitChildren, 0, errors.New("未能从云效拉取到子单状态，请检查云效连接或权限")
+
+	var statusUpdates map[string]sources.SplitChildStatusUpdate
+	if len(remainingChildren) > 0 {
+		statusUpdates = s.syncer.RefreshSplitChildrenStatuses(ctx, cfg, orgID, remainingChildren)
 	}
+	if (!subFetched || len(fetchedSub.Items) == 0) && len(statusUpdates) == 0 {
+		if len(parent.SplitChildren) > 0 {
+			hasYX := false
+			for _, ch := range parent.SplitChildren {
+				if strings.TrimSpace(ch.YunxiaoID) != "" {
+					hasYX = true
+					break
+				}
+			}
+			if hasYX {
+				return out, errors.New("未能从云效拉取到子单状态，请检查云效连接或权限")
+			}
+		}
+		return out, nil
+	}
+
+	return s.mergeSyncedYunxiaoSplitChildren(ctx, parent, cfg, fetchedSub, statusUpdates, false)
+}
+
+var reSplitTitleBracketPrefix = regexp.MustCompile(`^\s*[【\[]([^】\]]{1,24})[】\]]`)
+
+func inferSyncedSplitChildRoleAndOwner(item sources.YunxiaoSubWorkItem, cfg domain.AppSettings, curUID, curUName string) (role, roleLabel, ownerScope string) {
+	ownerScope = "other"
+	if curUID != "" && strings.TrimSpace(item.AssigneeID) != "" && strings.EqualFold(strings.TrimSpace(item.AssigneeID), strings.TrimSpace(curUID)) {
+		ownerScope = "self"
+	} else if curUName != "" && strings.TrimSpace(item.AssigneeName) != "" && strings.EqualFold(strings.TrimSpace(item.AssigneeName), strings.TrimSpace(curUName)) {
+		ownerScope = "self"
+	}
+
+	adjustBackendByOwner := func(r string) string {
+		if r == "backend_self" && ownerScope == "other" {
+			for _, cr := range cfg.EffectiveSplitRoles() {
+				if strings.EqualFold(cr.ID, "backend_other") {
+					return cr.ID
+				}
+			}
+			return "backend_other"
+		}
+		if r == "backend_other" && ownerScope == "self" {
+			for _, cr := range cfg.EffectiveSplitRoles() {
+				if strings.EqualFold(cr.ID, "backend_self") {
+					return cr.ID
+				}
+			}
+			return "backend_self"
+		}
+		return r
+	}
+
+	// 1. Explicit title bracket prefix (e.g. 【App】 / 【算法】 / 【服务端/后台】 / 【前端】 / 【测试】)
+	title := strings.TrimSpace(item.Title)
+	if m := reSplitTitleBracketPrefix.FindStringSubmatch(title); len(m) >= 2 {
+		tag := strings.TrimSpace(m[1])
+		lowTag := strings.ToLower(tag)
+		switch {
+		case strings.Contains(lowTag, "app") || strings.Contains(lowTag, "ios") || strings.Contains(lowTag, "android") || strings.Contains(lowTag, "客户端") || strings.Contains(lowTag, "移动"):
+			role = "app"
+		case strings.Contains(lowTag, "算法") || strings.Contains(lowTag, "algo") || strings.Contains(lowTag, "模型") || strings.Contains(lowTag, "视觉"):
+			role = "algorithm"
+		case strings.Contains(lowTag, "前端") || strings.Contains(lowTag, "web") || strings.Contains(lowTag, "h5") || strings.Contains(lowTag, "管理后台"):
+			role = "frontend"
+		case strings.Contains(lowTag, "测试") || strings.Contains(lowTag, "qa"):
+			role = "qa"
+		case strings.Contains(lowTag, "服务端") || strings.Contains(lowTag, "后端") || strings.Contains(lowTag, "后台") || strings.Contains(lowTag, "云侧"):
+			role = adjustBackendByOwner("backend_self")
+		default:
+			role = adjustBackendByOwner(intelNormalizeSplitRoleWithCfg(tag, cfg))
+		}
+	}
+
+	// 2. Remembered role-assignee mapping / member profiles
+	if role == "" && (strings.TrimSpace(item.AssigneeID) != "" || strings.TrimSpace(item.AssigneeName) != "") {
+		aID := strings.TrimSpace(item.AssigneeID)
+		aName := strings.TrimSpace(item.AssigneeName)
+		for rk, ra := range cfg.SplitRoleAssignees {
+			if (aID != "" && strings.EqualFold(strings.TrimSpace(ra.ID), aID)) ||
+				(aName != "" && strings.EqualFold(strings.TrimSpace(ra.Name), aName)) {
+				role = adjustBackendByOwner(intelNormalizeSplitRoleWithCfg(rk, cfg))
+				break
+			}
+		}
+		if role == "" {
+			for _, mp := range cfg.SplitMemberProfiles {
+				if (aID != "" && strings.EqualFold(strings.TrimSpace(mp.ID), aID)) ||
+					(aName != "" && strings.EqualFold(strings.TrimSpace(mp.Name), aName)) {
+					if len(mp.Roles) > 0 {
+						role = adjustBackendByOwner(intelNormalizeSplitRoleWithCfg(mp.Roles[0], cfg))
+						break
+					}
+				}
+			}
+		}
+	}
+
+	// 3. Title keyword heuristics
+	if role == "" {
+		lowTitle := strings.ToLower(title)
+		switch {
+		case strings.Contains(lowTitle, "app") || strings.Contains(lowTitle, "ios") || strings.Contains(lowTitle, "android") || strings.Contains(lowTitle, "客户端"):
+			role = "app"
+		case strings.Contains(lowTitle, "算法") || strings.Contains(lowTitle, "推荐引擎") || strings.Contains(lowTitle, "大模型") || strings.Contains(lowTitle, "模型"):
+			role = "algorithm"
+		case strings.Contains(lowTitle, "前端") || strings.Contains(lowTitle, "web") || strings.Contains(lowTitle, "h5"):
+			role = "frontend"
+		case strings.Contains(lowTitle, "测试") || strings.Contains(lowTitle, "qa"):
+			role = "qa"
+		default:
+			if ownerScope == "self" {
+				role = intelDefaultSplitRoleID(cfg.EffectiveSplitRoles())
+			} else {
+				role = adjustBackendByOwner("backend_other")
+			}
+		}
+	}
+
+	role = intelNormalizeSplitRoleWithCfg(role, cfg)
+	roleLabel = intelSplitRoleLabelWithCfg(role, cfg)
+	return role, roleLabel, ownerScope
+}
+
+// SyncYunxiaoSplitChildren reads existing Yunxiao SUB children of parentTaskID (or explicitly specified
+// Yunxiao work item IDs/serial numbers) and idempotently merges them into parent.SplitChildren.
+// Strictly read-only on Yunxiao: never creates duplicate work items, preserves local role tuning on existing records,
+// backfills LocalTaskID when a matching local task exists, persists via store.UpdateTask for cross-device sync,
+// and triggers EvaluateSplitParentCompletion.
+func (s *Scheduler) SyncYunxiaoSplitChildren(ctx context.Context, parentTaskID string, workItemIDs []string) (domain.SyncSplitChildrenResult, error) {
+	var out domain.SyncSplitChildrenResult
+	parent, err := s.store.GetTask(ctx, strings.TrimSpace(parentTaskID))
+	if err != nil {
+		return out, err
+	}
+	if parent == nil {
+		return out, errors.New("任务不存在")
+	}
+	if s.syncer == nil {
+		return out, errors.New("云效适配器未初始化")
+	}
+	cfg, _ := s.store.LoadSettings(ctx)
+	fetched, err := s.syncer.FetchExistingSubWorkItems(ctx, cfg, *parent, workItemIDs)
+	if err != nil {
+		return out, err
+	}
+	if len(fetched.Items) == 0 {
+		out.SplitChildren = parent.SplitChildren
+		out.TotalCount = len(parent.SplitChildren)
+		return out, nil
+	}
+	return s.mergeSyncedYunxiaoSplitChildren(ctx, parent, cfg, fetched, nil, true)
+}
+
+func (s *Scheduler) mergeSyncedYunxiaoSplitChildren(
+	ctx context.Context,
+	parent *domain.Task,
+	cfg domain.AppSettings,
+	fetched sources.ExistingSplitChildrenResult,
+	extraStatusUpdates map[string]sources.SplitChildStatusUpdate,
+	forceSyncClock bool,
+) (domain.SyncSplitChildrenResult, error) {
+	var out domain.SyncSplitChildrenResult
+	allTasks, _ := s.store.ListTasksLight(ctx)
+	localByExt := make(map[string]string, len(allTasks))
+	localBySerial := make(map[string]string, len(allTasks))
+	for _, tk := range allTasks {
+		if tk.ID == parent.ID {
+			continue
+		}
+		if ext := strings.TrimSpace(tk.ExternalID); ext != "" {
+			localByExt[ext] = tk.ID
+		}
+		if tk.Source == domain.SourceYunxiao {
+			for _, k := range sources.ExtractIssueKeys(tk.SourceLabel + " " + tk.Title) {
+				if _, exists := localBySerial[strings.ToUpper(k)]; !exists {
+					localBySerial[strings.ToUpper(k)] = tk.ID
+				}
+			}
+		}
+	}
+	matchLocalTaskID := func(yxID, yxSerial string) string {
+		if yxID != "" {
+			if lid, ok := localByExt[yxID]; ok {
+				return lid
+			}
+		}
+		if yxSerial != "" {
+			if lid, ok := localBySerial[strings.ToUpper(strings.TrimSpace(yxSerial))]; ok {
+				return lid
+			}
+		}
+		return ""
+	}
+
 	now := time.Now().UTC()
-	updatedTask, err := s.store.UpdateTaskQuiet(ctx, parent.ID, func(cur *domain.Task) (bool, error) {
+	addedCount := 0
+	updatedCount := 0
+	realChanged := false
+
+	mutateFn := func(cur *domain.Task) (bool, error) {
 		changed := false
+		idxByYXID := make(map[string]int, len(cur.SplitChildren))
+		idxBySerial := make(map[string]int, len(cur.SplitChildren))
+		for i, ch := range cur.SplitChildren {
+			if yid := strings.TrimSpace(ch.YunxiaoID); yid != "" {
+				idxByYXID[yid] = i
+			}
+			if ser := strings.ToUpper(strings.TrimSpace(ch.YunxiaoSerial)); ser != "" {
+				idxBySerial[ser] = i
+			}
+		}
+
+		// 1. Merge fetched existing Yunxiao work items (idempotent by YunxiaoID / SerialNumber)
+		for _, it := range fetched.Items {
+			yid := strings.TrimSpace(it.ID)
+			ser := strings.ToUpper(strings.TrimSpace(it.SerialNumber))
+			if yid == "" {
+				continue
+			}
+			existingIdx, found := idxByYXID[yid]
+			if !found && ser != "" {
+				existingIdx, found = idxBySerial[ser]
+			}
+			matchedLocal := matchLocalTaskID(yid, ser)
+
+			if found {
+				ch := &cur.SplitChildren[existingIdx]
+				itemChanged := false
+				if ch.YunxiaoID == "" {
+					ch.YunxiaoID = yid
+					itemChanged = true
+				}
+				if ser != "" && ch.YunxiaoSerial != ser {
+					ch.YunxiaoSerial = ser
+					itemChanged = true
+				}
+				if it.Status != "" && ch.YunxiaoStatus != it.Status {
+					ch.YunxiaoStatus = it.Status
+					itemChanged = true
+				}
+				if it.AssigneeName != "" && ch.AssigneeName != it.AssigneeName {
+					ch.AssigneeName = it.AssigneeName
+					itemChanged = true
+				}
+				if it.AssigneeID != "" && ch.AssigneeID != it.AssigneeID {
+					ch.AssigneeID = it.AssigneeID
+					itemChanged = true
+				}
+				if it.SprintID != "" && ch.SprintID != it.SprintID {
+					ch.SprintID = it.SprintID
+					itemChanged = true
+				}
+				if it.SprintName != "" && ch.SprintName != it.SprintName {
+					ch.SprintName = it.SprintName
+					itemChanged = true
+				}
+				if ch.YunxiaoURL == "" && it.URL != "" {
+					ch.YunxiaoURL = it.URL
+					itemChanged = true
+				}
+				if ch.YunxiaoOrgID == "" && it.OrgID != "" {
+					ch.YunxiaoOrgID = it.OrgID
+					itemChanged = true
+				}
+				if ch.YunxiaoProjectID == "" && it.ProjectID != "" {
+					ch.YunxiaoProjectID = it.ProjectID
+					itemChanged = true
+				}
+				if ch.WorkitemCategory == "" && it.Category != "" {
+					ch.WorkitemCategory = it.Category
+					itemChanged = true
+				}
+				if ch.WorkitemTypeID == "" && it.WorkitemTypeID != "" {
+					ch.WorkitemTypeID = it.WorkitemTypeID
+					itemChanged = true
+				}
+				if ch.WorkitemTypeName == "" && it.WorkitemTypeName != "" {
+					ch.WorkitemTypeName = it.WorkitemTypeName
+					itemChanged = true
+				}
+				if ch.LocalTaskID == "" && matchedLocal != "" {
+					ch.LocalTaskID = matchedLocal
+					itemChanged = true
+				}
+				if ch.SyncError != "" {
+					ch.SyncError = ""
+					itemChanged = true
+				}
+				// Refresh ownerScope if assignee changed and we know current user, WITHOUT overwriting local Role/RoleLabel!
+				if fetched.CurrentUserID != "" || fetched.CurrentUserName != "" {
+					_, _, inferredOwner := inferSyncedSplitChildRoleAndOwner(it, cfg, fetched.CurrentUserID, fetched.CurrentUserName)
+					if inferredOwner != "" && ch.OwnerScope != inferredOwner {
+						ch.OwnerScope = inferredOwner
+						itemChanged = true
+					}
+				}
+				tCopy := now
+				ch.StatusUpdatedAt = &tCopy
+				if itemChanged {
+					realChanged = true
+					changed = true
+				} else if !forceSyncClock {
+					changed = true
+				}
+				updatedCount++
+				continue
+			}
+
+			role, roleLabel, ownerScope := inferSyncedSplitChildRoleAndOwner(it, cfg, fetched.CurrentUserID, fetched.CurrentUserName)
+			createdAt := it.CreatedAt
+			if createdAt.IsZero() {
+				createdAt = now
+			}
+			tCopy := now
+			rec := domain.SplitChildRecord{
+				ID:               "sc_" + uuid.NewString()[:8],
+				Title:            it.Title,
+				Role:             role,
+				RoleLabel:        roleLabel,
+				Description:      intelTruncateRunes(it.Description, 1200),
+				OwnerScope:       ownerScope,
+				AssigneeID:       it.AssigneeID,
+				AssigneeName:     it.AssigneeName,
+				WorkitemCategory: intelFallbackStr(it.Category, "Task"),
+				WorkitemTypeID:   it.WorkitemTypeID,
+				WorkitemTypeName: it.WorkitemTypeName,
+				SprintID:         it.SprintID,
+				SprintName:       it.SprintName,
+				YunxiaoOrgID:     intelFallbackStr(intelFallbackStr(it.OrgID, fetched.OrgID), cur.SourceOrgID),
+				YunxiaoProjectID: intelFallbackStr(it.ProjectID, cur.SourceProjectID),
+				YunxiaoID:        yid,
+				YunxiaoSerial:    ser,
+				YunxiaoURL:       it.URL,
+				YunxiaoStatus:    it.Status,
+				RelationType:     intelFallbackStr(it.RelationType, "PARENT_CHILD"),
+				LocalTaskID:      matchedLocal,
+				CreatedAt:        createdAt,
+				StatusUpdatedAt:  &tCopy,
+			}
+			cur.SplitChildren = append(cur.SplitChildren, rec)
+			newIdx := len(cur.SplitChildren) - 1
+			idxByYXID[yid] = newIdx
+			if ser != "" {
+				idxBySerial[ser] = newIdx
+			}
+			addedCount++
+			realChanged = true
+			changed = true
+		}
+
+		// 2. Apply any extra status updates (for tracked non-SUB children or mock adapters)
 		for i := range cur.SplitChildren {
 			ch := &cur.SplitChildren[i]
-			upd, ok := updates[strings.TrimSpace(ch.YunxiaoID)]
+			upd, ok := extraStatusUpdates[strings.TrimSpace(ch.YunxiaoID)]
 			if !ok {
 				continue
 			}
+			itemChanged := false
 			if upd.SerialNumber != "" && upd.SerialNumber != ch.YunxiaoSerial {
 				ch.YunxiaoSerial = upd.SerialNumber
-				changed = true
+				itemChanged = true
 			}
 			if upd.Status != "" && upd.Status != ch.YunxiaoStatus {
 				ch.YunxiaoStatus = upd.Status
-				changed = true
+				itemChanged = true
 			}
 			if upd.AssigneeName != "" && upd.AssigneeName != ch.AssigneeName {
 				ch.AssigneeName = upd.AssigneeName
-				changed = true
+				itemChanged = true
 			}
 			if upd.AssigneeID != "" && upd.AssigneeID != ch.AssigneeID {
 				ch.AssigneeID = upd.AssigneeID
-				changed = true
+				itemChanged = true
+			}
+			if upd.SprintID != "" && upd.SprintID != ch.SprintID {
+				ch.SprintID = upd.SprintID
+				itemChanged = true
+			}
+			if upd.SprintName != "" && upd.SprintName != ch.SprintName {
+				ch.SprintName = upd.SprintName
+				itemChanged = true
 			}
 			tCopy := now
 			ch.StatusUpdatedAt = &tCopy
+			if itemChanged {
+				realChanged = true
+			}
 			changed = true
+			updatedCount++
+		}
+
+		// 3. Resolve DEPEND_ON relations among sibling Yunxiao split children
+		if len(fetched.Items) > 0 {
+			for _, it := range fetched.Items {
+				if len(it.DependsOnYXIDs) == 0 {
+					continue
+				}
+				curIdx, ok := idxByYXID[strings.TrimSpace(it.ID)]
+				if !ok {
+					continue
+				}
+				ch := &cur.SplitChildren[curIdx]
+				existingDepIDs := make(map[string]bool, len(ch.DependsOnChildIDs))
+				for _, did := range ch.DependsOnChildIDs {
+					existingDepIDs[did] = true
+				}
+				for _, depYX := range it.DependsOnYXIDs {
+					predIdx, predOK := idxByYXID[strings.TrimSpace(depYX)]
+					if !predOK || predIdx == curIdx {
+						continue
+					}
+					pred := cur.SplitChildren[predIdx]
+					if existingDepIDs[pred.ID] {
+						continue
+					}
+					existingDepIDs[pred.ID] = true
+					ch.DependsOnChildIDs = append(ch.DependsOnChildIDs, pred.ID)
+					depLbl := pred.Title
+					if pred.YunxiaoSerial != "" {
+						depLbl = pred.YunxiaoSerial + " " + depLbl
+					}
+					if pred.RoleLabel != "" {
+						depLbl = "[" + pred.RoleLabel + "] " + depLbl
+					}
+					ch.DependsOnLabels = append(ch.DependsOnLabels, depLbl)
+					realChanged = true
+					changed = true
+				}
+			}
+		}
+
+		if addedCount > 0 {
+			if cur.SplitReviewed {
+				cur.SplitReviewed = false
+				cur.SplitReviewNote = ""
+			}
+			if cur.Status == domain.StatusInbox && !hasParentAgentWork(cur) && strings.TrimSpace(cur.Phase) == "" {
+				cur.Phase = "拆分追踪中"
+			}
 		}
 		return changed, nil
-	})
+	}
+
+	var updatedTask *domain.Task
+	var err error
+	if forceSyncClock || len(fetched.Items) > 0 {
+		// Use normal store.UpdateTask so cross-device sync clock & OpLog record new/changed splitChildren!
+		updatedTask, err = s.store.UpdateTask(ctx, parent.ID, mutateFn)
+	} else {
+		updatedTask, err = s.store.UpdateTaskQuiet(ctx, parent.ID, mutateFn)
+	}
 	if err != nil {
-		return nil, 0, err
+		return out, err
 	}
+
 	s.EvaluateSplitParentCompletion(ctx, parent.ID)
+	if addedCount > 0 || realChanged {
+		s.refreshTrayBadge(ctx)
+	}
 	s.emit("state:changed", nil)
+
+	finalChildren := parent.SplitChildren
 	if latest, gErr := s.store.GetTask(ctx, parent.ID); gErr == nil && latest != nil {
-		return latest.SplitChildren, len(updates), nil
+		finalChildren = latest.SplitChildren
+	} else if updatedTask != nil {
+		finalChildren = updatedTask.SplitChildren
 	}
-	if updatedTask != nil {
-		return updatedTask.SplitChildren, len(updates), nil
-	}
-	return parent.SplitChildren, len(updates), nil
+	out.SplitChildren = finalChildren
+	out.AddedCount = addedCount
+	out.UpdatedCount = updatedCount
+	out.TotalCount = len(finalChildren)
+	return out, nil
 }
 
 // isSplitChildDoneStatus reports whether a Yunxiao/local child status string represents completion/closure.

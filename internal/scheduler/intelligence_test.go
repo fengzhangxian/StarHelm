@@ -1968,3 +1968,198 @@ func TestSplitClarificationPoliciesAndPromptInjection(t *testing.T) {
 		t.Fatalf("expected prompt to include clarify_first mode instructions")
 	}
 }
+
+type mockSyncExistingSplitAdapter struct {
+	mockReqSplitAdapter
+	mu              sync.Mutex
+	curUID          string
+	curUName        string
+	subItems        []sources.YunxiaoSubWorkItem
+	explicitByQuery map[string]sources.YunxiaoSubWorkItem
+	createCount     int
+}
+
+func (m *mockSyncExistingSplitAdapter) CreateLinkedSubWorkItem(ctx context.Context, cfg domain.AppSettings, parent domain.Task, req sources.CreateLinkedWorkItemRequest) (sources.CreateLinkedWorkItemResult, error) {
+	m.mu.Lock()
+	m.createCount++
+	m.mu.Unlock()
+	return m.mockReqSplitAdapter.CreateLinkedSubWorkItem(ctx, cfg, parent, req)
+}
+
+func (m *mockSyncExistingSplitAdapter) FetchExistingSubWorkItems(_ context.Context, _ domain.AppSettings, _ domain.Task, explicit []string) (sources.ExistingSplitChildrenResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := sources.ExistingSplitChildrenResult{
+		OrgID:           "org_1",
+		CurrentUserID:   m.curUID,
+		CurrentUserName: m.curUName,
+	}
+	if len(explicit) > 0 {
+		for _, q := range explicit {
+			if it, ok := m.explicitByQuery[q]; ok {
+				out.Items = append(out.Items, it)
+			}
+		}
+		return out, nil
+	}
+	out.Items = append(out.Items, m.subItems...)
+	return out, nil
+}
+
+func TestSyncYunxiaoSplitChildrenIdempotentRolePreservationAndParentPromotion(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	mock := &mockSyncExistingSplitAdapter{
+		curUID:   "uid_me",
+		curUName: "冯彰显",
+		subItems: []sources.YunxiaoSubWorkItem{
+			{
+				OrgID: "org_1", ProjectID: "proj_1", ID: "wi_2153", SerialNumber: "WTFP-2153",
+				Title: "【App】曝光点击上报", Status: "已完成", Category: "Task",
+				AssigneeID: "uid_app", AssigneeName: "陈念鹏", SprintID: "sp_140", SprintName: "OONA-1.4.0",
+				RelationType: "PARENT_CHILD",
+			},
+			{
+				OrgID: "org_1", ProjectID: "proj_1", ID: "wi_2154", SerialNumber: "WTFP-2154",
+				Title: "【算法】分来源事件归因", Status: "处理中", Category: "Task",
+				AssigneeID: "uid_algo", AssigneeName: "张新锋", SprintID: "sp_150", SprintName: "OONA-1.5.0",
+				RelationType: "PARENT_CHILD",
+			},
+			{
+				OrgID: "org_1", ProjectID: "proj_1", ID: "wi_2155", SerialNumber: "WTFP-2155",
+				Title: "【服务端/后台】推荐池监控扩展", Status: "已完成", Category: "Task",
+				AssigneeID: "uid_me", AssigneeName: "冯彰显", SprintID: "sp_140", SprintName: "OONA-1.4.0",
+				RelationType: "PARENT_CHILD", DependsOnYXIDs: []string{"wi_2154"},
+			},
+		},
+		explicitByQuery: map[string]sources.YunxiaoSubWorkItem{
+			"WTFP-2199": {
+				OrgID: "org_1", ProjectID: "proj_1", ID: "wi_2199", SerialNumber: "WTFP-2199",
+				Title: "【测试】回归验证", Status: "待处理", Category: "Task",
+				AssigneeID: "uid_qa", AssigneeName: "伍娟娟", SprintID: "sp_150", SprintName: "OONA-1.5.0",
+				RelationType: "ASSOCIATED",
+			},
+		},
+	}
+	sched := New(st, probe.New(), sources.NewSyncer(st, mock), agents.NewRegistry(), nil, nil)
+	ctx := context.Background()
+
+	parent := domain.Task{
+		ID: "tsk_2148", Source: domain.SourceYunxiao, ExternalID: "wi_2148",
+		SourceOrgID: "org_1", SourceProjectID: "proj_1", SourceLabel: "云效 · WTFP-2148",
+		Title: "More Like This 分来源统计", Status: domain.StatusInbox, SplitReviewed: true,
+	}
+	localSelfChild := domain.Task{
+		ID: "tsk_local_2155", Source: domain.SourceYunxiao, ExternalID: "wi_2155",
+		SourceOrgID: "org_1", SourceProjectID: "proj_1", SourceLabel: "云效 · WTFP-2155",
+		Title: "【服务端/后台】推荐池监控扩展", Status: domain.StatusDone,
+	}
+	if err := st.SaveTask(ctx, parent); err != nil {
+		t.Fatalf("save parent: %v", err)
+	}
+	if err := st.SaveTask(ctx, localSelfChild); err != nil {
+		t.Fatalf("save localSelfChild: %v", err)
+	}
+
+	// 1. First sync: pulls 3 SUB children, zero Yunxiao creations, infers Role/OwnerScope/LocalTaskID & DEPEND_ON
+	res1, err := sched.SyncYunxiaoSplitChildren(ctx, parent.ID, nil)
+	if err != nil {
+		t.Fatalf("SyncYunxiaoSplitChildren #1: %v", err)
+	}
+	if mock.createCount != 0 {
+		t.Fatalf("SyncYunxiaoSplitChildren must never create Yunxiao items, got %d", mock.createCount)
+	}
+	if res1.AddedCount != 3 || len(res1.SplitChildren) != 3 {
+		t.Fatalf("expected 3 added children, got added=%d total=%d", res1.AddedCount, len(res1.SplitChildren))
+	}
+	bySerial := map[string]domain.SplitChildRecord{}
+	for _, ch := range res1.SplitChildren {
+		bySerial[ch.YunxiaoSerial] = ch
+	}
+	if bySerial["WTFP-2153"].Role != "app" || bySerial["WTFP-2153"].OwnerScope != "other" || bySerial["WTFP-2153"].YunxiaoStatus != "已完成" {
+		t.Fatalf("WTFP-2153 mismatch: %+v", bySerial["WTFP-2153"])
+	}
+	if bySerial["WTFP-2154"].Role != "algorithm" || bySerial["WTFP-2154"].OwnerScope != "other" || bySerial["WTFP-2154"].SprintName != "OONA-1.5.0" {
+		t.Fatalf("WTFP-2154 mismatch: %+v", bySerial["WTFP-2154"])
+	}
+	if bySerial["WTFP-2155"].Role != "backend_self" || bySerial["WTFP-2155"].OwnerScope != "self" || bySerial["WTFP-2155"].LocalTaskID != "tsk_local_2155" {
+		t.Fatalf("WTFP-2155 mismatch: %+v", bySerial["WTFP-2155"])
+	}
+	if len(bySerial["WTFP-2155"].DependsOnChildIDs) != 1 || bySerial["WTFP-2155"].DependsOnChildIDs[0] != bySerial["WTFP-2154"].ID {
+		t.Fatalf("expected WTFP-2155 to depend on WTFP-2154, got %+v", bySerial["WTFP-2155"].DependsOnChildIDs)
+	}
+
+	// Manually tune local role on WTFP-2154; re-sync must preserve local Role/RoleLabel while updating status & sprint!
+	_, _ = st.UpdateTask(ctx, parent.ID, func(cur *domain.Task) (bool, error) {
+		for i := range cur.SplitChildren {
+			if cur.SplitChildren[i].YunxiaoSerial == "WTFP-2154" {
+				cur.SplitChildren[i].Role = "custom_algo"
+				cur.SplitChildren[i].RoleLabel = "推荐算法定制角色"
+			}
+		}
+		return true, nil
+	})
+	mock.mu.Lock()
+	mock.subItems[1].Status = "已完成"
+	mock.subItems[1].SprintName = "OONA-1.5.1"
+	mock.mu.Unlock()
+
+	// 2. Repeated sync is idempotent (AddedCount==0), preserves tuned role, refreshes status/sprint, and promotes parent to StatusReview!
+	res2, err := sched.SyncYunxiaoSplitChildren(ctx, parent.ID, nil)
+	if err != nil {
+		t.Fatalf("SyncYunxiaoSplitChildren #2: %v", err)
+	}
+	if res2.AddedCount != 0 || len(res2.SplitChildren) != 3 {
+		t.Fatalf("repeat sync must be idempotent: added=%d len=%d", res2.AddedCount, len(res2.SplitChildren))
+	}
+	var ch2154 domain.SplitChildRecord
+	for _, ch := range res2.SplitChildren {
+		if ch.YunxiaoSerial == "WTFP-2154" {
+			ch2154 = ch
+		}
+	}
+	if ch2154.Role != "custom_algo" || ch2154.RoleLabel != "推荐算法定制角色" {
+		t.Fatalf("repeat sync clobbered locally tuned role: %+v", ch2154)
+	}
+	if ch2154.YunxiaoStatus != "已完成" || ch2154.SprintName != "OONA-1.5.1" {
+		t.Fatalf("repeat sync did not refresh status/sprint: %+v", ch2154)
+	}
+	parentAfter2, _ := st.GetTask(ctx, parent.ID)
+	if parentAfter2.Status != domain.StatusReview {
+		t.Fatalf("expected parent promoted to StatusReview after all 3 children completed, got %s", parentAfter2.Status)
+	}
+
+	// 3. Explicit binding by serial number adds WTFP-2199 without duplicating existing ones
+	res3, err := sched.SyncYunxiaoSplitChildren(ctx, parent.ID, []string{"WTFP-2199"})
+	if err != nil {
+		t.Fatalf("SyncYunxiaoSplitChildren explicit: %v", err)
+	}
+	if res3.AddedCount != 1 || len(res3.SplitChildren) != 4 {
+		t.Fatalf("expected 4 total after explicit bind, got added=%d len=%d", res3.AddedCount, len(res3.SplitChildren))
+	}
+	// Adding an unfinished child demotes pure split parent back to StatusInbox!
+	parentAfter3, _ := st.GetTask(ctx, parent.ID)
+	if parentAfter3.Status != domain.StatusInbox {
+		t.Fatalf("expected parent demoted back to StatusInbox after binding unfinished WTFP-2199, got %s", parentAfter3.Status)
+	}
+
+	// 4. RefreshSplitChildrenEx discovers a newly added SUB child on Yunxiao
+	mock.mu.Lock()
+	mock.subItems = append(mock.subItems, sources.YunxiaoSubWorkItem{
+		OrgID: "org_1", ProjectID: "proj_1", ID: "wi_2200", SerialNumber: "WTFP-2200",
+		Title: "【前端】监控面板页面", Status: "开发中", Category: "Task",
+		AssigneeID: "uid_fe", AssigneeName: "前端同学", RelationType: "PARENT_CHILD",
+	})
+	mock.mu.Unlock()
+	refRes, err := sched.RefreshSplitChildrenEx(ctx, parent.ID)
+	if err != nil {
+		t.Fatalf("RefreshSplitChildrenEx: %v", err)
+	}
+	if refRes.AddedCount != 1 || len(refRes.SplitChildren) != 5 {
+		t.Fatalf("RefreshSplitChildrenEx should discover new SUB child WTFP-2200: added=%d len=%d", refRes.AddedCount, len(refRes.SplitChildren))
+	}
+}

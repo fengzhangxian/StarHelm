@@ -2073,6 +2073,15 @@ type SplitChildRecord struct {
 	StatusUpdatedAt   *time.Time `json:"statusUpdatedAt,omitempty"`
 }
 
+// SyncSplitChildrenResult reports the outcome of syncing/binding existing Yunxiao sub work items into parent.SplitChildren.
+type SyncSplitChildrenResult struct {
+	SplitChildren []SplitChildRecord `json:"splitChildren"`
+	AddedCount    int                `json:"addedCount"`
+	UpdatedCount  int                `json:"updatedCount"`
+	TotalCount    int                `json:"totalCount"`
+	Warnings      []string           `json:"warnings,omitempty"`
+}
+
 // SubtaskSplitItem describes one proposed child task from AI task splitting (#22 + Requirement Decomposition).
 type SubtaskSplitItem struct {
 	Title              string `json:"title"`

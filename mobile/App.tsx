@@ -830,6 +830,7 @@ export default function App() {
   const [cpSheetOpen, setCpSheetOpen] = useState(false);
   const [splitModalOpen, setSplitModalOpen] = useState(false);
   const [refreshingSplit, setRefreshingSplit] = useState(false);
+  const [syncingSplit, setSyncingSplit] = useState(false);
 
   const selectedTaskRef = useRef<MobileTaskDetail | null>(null);
   selectedTaskRef.current = selectedTask;
@@ -5442,6 +5443,35 @@ export default function App() {
             aiSplitEnabled={featurePrefs.aiSplitEnabled}
             splitRoles={bootstrap?.splitRoles}
             refreshingSplit={refreshingSplit}
+            syncingSplit={syncingSplit}
+            onSyncSplitChildren={async () => {
+              if (!clientRef.current || !selectedTask) return;
+              setSyncingSplit(true);
+              try {
+                const res = await clientRef.current.call<{
+                  addedCount?: number;
+                  updatedCount?: number;
+                  totalCount?: number;
+                }>(
+                  'mobile.syncSplitChildrenFromYunxiao',
+                  { taskId: selectedTask.id },
+                  { idempotent: true, timeoutMs: 40_000 },
+                );
+                await reloadSelectedTaskDetail(selectedTask.id);
+                if (activeHost) {
+                  void refreshAllFromHost(clientRef.current, activeHost.hostId);
+                }
+                const added = Number(res?.addedCount || 0);
+                const updated = Number(res?.updatedCount || 0);
+                if (added === 0 && updated === 0) {
+                  Alert.alert('同步完成', '云效该需求下暂无关联 SUB 子单');
+                }
+              } catch (e) {
+                Alert.alert('同步云效子单失败', e instanceof Error ? e.message : String(e));
+              } finally {
+                setSyncingSplit(false);
+              }
+            }}
             onRefreshSplitChildren={async () => {
               if (!clientRef.current || !selectedTask) return;
               setRefreshingSplit(true);
