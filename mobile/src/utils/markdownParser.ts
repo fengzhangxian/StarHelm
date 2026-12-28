@@ -1243,13 +1243,20 @@ function sanitizeTerminalLinesCrossTurn(
   const isSummarizedTool = (tr: string) => /^[●•]\s+(?:Called\s+\d+\s+tool\(s\)|Explored\s+\d+\s+files?)/i.test(tr);
   const isCompletedTimer = (tr: string) => /^[·•*✢✳✶✻✽]\s+[A-Za-z][A-Za-z-]{2,24}\s+for\s+(?:\d+h\s*)?(?:\d+m\s*)?\d+s\b/i.test(tr);
   const isRawToolHead = (arr: string[], idx: number, tr: string, allowGeneric: boolean): boolean => {
-    if (/^[●○•◦▸▾]\s+(?:Thought\s+for\s+\d|Thinking\s+for\s+\d|Worked\s+for\s+\d|(?:Read|Write|Edit|Update|Bash|Glob|Grep|Agent|Task|Skill|WebFetch|WebSearch|ToolSearch|NotebookEdit)\s*\(|mcp__[A-Za-z0-9_.-]+\(|(?:Ran|Explored|Edited|Read|Searched|Wrote|Created|Updated|Deleted|Listed|Called|Used|Reading|Writing|Editing|Searching|Exploring|Calling|Running|Listing|Executing)\s+\S)/i.test(tr)) {
+    // Claude Code raw PTY tool dumps (`● Write(...)`, `● Thinking for ...`, `Thought for 1m 4s, searched for...`, `● Skill(...)`)
+    if (/^(?:[●○•◦▸▾]\s+)?(?:Thinking\s+for\s+\d|Thought\s+for\s+\d+(?:[smh]\s*)+,|(?:Read|Write|Edit|Update|Bash|Glob|Grep|Agent|Task|Skill|WebFetch|WebSearch|ToolSearch|NotebookEdit)\s*\(|mcp__[A-Za-z0-9_.-]+\()/i.test(tr)) {
       return true;
     }
-    if (/^(?:Thought\s+for\s+\d|Thinking\s+for\s+\d|Worked\s+for\s+\d|(?:Read|Write|Edit|Update|Bash|Glob|Grep|Agent|Task|Skill)\s*\(|mcp__[A-Za-z0-9_.-]+\(|(?:Called|Calling)\s+\d+\s+(?:MCP\s+)?tools?\b|Ran\s*\(|(?:Explored|Read|Searched)\s+\d+\s+(?:files?|matches?|patterns?)\b|…\s*\d+\s+more\s+actions?)/i.test(tr)) {
+    if (!allowGeneric) {
+      return false;
+    }
+    if (/^[●○•◦▸▾]\s+(?:Thought\s+for\s+\d|Worked\s+for\s+\d|(?:Ran|Explored|Edited|Read|Searched|Wrote|Created|Updated|Deleted|Listed|Called|Used|Reading|Writing|Editing|Searching|Exploring|Calling|Running|Listing|Executing)\s+\S)/i.test(tr)) {
       return true;
     }
-    if (allowGeneric && !isPrompt(tr) && !/[。！？]/.test(tr) && /\s·\s+(?:(?:\d+h\s*)?(?:\d+m\s*)?\d+s\b|.*(?:…|\.{3}))$/.test(tr)) {
+    if (/^(?:Thought\s+for\s+\d|Worked\s+for\s+\d|(?:Called|Calling)\s+\d+\s+(?:MCP\s+)?tools?\b|Ran\s*\(|(?:Explored|Read|Searched)\s+\d+\s+(?:files?|matches?|patterns?)\b|…\s*\d+\s+more\s+actions?)/i.test(tr)) {
+      return true;
+    }
+    if (!isPrompt(tr) && !/[。！？]/.test(tr) && /\s·\s+(?:(?:\d+h\s*)?(?:\d+m\s*)?\d+s\b|.*(?:…|\.{3}))$/.test(tr)) {
       return true;
     }
     if (!isPrompt(tr) && !tr.startsWith('#') && !tr.startsWith('|') && !tr.startsWith('│')) {

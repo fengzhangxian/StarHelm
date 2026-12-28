@@ -347,7 +347,10 @@ describe('Wave-32 M1: sliceTerminalTailForParse newline alignment within 32 KB',
     assert.ok(termIdx > 0, 'AgentTerminalView must exist');
     const termSlice = src.slice(termIdx, termIdx + 4800);
     assert.ok(
-      /stripAnsi\(sliceTerminalTailForParse\((?:text|effectiveText)\)\)/.test(termSlice),
+      /stripAnsi\(sliceTerminalTailForParse\((?:text|effectiveText)\)\)/.test(termSlice) ||
+        (/sliceTerminalTailForParse\((?:text|effectiveText)\)/.test(termSlice) &&
+          /stripAnsi\(rawTail\)/.test(termSlice) &&
+          /segmentTerminalOutput\(rawTail/.test(termSlice)),
       'AgentTerminalView must slice terminal text via sliceTerminalTailForParse before stripAnsi/segmentTerminalOutput',
     );
   });
