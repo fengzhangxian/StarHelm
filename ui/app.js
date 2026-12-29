@@ -5360,7 +5360,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         let running = 0, ready = 0;
         for (const j of jobs) {
           if (j.status === 'queued' || j.status === 'preparing' || j.status === 'analyzing' || j.status === 'applying') running++;
-          else if (j.status === 'ready') ready++;
+          else if (j.status === 'ready' && (Number(j.itemCount || 0) > 0 || Boolean(j.draftHeld) || Boolean(j.error))) ready++;
         }
         const total = running + ready;
         return total > 0 ? { count: total, tone: ready > 0 ? 'warn' : 'accent' } : null;
@@ -5717,7 +5717,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       let spRun = 0, spReady = 0, spFail = 0;
       for (const j of splitJobs) {
         if (j.status === 'queued' || j.status === 'preparing' || j.status === 'analyzing' || j.status === 'applying') spRun++;
-        else if (j.status === 'ready') spReady++;
+        else if (j.status === 'ready' && (Number(j.itemCount || 0) > 0 || Boolean(j.draftHeld) || Boolean(j.error))) spReady++;
         else if (j.status === 'failed') spFail++;
       }
       const showSplitPill = ui.activePanel !== 'split' && (spRun > 0 || spReady > 0 || spFail > 0);

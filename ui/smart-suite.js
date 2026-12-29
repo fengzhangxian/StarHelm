@@ -3000,11 +3000,18 @@
             mode: d.mode || '',
             draftItems: cleanItems,
             hasDraftItems: true,
+            history: Array.isArray(d.history) ? d.history : [],
+            hasHistory: true,
             projectRuleKey: d.projectRuleKey || '',
             projectRulesDraft: d.projectRulesDraft || '',
             clarification: d.proposal?.clarification || null,
             hasClarification: Boolean(d.proposal && 'clarification' in d.proposal),
           },
+        }).then(r => {
+          if (Array.isArray(r?.jobs)) {
+            applySplitJobsSummaryList(r.jobs);
+            if (C()?.ui?.activePanel === 'split') renderSplitWorkbenchPanel($('#mainStage'), { panes: 'left' });
+          }
         }).catch(() => {});
       }, 650);
     }
@@ -4316,7 +4323,7 @@
     let resultsHtml = '';
     const errText = S.splitError || (curJob?.status === 'failed' ? curJob.error : '');
     const splitErrBanner = errText
-      ? `<div class="sm-split-error-banner"><strong>⚠ 拆解未成功</strong><span>${esc(errText)}</span>${curJob?.status === 'failed' ? `<button type="button" class="btn sm-mini-btn" data-sm-swb-retry="${esc(S.splitTaskId)}" style="margin-left:auto">重试</button>` : ''}</div>`
+      ? `<div class="sm-split-error-banner"><strong>⚠ 拆解未成功</strong><span>${esc(errText)}</span>${curJob?.status === 'failed' ? `<div style="margin-left:auto;display:flex;gap:6px;flex-shrink:0"><button type="button" class="btn sm-mini-btn" data-sm-swb-retry="${esc(S.splitTaskId)}">重试</button><button type="button" class="btn sm-mini-btn" data-sm-swb-dismiss="${esc(S.splitTaskId)}" title="清除失败记录">清除</button></div>` : ''}</div>`
       : '';
     const clarificationCardHtml = !isJobBusy ? renderSplitClarificationCard(t, prop, isJobBusy) : '';
     if (isJobBusy) {
@@ -5327,6 +5334,7 @@
             <div class="sm-clarify-hd-acts">
               ${reviewRound > 1 ? `<span class="sm-clarify-meta">第 ${reviewRound} 轮预审</span>` : ''}
               <button type="button" class="sm-clarify-policy-btn" data-sm-clarify-toggle-policy="1" title="${esc(policyTitle)}"${isJobBusy ? ' disabled' : ''}>${esc(policyLabel)}</button>
+              ${clar.draftHeld ? `<button type="button" class="sm-split-role-clear" data-sm-split-clear-results="1" title="放弃当前需求预审结果（支持撤销）"${isJobBusy ? ' disabled' : ''}>放弃结果</button>` : ''}
               ${clar.draftHeld ? `<button type="button" class="btn sm-mini-btn${S._splitClarifyResetArmedTaskId === S.splitTaskId ? ' danger' : ''}" data-sm-clarify-reset="1" title="放弃本次预审结果并从头重新预审"${isJobBusy ? ' disabled' : ''}>${S._splitClarifyResetArmedTaskId === S.splitTaskId ? '确认重审' : '放弃重审'}</button>` : ''}
               ${clar.draftHeld ? `<button type="button" class="btn primary sm-mini-btn" data-sm-clarify-proceed-default="1"${isJobBusy ? ' disabled' : ''}>${SM_ICONS.spark}<span>开始 AI 拆单</span></button>` : ''}
             </div>
@@ -5404,6 +5412,7 @@
           <span class="sm-clarify-meta" data-sm-clarify-meta="1">${esc(countMeta + syncedLabel)}</span>
           <div class="sm-clarify-hd-acts">
             <button type="button" class="sm-clarify-policy-btn" data-sm-clarify-toggle-policy="1" title="${esc(policyTitle)}"${isJobBusy ? ' disabled' : ''}>${esc(policyLabel)}</button>
+            ${clar.draftHeld ? `<button type="button" class="sm-clarify-policy-btn" data-sm-split-clear-results="1" title="放弃当前需求预审结果（支持撤销）"${isJobBusy ? ' disabled' : ''}>放弃结果</button>` : ''}
             ${clar.draftHeld ? `<button type="button" class="sm-clarify-policy-btn${S._splitClarifyResetArmedTaskId === S.splitTaskId ? ' is-danger' : ''}" data-sm-clarify-reset="1" title="放弃当前需求预审结果与追问记录，从头重新预审"${isJobBusy ? ' disabled' : ''}>${S._splitClarifyResetArmedTaskId === S.splitTaskId ? '再点确认重审' : '放弃重审'}</button>` : ''}
             <button type="button" class="sb-mini-act" data-sm-clarify-collapse="1">${S.splitClarifyCollapsed ? '展开 ▾' : '收起 ▴'}</button>
           </div>
@@ -9375,8 +9384,11 @@
       if (dismissBtn) {
         const did = dismissBtn.dataset.smSwbDismiss;
         if (did) {
+          delete S.splitFullJobsById[did];
+          if (did === S.splitTaskId) S.splitError = '';
           callBackend('dismissSplitJob', { taskId: did }).then(r => {
             onSplitJobsEvent({ taskId: did, jobs: Array.isArray(r?.jobs) ? r.jobs : [] });
+            if (did === S.splitTaskId) renderTaskSplitModal();
           }).catch(() => {});
         }
         return;
@@ -9421,6 +9433,19 @@
           if (S._splitRetrying) delete S._splitRetrying[rid];
           if (swbRetryInline.isConnected) swbRetryInline.disabled = false;
         });
+      }
+      return;
+    }
+    const swbDismissInline = target.closest('[data-sm-swb-dismiss]');
+    if (swbDismissInline) {
+      const did = swbDismissInline.dataset.smSwbDismiss;
+      if (did) {
+        delete S.splitFullJobsById[did];
+        if (did === S.splitTaskId) S.splitError = '';
+        callBackend('dismissSplitJob', { taskId: did }).then(r => {
+          onSplitJobsEvent({ taskId: did, jobs: Array.isArray(r?.jobs) ? r.jobs : [] });
+          if (did === S.splitTaskId) renderTaskSplitModal();
+        }).catch(() => {});
       }
       return;
     }
@@ -10237,6 +10262,11 @@
       const undoHistory = (S.splitHistory || []).map(h => ({ ...h }));
       const undoHistoryIdx = S.splitHistoryIdx;
       const undoProp = S.splitProposal ? { ...S.splitProposal } : null;
+      const undoMode = S.splitMode || '';
+      if (S.splitDraftSyncTimers[undoTaskId]) {
+        clearTimeout(S.splitDraftSyncTimers[undoTaskId]);
+        delete S.splitDraftSyncTimers[undoTaskId];
+      }
       S.splitItems = [];
       S.splitHistory = [];
       S.splitHistoryIdx = -1;
@@ -10256,8 +10286,21 @@
           inspectedRepos: [],
         };
       }
+      delete S.splitFullJobsById[undoTaskId];
+      saveSplitDraftForCurrentTask(false);
+      // Immediately dismiss the backend SplitJobReady entry so nav-rail & workbench "待审" badges clear right away.
+      if (undoTaskId && S.splitJobsById[undoTaskId]?.status === 'ready') {
+        delete S.splitJobsById[undoTaskId];
+        if (Array.isArray(C()?.ui?.snap?.splitJobs)) {
+          C().ui.snap.splitJobs = C().ui.snap.splitJobs.filter(j => j?.taskId !== undoTaskId);
+        }
+        C()?.renderNavRail?.();
+        callBackend('dismissSplitJob', { taskId: undoTaskId }).then(r => {
+          if (Array.isArray(r?.jobs)) applySplitJobsSummaryList(r.jobs);
+          if (C()?.ui?.activePanel === 'split') renderSplitWorkbenchPanel($('#mainStage'), { panes: 'left' });
+        }).catch(() => {});
+      }
       syncSplitClarificationJobBadge();
-      saveSplitDraftForCurrentTask(true);
       renderTaskSplitModal();
       if (C()?.ui?.activePanel === 'split') {
         renderSplitWorkbenchPanel($('#mainStage'), { panes: 'left' });
@@ -10270,8 +10313,28 @@
           S.splitHistory = undoHistory;
           S.splitHistoryIdx = undoHistoryIdx;
           if (undoProp) S.splitProposal = undoProp;
+          saveSplitDraftForCurrentTask(false);
+          const cleanUndoItems = (undoItems || []).map(({ _yxPreviewOpen, _yxPreviewTab, _yxExtraOpen, _descMode, _accMode, ...rest }) => rest);
+          callBackend('updateSplitJobDraft', {
+            taskId: undoTaskId,
+            patch: {
+              mode: undoMode,
+              proposal: undoProp || undefined,
+              draftItems: cleanUndoItems,
+              hasDraftItems: true,
+              clarification: undoProp?.clarification || null,
+              hasClarification: true,
+              history: undoHistory,
+              hasHistory: true,
+            },
+          }).then(r => {
+            if (r?.job?.taskId) setBoundedCache(S.splitFullJobsById, r.job.taskId, r.job, 40);
+            if (Array.isArray(r?.jobs)) applySplitJobsSummaryList(r.jobs);
+            syncSplitClarificationJobBadge();
+            renderTaskSplitModal();
+            if (C()?.ui?.activePanel === 'split') renderSplitWorkbenchPanel($('#mainStage'), { panes: 'left' });
+          }).catch(() => {});
           syncSplitClarificationJobBadge();
-          saveSplitDraftForCurrentTask(true);
           renderTaskSplitModal();
           if (C()?.ui?.activePanel === 'split') {
             renderSplitWorkbenchPanel($('#mainStage'), { panes: 'left' });
@@ -10825,12 +10888,17 @@
       const undoTaskId = S.splitTaskId;
       const idx = Number(delSplitBtn.dataset.smSplitDel);
       const prevItems = JSON.parse(JSON.stringify(S.splitItems || []));
+      const prevProp = S.splitProposal ? { ...S.splitProposal } : null;
       const removed = S.splitItems[idx];
       S.splitItems.splice(idx, 1);
       S.splitItems.forEach(it => {
         if (it.dependsOnIndex === idx) it.dependsOnIndex = -1;
         else if (it.dependsOnIndex > idx) it.dependsOnIndex--;
       });
+      if (S.splitItems.length === 0 && S.splitProposal && !S.splitProposal.clarification?.draftHeld) {
+        S.splitProposal = { ...S.splitProposal, items: [], clarification: null };
+      }
+      syncSplitClarificationJobBadge();
       saveSplitDraftForCurrentTask(true);
       renderTaskSplitModal();
       if (removed) {
@@ -10839,7 +10907,28 @@
           onUndo: () => {
             if (S.splitTaskId !== undoTaskId) return;
             S.splitItems = prevItems;
-            saveSplitDraftForCurrentTask(true);
+            if (prevProp) S.splitProposal = prevProp;
+            saveSplitDraftForCurrentTask(false);
+            const cleanPrev = (prevItems || []).map(({ _yxPreviewOpen, _yxPreviewTab, _yxExtraOpen, _descMode, _accMode, ...rest }) => rest);
+            callBackend('updateSplitJobDraft', {
+              taskId: undoTaskId,
+              patch: {
+                mode: S.splitMode || '',
+                proposal: prevProp || undefined,
+                draftItems: cleanPrev,
+                hasDraftItems: true,
+                clarification: prevProp?.clarification || null,
+                hasClarification: true,
+                history: S.splitHistory || [],
+                hasHistory: true,
+              },
+            }).then(r => {
+              if (r?.job?.taskId) setBoundedCache(S.splitFullJobsById, r.job.taskId, r.job, 40);
+              if (Array.isArray(r?.jobs)) applySplitJobsSummaryList(r.jobs);
+              syncSplitClarificationJobBadge();
+              renderTaskSplitModal();
+            }).catch(() => {});
+            syncSplitClarificationJobBadge();
             renderTaskSplitModal();
           },
         });

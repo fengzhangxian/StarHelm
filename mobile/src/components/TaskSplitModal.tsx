@@ -1680,7 +1680,7 @@ function TaskSplitModalInner({
     const clarPayload = nextClarification !== undefined ? nextClarification : proposal?.clarification || null;
     draftSyncTimerRef.current = setTimeout(() => {
       draftSyncTimerRef.current = null;
-      void callRpc('mobile.updateSplitJobDraft', {
+      void callRpc<{ jobs?: SplitJobSummary[] }>('mobile.updateSplitJobDraft', {
         taskId: tid,
         patch: {
           mode,
@@ -1688,9 +1688,13 @@ function TaskSplitModalInner({
           hasDraftItems: true,
           projectRuleKey,
           projectRulesDraft,
-          ...(clarPayload ? { clarification: clarPayload, hasClarification: true } : {}),
+          ...(clarPayload ? { clarification: clarPayload, hasClarification: true } : nextItems.length === 0 ? { clarification: null, hasClarification: true } : {}),
         },
-      }).catch(() => {});
+      })
+        .then(r => {
+          if (Array.isArray(r?.jobs)) onJobsUpdated?.(r.jobs);
+        })
+        .catch(() => {});
     }, 650);
   };
 
@@ -2330,14 +2334,17 @@ function TaskSplitModalInner({
                             setHistory([]);
                             setYxPreviewState({});
                             setFieldMdMode({});
-                            setProposal(prev => (prev ? { ...prev, items: [], rationale: '', warnings: [], codeInspected: false, inspectedRepos: [] } : prev));
+                            setProposal(prev => (prev ? { ...prev, items: [], rationale: '', warnings: [], clarification: null, codeInspected: false, inspectedRepos: [] } : prev));
                             if (task) {
                               SPLIT_DRAFTS.delete(task.id);
                               if (activeJob?.status === 'ready') {
-                                void callRpc('mobile.updateSplitJobDraft', {
+                                void callRpc<{ jobs?: SplitJobSummary[] }>('mobile.dismissSplitJob', {
                                   taskId: task.id,
-                                  patch: { draftItems: [], hasDraftItems: true, history: [], hasHistory: true },
-                                }).catch(() => {});
+                                })
+                                  .then(r => {
+                                    if (Array.isArray(r?.jobs)) onJobsUpdated?.(r.jobs);
+                                  })
+                                  .catch(() => {});
                               }
                             }
                             setComposerExpanded(true);
@@ -3182,14 +3189,35 @@ function TaskSplitModalInner({
                             </Text>
                           </View>
                           {clar.draftHeld && !hasResults && (
-                            <GlassButton
-                              theme={theme}
-                              variant="primary"
-                              size="sm"
-                              label="开始 AI 拆单"
-                              disabled={effectiveLoading}
-                              onPress={() => void runSplit(true, false, { ignoreAmbiguityBlock: true, clarifications: cItems })}
-                            />
+                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                              <GlassButton
+                                theme={theme}
+                                variant="primary"
+                                size="sm"
+                                label="开始 AI 拆单"
+                                disabled={effectiveLoading}
+                                onPress={() => void runSplit(true, false, { ignoreAmbiguityBlock: true, clarifications: cItems })}
+                                style={{ flex: 1 }}
+                              />
+                              <GlassButton
+                                theme={theme}
+                                variant="glass"
+                                size="sm"
+                                label="放弃预审"
+                                disabled={effectiveLoading}
+                                onPress={() => {
+                                  cancelPendingDraftSync();
+                                  setProposal(prev => (prev ? { ...prev, clarification: null, rationale: '', warnings: [] } : prev));
+                                  SPLIT_DRAFTS.delete(task.id);
+                                  if (activeJob?.status === 'ready') {
+                                    void callRpc<{ jobs?: SplitJobSummary[] }>('mobile.dismissSplitJob', { taskId: task.id })
+                                      .then(r => { if (Array.isArray(r?.jobs)) onJobsUpdated?.(r.jobs); })
+                                      .catch(() => {});
+                                  }
+                                  setComposerExpanded(true);
+                                }}
+                              />
+                            </View>
                           )}
                         </View>
                       );
@@ -3241,6 +3269,32 @@ function TaskSplitModalInner({
                           <>
                             <View style={{ gap: 8 }}>
                               {cItems.map((ci, cIdx) => {
+                                if (ci.ignored) {
+                                  return (
+                                    <View
+                                      key={ci.id || `clar_${cIdx}`}
+                                      style={{
+                                        borderRadius: 10,
+                                        backgroundColor: theme.card,
+                                        borderWidth: StyleSheet.hairlineWidth,
+                                        borderColor: theme.border,
+                                        padding: 10,
+                                        flexDirection: 'row',
+                                        alignItems: 'center',
+                                        gap: 8,
+                                        opacity: 0.72,
+                                      }}
+                                    >
+                                      <Text style={{ color: theme.text3, fontSize: 11, fontWeight: '600' }}>已忽略</Text>
+                                      <Text style={{ flex: 1, color: theme.text3, fontSize: 12.5, textDecorationLine: 'line-through' }} numberOfLines={2}>
+                                        {ci.question}
+                                      </Text>
+                                      <Pressable onPress={() => updateClarificationItem(cIdx, { ignored: false })} hitSlop={6}>
+                                        <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>恢复</Text>
+                                      </Pressable>
+                                    </View>
+                                  );
+                                }
                                 const isBlk = String(ci.severity || '').toLowerCase() === 'blocking';
                                 const isDone = Boolean(ci.resolved || String(ci.answer || '').trim());
                                 const defAssump = String(ci.defaultAssumption || '').trim();
@@ -3331,6 +3385,23 @@ function TaskSplitModalInner({
                                           <Text style={{ color: theme.text1, fontSize: 11.5, fontWeight: '600' }}>采用默认</Text>
                                         </Pressable>
                                       ) : null}
+                                      {!isDone && (
+                                        <Pressable
+                                          onPress={() => updateClarificationItem(cIdx, { ignored: true })}
+                                          style={{
+                                            height: 36,
+                                            paddingHorizontal: 9,
+                                            borderRadius: 8,
+                                            alignItems: 'center',
+                                            justifyContent: 'center',
+                                            backgroundColor: theme.sub,
+                                            borderWidth: StyleSheet.hairlineWidth,
+                                            borderColor: theme.border,
+                                          }}
+                                        >
+                                          <Text style={{ color: theme.text3, fontSize: 11.5, fontWeight: '600' }}>忽略</Text>
+                                        </Pressable>
+                                      )}
                                     </View>
                                   </View>
                                 );
@@ -3338,6 +3409,26 @@ function TaskSplitModalInner({
                             </View>
 
                             <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                              {clar.draftHeld && (
+                                <GlassButton
+                                  theme={theme}
+                                  variant="glass"
+                                  size="sm"
+                                  label="放弃预审"
+                                  onPress={() => {
+                                    cancelPendingDraftSync();
+                                    setClarifySyncOpen(false);
+                                    setProposal(prev => (prev ? { ...prev, clarification: null, rationale: '', warnings: [] } : prev));
+                                    SPLIT_DRAFTS.delete(task.id);
+                                    if (activeJob?.status === 'ready') {
+                                      void callRpc<{ jobs?: SplitJobSummary[] }>('mobile.dismissSplitJob', { taskId: task.id })
+                                        .then(r => { if (Array.isArray(r?.jobs)) onJobsUpdated?.(r.jobs); })
+                                        .catch(() => {});
+                                    }
+                                    setComposerExpanded(true);
+                                  }}
+                                />
+                              )}
                               {canSyncYx && (
                                 <GlassButton
                                   theme={theme}
@@ -5367,6 +5458,7 @@ function TaskSplitModalInner({
                               items: [],
                               rationale: '',
                               warnings: [],
+                              clarification: null,
                               codeInspected: false,
                               inspectedRepos: [],
                             }
@@ -5374,15 +5466,13 @@ function TaskSplitModalInner({
                       );
                       SPLIT_DRAFTS.delete(task.id);
                       if (activeJob?.status === 'ready') {
-                        void callRpc('mobile.updateSplitJobDraft', {
+                        void callRpc<{ jobs?: SplitJobSummary[] }>('mobile.dismissSplitJob', {
                           taskId: task.id,
-                          patch: {
-                            draftItems: [],
-                            hasDraftItems: true,
-                            history: [],
-                            hasHistory: true,
-                          },
-                        }).catch(() => {});
+                        })
+                          .then(r => {
+                            if (Array.isArray(r?.jobs)) onJobsUpdated?.(r.jobs);
+                          })
+                          .catch(() => {});
                       }
                       setComposerExpanded(true);
                     }}

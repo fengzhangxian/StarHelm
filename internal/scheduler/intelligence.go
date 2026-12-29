@@ -2881,6 +2881,10 @@ func (s *Scheduler) mergeSyncedYunxiaoSplitChildren(
 	if err != nil {
 		return out, err
 	}
+	if addedCount > 0 || (wantEnterTracking && updatedTask != nil && len(updatedTask.SplitChildren) > 0) {
+		// Parent now tracks real Yunxiao children: clear any stale unapplied AI split job so no ghost "待审" badge lingers.
+		s.DismissSplitJob(parent.ID)
+	}
 
 	s.EvaluateSplitParentCompletion(ctx, parent.ID)
 	if addedCount > 0 || realChanged {

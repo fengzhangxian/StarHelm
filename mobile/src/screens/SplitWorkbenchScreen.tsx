@@ -124,6 +124,7 @@ function renderSplitStatusPill(
         );
       }
       const clarCnt = Number(job.clarificationCount || 0);
+      if (Number(job.itemCount || 0) === 0 && clarCnt === 0) return null;
       return (
         <View style={[styles.badge, { backgroundColor: theme.okSoft }]}>
           <Text style={{ color: theme.ok, fontSize: 11, fontWeight: '700' }}>
@@ -480,7 +481,13 @@ export const SplitWorkbenchScreen = React.memo(function SplitWorkbenchScreen({
   }, [tasks]);
 
   const activeCnt = useMemo(() => splitJobs.filter(j => isRunningStatus(j.status)).length, [splitJobs]);
-  const readyCnt = useMemo(() => splitJobs.filter(j => j.status === 'ready').length, [splitJobs]);
+  const readyCnt = useMemo(
+    () =>
+      splitJobs.filter(
+        j => j.status === 'ready' && (Number(j.itemCount || 0) > 0 || Boolean(j.draftHeld) || Boolean(j.error)),
+      ).length,
+    [splitJobs],
+  );
   const finishedCnt = useMemo(
     () =>
       splitJobs.filter(j => j.status === 'done' || j.status === 'failed' || j.status === 'cancelled')

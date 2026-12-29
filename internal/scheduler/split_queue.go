@@ -542,6 +542,9 @@ func (m *splitJobManager) ReloadFromStore(ctx context.Context) {
 		if isTerminal && !j.UpdatedAt.IsZero() && now.Sub(j.UpdatedAt) > splitJobsPersistMaxAge {
 			continue
 		}
+		if j.Status == domain.SplitJobReady && !splitJobHasReviewableContent(j) && j.Proposal != nil {
+			j.Proposal.Items = nil
+		}
 		sanitizeSplitJobLocalPaths(&j)
 		resolvedList = append(resolvedList, j)
 	}
@@ -688,6 +691,34 @@ func (m *splitJobManager) loadPersisted() {
 			j.Status = domain.SplitJobReady
 			j.Stage = "建单因重启中断，请核对后重试"
 			j.Notice = "上次建单提交过程中应用被重启，建议核对已有子单后再提交"
+		case domain.SplitJobReady:
+			// Auto-heal zombie "ready" jobs whose draft items were discarded (e.g. legacy empty DraftItems with stale Proposal.Items).
+			if !splitJobHasReviewableContent(j) {
+				hasPreSplitConfig := len(j.Files) > 0 || len(j.Options.MergedTaskIDs) > 0 || len(j.MergedTasks) > 0
+				if hasPreSplitConfig {
+					if j.Proposal != nil && len(j.Proposal.Items) > 0 {
+						j.Proposal.Items = nil
+						changed = true
+					}
+				} else {
+					changed = true
+					delAt := now
+					j.Status = domain.SplitJobCancelled
+					j.DeletedAt = &delAt
+					j.UpdatedAt = now
+					j.FinishedAt = &now
+					j.Stage = ""
+					j.Notice = ""
+					j.History = nil
+					j.Round = 0
+					if j.Proposal != nil {
+						j.Proposal.Items = nil
+						j.Proposal.Rationale = ""
+						j.Proposal.Warnings = nil
+						j.Proposal.Clarification = nil
+					}
+				}
+			}
 		}
 		m.jobs[id] = &splitJobEntry{job: j}
 	}
@@ -704,6 +735,21 @@ func (m *splitJobManager) loadPersisted() {
 
 func isSplitJobRunningStatus(st domain.SplitJobStatus) bool {
 	return st == domain.SplitJobQueued || st == domain.SplitJobPreparing || st == domain.SplitJobAnalyzing || st == domain.SplitJobApplying
+}
+
+// splitJobHasReviewableContent reports whether a SplitJobReady entry still has user-reviewable
+// draft items, a held requirement pre-check report, or a retryable apply error.
+func splitJobHasReviewableContent(j domain.SplitJob) bool {
+	if len(j.DraftItems) > 0 {
+		return true
+	}
+	if j.Proposal != nil && j.Proposal.Clarification != nil && j.Proposal.Clarification.DraftHeld {
+		return true
+	}
+	if strings.TrimSpace(j.Error) != "" {
+		return true
+	}
+	return false
 }
 
 func splitJobSortRank(st domain.SplitJobStatus) int {
@@ -923,12 +969,12 @@ func cloneSplitJob(j domain.SplitJob) domain.SplitJob {
 
 func summarizeSplitJob(j domain.SplitJob) domain.SplitJobSummary {
 	itemCnt := len(j.DraftItems)
-	if itemCnt == 0 && j.Proposal != nil {
+	if itemCnt == 0 && j.Status != domain.SplitJobReady && j.Proposal != nil {
 		itemCnt = len(j.Proposal.Items)
 	}
 	selfOnly := false
 	items := j.DraftItems
-	if len(items) == 0 && j.Proposal != nil {
+	if len(items) == 0 && j.Status != domain.SplitJobReady && j.Proposal != nil {
 		items = j.Proposal.Items
 	}
 	mode := j.Mode
@@ -1047,6 +1093,9 @@ func (m *splitJobManager) summariesLocked() []domain.SplitJobSummary {
 	out := make([]domain.SplitJobSummary, 0, len(m.jobs))
 	for _, e := range m.jobs {
 		if e.job.DeletedAt != nil {
+			continue
+		}
+		if e.job.Status == domain.SplitJobReady && !splitJobHasReviewableContent(e.job) {
 			continue
 		}
 		out = append(out, summarizeSplitJob(e.job))
@@ -1926,6 +1975,16 @@ func (s *Scheduler) UpdateSplitJobDraft(ctx context.Context, taskID string, patc
 	m.mu.Lock()
 	e, ok := m.jobs[id]
 	if !ok || e.job.DeletedAt != nil {
+		patchHasContent := (patch.HasDraftItems && len(patch.DraftItems) > 0) ||
+			(patch.HasClarification && patch.Clarification != nil && patch.Clarification.DraftHeld) ||
+			(patch.Proposal != nil && (len(patch.Proposal.Items) > 0 || (patch.Proposal.Clarification != nil && patch.Proposal.Clarification.DraftHeld))) ||
+			(patch.HasFiles && len(patch.Files) > 0) ||
+			(patch.HasMergedTaskIDs && len(patch.MergedTaskIDs) > 0) ||
+			strings.TrimSpace(patch.ProjectRulesDraft) != ""
+		if !patchHasContent {
+			m.mu.Unlock()
+			return domain.SplitJob{}, nil
+		}
 		m.mu.Unlock()
 		task, err := s.store.GetTask(ctx, id)
 		if err != nil {
@@ -1976,21 +2035,18 @@ func (s *Scheduler) UpdateSplitJobDraft(ctx context.Context, taskID string, patc
 	}
 	if patch.HasDraftItems {
 		e.job.DraftItems = cloneSplitItems(patch.DraftItems)
+		if len(patch.DraftItems) == 0 && e.job.Proposal != nil {
+			e.job.Proposal.Items = nil
+		}
 	}
 	if patch.HasClarification {
-		if e.job.Proposal == nil {
-			e.job.Proposal = &domain.SubtaskSplitProposal{TaskID: id, Mode: e.job.Mode}
-		}
-		e.job.Proposal.Clarification = cloneSplitClarification(patch.Clarification)
-	}
-	if patch.HasDraftItems && len(patch.DraftItems) == 0 && patch.HasClarification && patch.Clarification == nil && patch.HasHistory && len(patch.History) == 0 {
-		e.job.Stage = ""
-		e.job.Notice = ""
-		e.job.Error = ""
-		if e.job.Proposal != nil {
-			e.job.Proposal.Items = nil
-			e.job.Proposal.Rationale = ""
-			e.job.Proposal.Warnings = nil
+		if patch.Clarification != nil {
+			if e.job.Proposal == nil {
+				e.job.Proposal = &domain.SubtaskSplitProposal{TaskID: id, Mode: e.job.Mode}
+			}
+			e.job.Proposal.Clarification = cloneSplitClarification(patch.Clarification)
+		} else if e.job.Proposal != nil {
+			e.job.Proposal.Clarification = nil
 		}
 	}
 	if patch.HasHistory {
@@ -2046,6 +2102,33 @@ func (s *Scheduler) UpdateSplitJobDraft(ctx context.Context, taskID string, patc
 		}
 	}
 	e.job.UpdatedAt = now
+	if e.job.Status == domain.SplitJobReady && !splitJobHasReviewableContent(e.job) {
+		// All draft items & held pre-check cleared: wipe stale review fields and auto-dismiss when no pre-split files/merges remain.
+		e.job.Stage = ""
+		e.job.Notice = ""
+		e.job.Error = ""
+		e.job.History = nil
+		e.job.Round = 0
+		if e.job.Proposal != nil {
+			e.job.Proposal.Items = nil
+			e.job.Proposal.Rationale = ""
+			e.job.Proposal.Warnings = nil
+			e.job.Proposal.Clarification = nil
+			e.job.Proposal.CodeInspected = false
+			e.job.Proposal.InspectedRepos = nil
+		}
+		hasPreSplitConfig := len(e.job.Files) > 0 || len(e.job.Options.MergedTaskIDs) > 0 || len(e.job.MergedTasks) > 0
+		if !hasPreSplitConfig {
+			delAt := now
+			e.job.Status = domain.SplitJobCancelled
+			e.job.DeletedAt = &delAt
+			e.job.FinishedAt = &now
+		}
+		cp := cloneSplitJob(e.job)
+		m.emitChangedLocked(id)
+		m.mu.Unlock()
+		return cp, nil
+	}
 	cp := cloneSplitJob(e.job)
 	m.emitChangedLocked(id, "draft")
 	m.mu.Unlock()
@@ -2235,6 +2318,17 @@ func (s *Scheduler) ApplySplitJobAsyncWithMerged(ctx context.Context, taskID str
 				cur.job.Status = domain.SplitJobReady
 				cur.job.Stage = "建单失败，可重试"
 				cur.job.Error = aErr.Error()
+			}
+		} else if !createdAny && res.YunxiaoFailed > 0 {
+			// All Yunxiao creations failed with 0 local/remote items created: keep Ready & preserve DraftItems so user can fix & retry.
+			resCopy := res
+			cur.job.ApplyResult = &resCopy
+			cur.job.Status = domain.SplitJobReady
+			cur.job.Stage = fmt.Sprintf("建单失败（%d 条失败）", res.YunxiaoFailed)
+			if len(res.Warnings) > 0 {
+				cur.job.Error = strings.Join(res.Warnings, "；")
+			} else {
+				cur.job.Error = fmt.Sprintf("%d 条云效子单创建失败，请检查配置后重试", res.YunxiaoFailed)
 			}
 		} else {
 			resCopy := res

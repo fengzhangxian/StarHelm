@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -732,5 +733,94 @@ func TestSplitAuditRoleTitleRelatedAndMergedFixes(t *testing.T) {
 	secAfter, _ := st.GetTask(ctx, "t_m_sec")
 	if secAfter != nil && secAfter.SplitReviewed {
 		t.Fatalf("expected unmerged secondary task NOT to be marked SplitReviewed after explicit unmerge")
+	}
+}
+
+func TestSplitJobDiscardAutoDismissesAndUndoRestores(t *testing.T) {
+	s, st, _ := intelTestNewScheduler(t)
+	ctx := context.Background()
+	tk := domain.Task{
+		ID:         "t_discard_1",
+		ExternalID: "t_discard_1",
+		Title:      "配置中心去单点与基础资源隔离配合（TD-05）",
+		Source:     domain.SourceLocal,
+		Status:     domain.StatusInbox,
+	}
+	if err := st.SaveTask(ctx, tk); err != nil {
+		t.Fatalf("save task: %v", err)
+	}
+	s.splitQueue.proposalFn = func(_ context.Context, tid string, _ domain.SplitProposalOptions, _ func(domain.SplitJobStatus, string)) (domain.SubtaskSplitProposal, error) {
+		return domain.SubtaskSplitProposal{
+			TaskID: tid,
+			Mode:   "requirement",
+			Items: []domain.SubtaskSplitItem{
+				{Title: "TD-05 子单", Description: "实现", Role: "backend_other", OwnerScope: "other", DependsOnIndex: -1},
+			},
+		}, nil
+	}
+	if _, err := s.StartSplitJob(ctx, tk.ID, domain.SplitProposalOptions{UseAI: true}); err != nil {
+		t.Fatalf("start split: %v", err)
+	}
+	waitUntilSplit(t, 2*time.Second, func() bool {
+		j, ok := s.GetSplitJob(tk.ID)
+		return ok && j.Status == domain.SplitJobReady && len(j.DraftItems) == 1
+	})
+	if sums := s.ListSplitJobSummaries(); len(sums) != 1 || sums[0].ItemCount != 1 {
+		t.Fatalf("expected 1 ready summary with ItemCount=1, got %+v", sums)
+	}
+
+	// 1. Clearing DraftItems via UpdateSplitJobDraft (even without HasHistory) must clear Proposal.Items & auto-dismiss ready job.
+	if _, err := s.UpdateSplitJobDraft(ctx, tk.ID, domain.SplitJobDraftPatch{
+		DraftItems:       []domain.SubtaskSplitItem{},
+		HasDraftItems:    true,
+		Clarification:    nil,
+		HasClarification: true,
+	}); err != nil {
+		t.Fatalf("clear draft: %v", err)
+	}
+	if sums := s.ListSplitJobSummaries(); len(sums) != 0 {
+		t.Fatalf("expected 0 active split job summaries after discard (no ghost 待审), got %+v", sums)
+	}
+
+	// 2. Calling UpdateSplitJobDraft with restored items (Undo) must cleanly resurrect SplitJobReady.
+	restoredItem := domain.SubtaskSplitItem{Title: "TD-05 子单", Description: "实现", Role: "backend_other", OwnerScope: "other", DependsOnIndex: -1}
+	if _, err := s.UpdateSplitJobDraft(ctx, tk.ID, domain.SplitJobDraftPatch{
+		Mode:             "requirement",
+		DraftItems:       []domain.SubtaskSplitItem{restoredItem},
+		HasDraftItems:    true,
+		HasClarification: true,
+		Clarification:    nil,
+	}); err != nil {
+		t.Fatalf("undo draft: %v", err)
+	}
+	if sums := s.ListSplitJobSummaries(); len(sums) != 1 || sums[0].Status != domain.SplitJobReady || sums[0].ItemCount != 1 {
+		t.Fatalf("expected restored ready job with ItemCount=1 after undo, got %+v", sums)
+	}
+
+	// 3. Legacy zombie ready job in KV (empty DraftItems + stale Proposal.Items) must auto-heal on loadPersisted.
+	zombie := []domain.SplitJob{
+		{
+			TaskID:     tk.ID,
+			TaskTitle:  tk.Title,
+			Status:     domain.SplitJobReady,
+			DraftItems: nil,
+			Proposal: &domain.SubtaskSplitProposal{
+				TaskID: tk.ID,
+				Mode:   "requirement",
+				Items:  []domain.SubtaskSplitItem{restoredItem},
+			},
+			UpdatedAt: time.Now().UTC(),
+		},
+	}
+	raw, _ := json.Marshal(zombie)
+	if err := st.SetKV(ctx, splitJobsPersistKey, string(raw)); err != nil {
+		t.Fatalf("set kv: %v", err)
+	}
+	s.splitQueue.mu.Lock()
+	s.splitQueue.jobs = map[string]*splitJobEntry{}
+	s.splitQueue.mu.Unlock()
+	s.splitQueue.loadPersisted()
+	if sums := s.ListSplitJobSummaries(); len(sums) != 0 {
+		t.Fatalf("expected legacy zombie ready job to auto-heal on loadPersisted, got %+v", sums)
 	}
 }
