@@ -160,3 +160,167 @@ func TestFormatSourceUpdateSteerMessageResolvesDingTalkMedia(t *testing.T) {
 		t.Fatalf("expected raw mediaId to be replaced, got:\n%s", msg)
 	}
 }
+
+func TestPrepareAndEnrichPromptIncludesParentDepBatchCommentsAndLinkedContexts(t *testing.T) {
+	ctx := context.Background()
+	_, sched := newDestructiveHarness(t, 2, &destructiveRunner{id: domain.StationClaude})
+
+	// Seed a real file on the parent task's SourceMedia + confirmed LinkedContext media
+	parentMediaDir := sched.workspace.SourceMediaDir("parent_req_1")
+	if err := os.MkdirAll(parentMediaDir, 0o755); err != nil {
+		t.Fatalf("mkdir parentMediaDir: %v", err)
+	}
+	parentImg := filepath.Join(parentMediaDir, "prd.png")
+	if err := os.WriteFile(parentImg, []byte("fake-prd-png"), 0o644); err != nil {
+		t.Fatalf("write parentImg: %v", err)
+	}
+
+	depTask := domain.Task{
+		ID:           "dep_1",
+		Source:       domain.SourceLocal,
+		ExternalID:   "dep_1",
+		SourceLabel:  "本地任务",
+		Title:        "前置接口契约梳理",
+		Status:       domain.StatusDone,
+		Summary:      "已确认 v2 推荐接口返回新增 qualityScore 字段",
+		VerifyResult: "单测通过",
+		Comments: []domain.TaskComment{
+			{ID: "dc1", Author: "我", Content: "前端字段名统一 camelCase", CreatedAt: "12-29 10:00", CreatedAtMs: 100},
+		},
+	}
+
+	parentTask := domain.Task{
+		ID:          "parent_req_1",
+		Source:      domain.SourceYunxiao,
+		ExternalID:  "yx_parent_1",
+		SourceLabel: "云效 · WTFP-2400",
+		Title:       "OONA 1.5 首页推荐升级",
+		Description: "父需求说明：升级首页推荐排序链路并补全监控。",
+		Status:      domain.StatusInbox,
+		Comments: []domain.TaskComment{
+			{ID: "pc1", Author: "产品", Content: "父需求评论：灰度开关默认关闭", CreatedAt: "12-29 11:00", CreatedAtMs: 200, Source: "yunxiao"},
+		},
+		LinkedContexts: []domain.LinkedContext{
+			{
+				ID:      "plc1",
+				Kind:    "dingtalk",
+				State:   "confirmed",
+				Channel: "OONA 产品群",
+				Author:  "运营同学",
+				Detail:  "群讨论补充：新帖曝光权重先设 1.2x",
+				Media: []domain.SourceMedia{{
+					ID:        "pm1",
+					Name:      "prd.png",
+					Kind:      "image",
+					Source:    "dingtalk",
+					RemoteID:  "@lQLPParent12345",
+					LocalPath: parentImg,
+				}},
+			},
+		},
+		SplitChildren: []domain.SplitChildRecord{
+			{ID: "ch_self", Title: "服务端实现排序接口", RoleLabel: "后端（自己）", OwnerScope: "self", LocalTaskID: "child_1", YunxiaoSerial: "WTFP-2401", YunxiaoStatus: "待处理"},
+			{ID: "ch_other", Title: "App 展示推荐标识", RoleLabel: "APP 开发", OwnerScope: "other", AssigneeName: "陈念鹏", YunxiaoSerial: "WTFP-2402", YunxiaoStatus: "处理中"},
+		},
+	}
+
+	childTask := domain.Task{
+		ID:              "child_1",
+		Source:          domain.SourceYunxiao,
+		ExternalID:      "yx_child_1",
+		SourceLabel:     "云效 · WTFP-2401",
+		Title:           "服务端实现排序接口",
+		Description:     "实现首页推荐排序接口。",
+		Status:          domain.StatusQueued,
+		DependsOnTaskID: depTask.ID,
+		Comments: []domain.TaskComment{
+			{ID: "cc1", Author: "我", Content: "子任务本地评论：兼容老客户端空字段", CreatedAt: "12-29 14:00", CreatedAtMs: 300, Source: "local", IsMine: true},
+		},
+	}
+
+	for _, tk := range []domain.Task{depTask, parentTask, childTask} {
+		if err := sched.store.SaveTask(ctx, tk); err != nil {
+			t.Fatalf("save %s: %v", tk.ID, err)
+		}
+	}
+
+	promptTask := childTask
+	sched.preparePromptTaskMedia(ctx, &promptTask, domain.DefaultSettings())
+	sched.enrichPromptTaskRelations(ctx, &promptTask, domain.DefaultSettings())
+	prompt := agents.BuildUnifiedPrompt(promptTask, promptTask.Subtasks, sched.workspace.AttachDir(childTask.ID), domain.IsolationHardDeny)
+
+	for _, want := range []string{
+		"子任务本地评论：兼容老客户端空字段",
+		"【前置依赖任务上下文】",
+		"已确认 v2 推荐接口返回新增 qualityScore 字段",
+		"前端字段名统一 camelCase",
+		"【所属父需求与同级拆单上下文】",
+		"父需求评论：灰度开关默认关闭",
+		"新帖曝光权重先设 1.2x",
+		"WTFP-2402",
+		"陈念鹏",
+		"当前任务",
+		"prd.png",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("expected enriched child prompt to contain %q, got:\n%s", want, prompt)
+		}
+	}
+
+	// Verify formatBatchSubtaskSection carries subtask comments & confirmed linked contexts WITHOUT prematurely
+	// turning unresolved media tokens into download-failure markers before preparePromptTaskMedia stages them!
+	subWithCommentImg := domain.Task{
+		ID:          "sub_cmt_img",
+		Source:      domain.SourceDingTalkDida,
+		ExternalID:  "ext_sub_cmt",
+		SourceLabel: "钉钉→滴答",
+		Title:       "子任务评论带图测试",
+		Status:      domain.StatusArchived,
+		Comments: []domain.TaskComment{
+			{ID: "sc1", Author: "我", Content: "评论截图：[图片消息](mediaId=@lQLPSubCmtShot999)", CreatedAt: "12-29 15:00", CreatedAtMs: 500},
+		},
+	}
+	rawSec := formatBatchSubtaskSection(1, subWithCommentImg)
+	if !strings.Contains(rawSec, "mediaId=@lQLPSubCmtShot999") || strings.Contains(rawSec, "本地下载失败") {
+		t.Fatalf("formatBatchSubtaskSection must preserve raw mediaId until final staging, got:\n%s", rawSec)
+	}
+	subCmtMediaDir := sched.workspace.SourceMediaDir(subWithCommentImg.ID)
+	_ = os.MkdirAll(subCmtMediaDir, 0o755)
+	subCmtImgPath := filepath.Join(subCmtMediaDir, "cmt.png")
+	_ = os.WriteFile(subCmtImgPath, []byte("fake-cmt-png"), 0o644)
+	subWithCommentImg.SourceMedia = []domain.SourceMedia{{
+		ID: "sm_cmt", Name: "cmt.png", Kind: "image", Source: "dingtalk",
+		RemoteID: "@lQLPSubCmtShot999", LocalPath: subCmtImgPath,
+	}}
+	_ = sched.store.SaveTask(ctx, subWithCommentImg)
+	batchWithCmt := domain.Task{
+		ID:          "batch_cmt_img",
+		Source:      domain.SourceLocal,
+		ExternalID:  "batch_cmt_img",
+		Title:       "批处理评论带图",
+		Description: rawSec,
+		Status:      domain.StatusQueued,
+		Subtasks:    []domain.BatchSubtask{{TaskID: subWithCommentImg.ID, Title: subWithCommentImg.Title}},
+	}
+	_ = sched.store.SaveTask(ctx, batchWithCmt)
+	sched.preparePromptTaskMedia(ctx, &batchWithCmt, domain.DefaultSettings())
+	batchPrompt := agents.BuildUnifiedPrompt(batchWithCmt, batchWithCmt.Subtasks, sched.workspace.AttachDir(batchWithCmt.ID), domain.IsolationHardDeny)
+	if strings.Contains(batchPrompt, "mediaId=@lQLPSubCmtShot999") || strings.Contains(batchPrompt, "本地下载失败") || !strings.Contains(batchPrompt, "cmt.png") {
+		t.Fatalf("expected batch comment mediaId to resolve cleanly to staged path, got:\n%s", batchPrompt)
+	}
+
+	// Verify formatBatchSubtaskSection carries parent comments & confirmed linked contexts too.
+	sec := formatBatchSubtaskSection(1, parentTask)
+	for _, want := range []string{"父需求评论：灰度开关默认关闭", "新帖曝光权重先设 1.2x", "WTFP-2401"} {
+		if !strings.Contains(sec, want) {
+			t.Fatalf("expected batch subtask section to contain %q, got:\n%s", want, sec)
+		}
+	}
+
+	// Verify markLinkedContextsFedOnLaunch stamps FedToAgentAt and clears stale linked-context banner.
+	sched.markLinkedContextsFedOnLaunch(ctx, parentTask.ID, map[string]bool{"plc1": true})
+	afterParent, _ := sched.store.GetTask(ctx, parentTask.ID)
+	if afterParent == nil || len(afterParent.LinkedContexts) == 0 || afterParent.LinkedContexts[0].FedToAgentAt == nil {
+		t.Fatalf("expected FedToAgentAt to be stamped after launch, got %+v", afterParent)
+	}
+}

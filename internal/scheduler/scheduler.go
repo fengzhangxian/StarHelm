@@ -9469,19 +9469,7 @@ func (s *Scheduler) Dispatch(ctx context.Context, req domain.DispatchRequest) (*
 			Title:     t.Title,
 			SourceLbl: t.SourceLabel,
 		})
-		srcLbl := strings.TrimSpace(t.SourceLabel)
-		if srcLbl == "" {
-			srcLbl = string(t.Source)
-		}
-		var sb strings.Builder
-		fmt.Fprintf(&sb, "### %d. [%s] %s", idx+1, srcLbl, t.Title)
-		if u := strings.TrimSpace(t.SourceURL); u != "" {
-			fmt.Fprintf(&sb, "\n原任务链接：%s", u)
-		}
-		if d := strings.TrimSpace(t.Description); d != "" {
-			fmt.Fprintf(&sb, "\n%s", d)
-		}
-		descParts = append(descParts, sb.String())
+		descParts = append(descParts, formatBatchSubtaskSection(idx+1, t))
 		t.ParentBatchID = batchID
 		t.Status = domain.StatusArchived
 		t.ShelvedUntil = nil
@@ -9559,10 +9547,15 @@ func (s *Scheduler) Dispatch(ctx context.Context, req domain.DispatchRequest) (*
 		AutoCrossReview:   req.AutoCrossReview || cfg.AutoCrossReviewDefault,
 		UseWorktree:       req.UseWorktree,
 	}
-	// Carry over all subtasks' SourceMedia (preserving LocalPath, RemoteCID, RemoteMsgID, and Source).
+	// Carry over all subtasks' SourceMedia and confirmed LinkedContexts media (preserving LocalPath, RemoteCID, RemoteMsgID, and Source).
 	for _, t := range targets {
 		if len(t.SourceMedia) > 0 {
 			batch.SourceMedia = sources.MergeSourceMedia(batch.SourceMedia, t.SourceMedia)
+		}
+		for _, lc := range t.LinkedContexts {
+			if lc.State == "confirmed" && len(lc.Media) > 0 {
+				batch.SourceMedia = sources.MergeSourceMedia(batch.SourceMedia, lc.Media)
+			}
 		}
 	}
 	if err := s.store.SaveBatchMerge(ctx, batch, archivedSubs); err != nil {
@@ -9975,24 +9968,6 @@ func (s *Scheduler) startTaskRun(ctx context.Context, t domain.Task, cfg domain.
 	}
 
 	promptTask := t
-	if hasHostSubtask(t.Subtasks, t.ID) {
-		var extraParts []string
-		for idx, ref := range t.Subtasks {
-			if ref.IsHost || strings.TrimSpace(ref.TaskID) == t.ID {
-				continue
-			}
-			if sub, gErr := s.store.GetTask(ctx, ref.TaskID); gErr == nil && sub != nil {
-				extraParts = append(extraParts, formatBatchSubtaskSection(idx+1, *sub))
-			}
-		}
-		if len(extraParts) > 0 {
-			if strings.TrimSpace(promptTask.Description) != "" {
-				promptTask.Description = strings.TrimSpace(promptTask.Description) + "\n\n---\n以下为追加合并的待办子任务：\n\n" + strings.Join(extraParts, "\n\n")
-			} else {
-				promptTask.Description = strings.Join(extraParts, "\n\n")
-			}
-		}
-	}
 	if promptTask.Source == domain.SourceDingTalkDida {
 		if allTasks, lErr := s.store.ListTasksLight(ctx); lErr == nil {
 			healedIdx := -1
@@ -10011,9 +9986,53 @@ func (s *Scheduler) startTaskRun(ctx context.Context, t domain.Task, cfg domain.
 			promptTask = allTasks[healedIdx]
 		}
 	}
-	// Materialize missing remote SourceMedia (DingTalk / Yunxiao / Dida365 + batch subtasks) and stage
-	// readable copies into AttachDir/source_media/ BEFORE building the prompt and launching the agent.
+	// Materialize missing remote metadata/comments/SourceMedia (DingTalk / Yunxiao / Dida365 + batch subtasks + linked contexts)
+	// and stage readable copies into AttachDir/source_media/ BEFORE appending subtasks and building the prompt.
 	s.preparePromptTaskMedia(ctx, &promptTask, cfg)
+	if hasHostSubtask(t.Subtasks, t.ID) {
+		var extraParts []string
+		for idx, ref := range t.Subtasks {
+			if ref.IsHost || strings.TrimSpace(ref.TaskID) == t.ID {
+				continue
+			}
+			if sub, gErr := s.store.GetTask(ctx, ref.TaskID); gErr == nil && sub != nil {
+				extraParts = append(extraParts, formatBatchSubtaskSection(idx+1, *sub))
+			}
+		}
+		if len(extraParts) > 0 {
+			if strings.TrimSpace(promptTask.Description) != "" {
+				promptTask.Description = strings.TrimSpace(promptTask.Description) + "\n\n---\n以下为追加合并的待办子任务：\n\n" + strings.Join(extraParts, "\n\n")
+			} else {
+				promptTask.Description = strings.Join(extraParts, "\n\n")
+			}
+		}
+	} else if len(t.Subtasks) > 0 {
+		// Classic merged batch: refresh Description on the prompt copy from freshly materialized subtasks
+		// so any newly synced remote comments or confirmed linked contexts are guaranteed to be included.
+		var freshParts []string
+		for idx, ref := range t.Subtasks {
+			if sub, gErr := s.store.GetTask(ctx, ref.TaskID); gErr == nil && sub != nil {
+				freshParts = append(freshParts, formatBatchSubtaskSection(idx+1, *sub))
+			}
+		}
+		if len(freshParts) == len(t.Subtasks) {
+			promptTask.Description = strings.Join(freshParts, "\n\n")
+		}
+	}
+	// Enrich with upstream dependency context and parent requirement / sibling split context when applicable.
+	s.enrichPromptTaskRelations(ctx, &promptTask, cfg)
+	// Track confirmed LinkedContexts that will be freshly fed by BuildUnifiedPrompt so we can stamp FedToAgentAt once started.
+	var fedLinkedIDs map[string]bool
+	if strings.TrimSpace(t.SessionID) == "" && len(promptTask.LinkedContexts) > 0 {
+		for _, lc := range promptTask.LinkedContexts {
+			if lc.State == "confirmed" && lc.FedToAgentAt == nil && strings.TrimSpace(lc.ID) != "" {
+				if fedLinkedIDs == nil {
+					fedLinkedIDs = make(map[string]bool)
+				}
+				fedLinkedIDs[lc.ID] = true
+			}
+		}
+	}
 	// Inject distilled project quality lessons (#4) and predecessor handoff context (#15) into prompt
 	if lessons := s.MatchingLessonsForTask(ctx, promptTask); len(lessons) > 0 {
 		var lLines []string
@@ -10145,6 +10164,7 @@ func (s *Scheduler) startTaskRun(ctx context.Context, t domain.Task, cfg domain.
 			s.touchLivePTYOrderLocked(t.ID)
 			s.mu.Unlock()
 			if err := warmPTY.(agents.SessionHandle).SendInput(ctx, promptToSend); err == nil {
+				s.markLinkedContextsFedOnLaunch(ctx, t.ID, fedLinkedIDs)
 				s.startTaskLeaseRenewal(t.ID, runID, taskLeaseTok)
 				s.publishTaskRunProjection(ctx, t, "", "")
 				return true, nil
@@ -10220,6 +10240,7 @@ func (s *Scheduler) startTaskRun(ctx context.Context, t domain.Task, cfg domain.
 			s.registerManagedPTYLocked(t.ID, t.StationID, wantFP, ptyH)
 		}
 		s.mu.Unlock()
+		s.markLinkedContextsFedOnLaunch(ctx, t.ID, fedLinkedIDs)
 		s.startTaskLeaseRenewal(t.ID, runID, taskLeaseTok)
 		s.publishTaskRunProjection(ctx, t, "", "")
 		return true, nil
@@ -10231,6 +10252,9 @@ func (s *Scheduler) startTaskRun(ctx context.Context, t domain.Task, cfg domain.
 	}
 	delete(s.reattachRuns, runID)
 	s.mu.Unlock()
+	if !wasAborted && !isQuitting && finishedEarly.Load() {
+		s.markLinkedContextsFedOnLaunch(ctx, t.ID, fedLinkedIDs)
+	}
 
 	if handle != nil {
 		if isQuitting && keepDetach && handle.Detachable() {

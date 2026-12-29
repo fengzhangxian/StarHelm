@@ -5,7 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
+	"time"
 
 	"starhelm/internal/domain"
 )
@@ -620,13 +622,368 @@ func FormatPromptMediaLines(media []domain.SourceMedia, atts []domain.Attachment
 	return lines
 }
 
-// BuildUnifiedPrompt assembles a clean task prompt plus the active source write-isolation boundary
+func collectAllPromptMedia(task domain.Task) []domain.SourceMedia {
+	if len(task.LinkedContexts) == 0 {
+		return task.SourceMedia
+	}
+	out := make([]domain.SourceMedia, 0, len(task.SourceMedia)+4)
+	out = append(out, task.SourceMedia...)
+	for _, lc := range task.LinkedContexts {
+		if lc.State != "confirmed" || len(lc.Media) == 0 {
+			continue
+		}
+		out = append(out, lc.Media...)
+	}
+	return out
+}
+
+func commentSourceLabel(src string) string {
+	switch strings.ToLower(strings.TrimSpace(src)) {
+	case "yunxiao":
+		return "云效"
+	case "dida365":
+		return "滴答"
+	case "dingtalk_reply":
+		return "钉钉回复"
+	case "dingtalk", "dingtalk_dida":
+		return "钉钉"
+	case "local":
+		return "本地备注"
+	default:
+		return strings.TrimSpace(src)
+	}
+}
+
+// FormatTaskCommentsForPrompt formats task comments in chronological order (oldest -> newest)
+// with inline media paths resolved and bounded total length prioritizing newest comments.
+func FormatTaskCommentsForPrompt(comments []domain.TaskComment, media []domain.SourceMedia, maxCount, maxTotalRunes int) []string {
+	return FormatTaskCommentsForPromptOpts(comments, media, maxCount, maxTotalRunes, true)
+}
+
+func commentSortMillis(c domain.TaskComment) int64 {
+	if c.CreatedAtMs > 0 {
+		return c.CreatedAtMs
+	}
+	raw := strings.TrimSpace(c.CreatedAt)
+	if len(raw) < 10 {
+		return 0
+	}
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05",
+		"2006-01-02 15:04",
+		"2006-01-02",
+	} {
+		if t, err := time.ParseInLocation(layout, raw, time.Local); err == nil {
+			return t.UnixMilli()
+		}
+	}
+	return 0
+}
+
+// FormatTaskCommentsForPromptOpts formats task comments in chronological order; when resolveMedia is false,
+// raw media tokens are preserved verbatim so a later prompt-assembly pass can resolve them against final staged paths.
+func FormatTaskCommentsForPromptOpts(comments []domain.TaskComment, media []domain.SourceMedia, maxCount, maxTotalRunes int, resolveMedia bool) []string {
+	if len(comments) == 0 {
+		return nil
+	}
+	type indexedComment struct {
+		idx int
+		ms  int64
+		c   domain.TaskComment
+	}
+	valid := make([]indexedComment, 0, len(comments))
+	for i, c := range comments {
+		if strings.TrimSpace(c.Content) == "" {
+			continue
+		}
+		valid = append(valid, indexedComment{idx: i, ms: commentSortMillis(c), c: c})
+	}
+	if len(valid) == 0 {
+		return nil
+	}
+	sort.SliceStable(valid, func(i, j int) bool {
+		if valid[i].ms > 0 && valid[j].ms > 0 && valid[i].ms != valid[j].ms {
+			return valid[i].ms < valid[j].ms
+		}
+		return valid[i].idx < valid[j].idx
+	})
+
+	totalValid := len(valid)
+	truncatedCount := 0
+	if maxCount > 0 && len(valid) > maxCount {
+		truncatedCount = len(valid) - maxCount
+		valid = valid[truncatedCount:]
+	}
+
+	formatted := make([]string, len(valid))
+	for i, item := range valid {
+		c := item.c
+		author := strings.TrimSpace(c.Author)
+		if author == "" {
+			if c.IsMine {
+				author = "我"
+			} else {
+				author = "协作者"
+			}
+		}
+		var meta []string
+		if ts := strings.TrimSpace(c.CreatedAt); ts != "" {
+			meta = append(meta, ts)
+		}
+		if sl := commentSourceLabel(c.Source); sl != "" {
+			meta = append(meta, sl)
+		}
+		if replyTo := strings.TrimSpace(c.ReplyToAuthor); replyTo != "" {
+			meta = append(meta, "回复 @"+replyTo)
+		}
+		if c.Edited {
+			meta = append(meta, "已编辑")
+		}
+		header := fmt.Sprintf("%d. %s", truncatedCount+i+1, author)
+		if len(meta) > 0 {
+			header += "（" + strings.Join(meta, " · ") + "）"
+		}
+		body := strings.TrimSpace(c.Content)
+		if resolveMedia {
+			body = ResolveMediaReferencesInText(body, media)
+		}
+		body = truncateRunes(body, 4000)
+		formatted[i] = header + "：\n" + body
+	}
+
+	// Enforce maxTotalRunes prioritizing the newest comments so recent feedback is never cut off.
+	if maxTotalRunes > 0 {
+		used := 0
+		keepFrom := len(formatted)
+		for i := len(formatted) - 1; i >= 0; i-- {
+			rLen := len([]rune(formatted[i])) + 2
+			if used+rLen > maxTotalRunes && keepFrom < len(formatted) {
+				break
+			}
+			used += rLen
+			keepFrom = i
+		}
+		if keepFrom > 0 {
+			truncatedCount += keepFrom
+			formatted = formatted[keepFrom:]
+		}
+	}
+
+	if truncatedCount > 0 {
+		notice := fmt.Sprintf("（共 %d 条评论，已省略较早的 %d 条，以下为最新 %d 条）", totalValid, truncatedCount, len(formatted))
+		return append([]string{notice}, formatted...)
+	}
+	return formatted
+}
+
+// FormatLinkedContextsForPrompt formats confirmed linked Yunxiao/DingTalk contexts with resolved media paths,
+// skipping items whose full body is already verbatim inside existingText (e.g. previously appended to ExtraNotes).
+func FormatLinkedContextsForPrompt(contexts []domain.LinkedContext, media []domain.SourceMedia, existingText string, maxTotalRunes int) []string {
+	return FormatLinkedContextsForPromptOpts(contexts, media, existingText, maxTotalRunes, true)
+}
+
+// FormatLinkedContextsForPromptOpts formats confirmed linked contexts; when resolveMedia is false,
+// raw media tokens remain unresolved so a later BuildUnifiedPrompt pass resolves them against staged paths.
+func FormatLinkedContextsForPromptOpts(contexts []domain.LinkedContext, media []domain.SourceMedia, existingText string, maxTotalRunes int, resolveMedia bool) []string {
+	if len(contexts) == 0 {
+		return nil
+	}
+	var out []string
+	used := 0
+	for _, lc := range contexts {
+		if lc.State != "confirmed" {
+			continue
+		}
+		combinedMedia := media
+		if len(lc.Media) > 0 {
+			combinedMedia = append(append([]domain.SourceMedia(nil), media...), lc.Media...)
+		}
+		rawBody := strings.TrimSpace(lc.Detail)
+		if rawBody == "" {
+			rawBody = strings.TrimSpace(lc.Summary)
+		}
+		resolvedBody := rawBody
+		if resolveMedia {
+			resolvedBody = ResolveMediaReferencesInText(rawBody, combinedMedia)
+		}
+		if resolvedBody != "" && existingText != "" && len([]rune(resolvedBody)) >= 20 && strings.Contains(existingText, resolvedBody) {
+			continue
+		}
+		kindLbl := "钉钉"
+		if lc.Kind == "yunxiao" {
+			kindLbl = "云效"
+		}
+		header := fmt.Sprintf("- [%s]", kindLbl)
+		if lc.SourceRef != "" && lc.Kind == "yunxiao" {
+			header += " " + strings.TrimSpace(lc.SourceRef)
+		}
+		if ch := strings.TrimSpace(lc.Channel); ch != "" {
+			header += " · " + ch
+		}
+		if au := strings.TrimSpace(lc.Author); au != "" {
+			header += " · " + au
+		}
+		if occ := strings.TrimSpace(lc.OccurredAt); occ != "" {
+			header += " (" + occ + ")"
+		}
+		if st := strings.TrimSpace(lc.RemoteStatus); st != "" {
+			header += " [状态: " + st + "]"
+		}
+		var item strings.Builder
+		item.WriteString(header)
+		if ttl := strings.TrimSpace(lc.Title); ttl != "" && !strings.Contains(header, ttl) {
+			item.WriteString("\n  标题：")
+			item.WriteString(truncateRunes(ttl, 200))
+		}
+		if resolvedBody != "" {
+			item.WriteString("\n  内容：")
+			item.WriteString(truncateRunes(resolvedBody, 4000))
+		}
+		if u := strings.TrimSpace(lc.RemoteURL); u != "" {
+			item.WriteString("\n  链接：")
+			item.WriteString(u)
+		}
+		if resolveMedia {
+			for _, sm := range lc.Media {
+				if lp := strings.TrimSpace(sm.LocalPath); lp != "" {
+					name := strings.TrimSpace(sm.Name)
+					if name == "" {
+						name = filepath.Base(lp)
+					}
+					item.WriteString(fmt.Sprintf("\n  附件：%s（本地路径：%s）", name, lp))
+				}
+			}
+		}
+		block := item.String()
+		rLen := len([]rune(block)) + 2
+		if maxTotalRunes > 0 && used+rLen > maxTotalRunes && len(out) > 0 {
+			break
+		}
+		used += rLen
+		out = append(out, block)
+	}
+	return out
+}
+
+// FormatSplitChildrenForPrompt formats split child work items so agents understand cross-role breakdown & dependencies.
+func FormatSplitChildrenForPrompt(children []domain.SplitChildRecord, highlightTaskID string) []string {
+	if len(children) == 0 {
+		return nil
+	}
+	highlightTaskID = strings.TrimSpace(highlightTaskID)
+	out := make([]string, 0, len(children))
+	for i, ch := range children {
+		role := strings.TrimSpace(ch.RoleLabel)
+		if role == "" {
+			role = strings.TrimSpace(ch.Role)
+		}
+		var head []string
+		if role != "" {
+			head = append(head, "["+role+"]")
+		}
+		if ser := strings.TrimSpace(ch.YunxiaoSerial); ser != "" {
+			head = append(head, ser)
+		}
+		if ttl := strings.TrimSpace(ch.Title); ttl != "" {
+			head = append(head, truncateRunes(ttl, 160))
+		}
+		if len(head) == 0 {
+			continue
+		}
+		var meta []string
+		if highlightTaskID != "" && strings.TrimSpace(ch.LocalTaskID) == highlightTaskID {
+			meta = append(meta, "当前任务")
+		}
+		if ch.OwnerScope == "self" {
+			meta = append(meta, "本人负责")
+		} else if ch.OwnerScope == "other" {
+			meta = append(meta, "协作子单")
+		}
+		if asn := strings.TrimSpace(ch.AssigneeName); asn != "" {
+			meta = append(meta, "负责人: "+asn)
+		}
+		if st := strings.TrimSpace(ch.YunxiaoStatus); st != "" {
+			meta = append(meta, "状态: "+st)
+		}
+		if len(ch.DependsOnLabels) > 0 {
+			meta = append(meta, "前置依赖: "+strings.Join(ch.DependsOnLabels, "、"))
+		}
+		line := fmt.Sprintf("%d. %s", i+1, strings.Join(head, " "))
+		if len(meta) > 0 {
+			line += "（" + strings.Join(meta, " · ") + "）"
+		}
+		if desc := strings.TrimSpace(ch.Description); desc != "" {
+			line += "\n   说明：" + truncateRunes(desc, 300)
+		}
+		if u := strings.TrimSpace(ch.YunxiaoURL); u != "" {
+			line += "\n   链接：" + u
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
+// FormatTaskMetaLinesForPrompt formats concise non-empty source/schedule metadata lines for a task.
+func FormatTaskMetaLinesForPrompt(task domain.Task) ([]string, map[string]string) {
+	var lines []string
+	seen := map[string]string{}
+	add := func(k, v string) {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return
+		}
+		seen[k] = v
+		lines = append(lines, fmt.Sprintf("- %s：%s", k, v))
+	}
+	if sl := strings.TrimSpace(task.SourceLabel); sl != "" && sl != strings.TrimSpace(task.Title) {
+		add("来源", sl)
+	}
+	add("来源状态", task.SourceStatus)
+	ch := strings.TrimSpace(task.SourceChannel)
+	proj := strings.TrimSpace(task.SourceProject)
+	if ch != "" {
+		add("所属项目/群聊", ch)
+	} else if proj != "" {
+		add("所属项目", proj)
+	}
+	add("提出人", task.SourceRequester)
+	add("处理人", task.SourceAssignee)
+	add("提出时间", task.SourceCreatedAt)
+	if st := strings.TrimSpace(task.StartAt); st != "" {
+		add("计划开始", st)
+	}
+	if due := strings.TrimSpace(task.DueAt); due != "" {
+		add("截止时间", due)
+	}
+	if task.Progress > 0 {
+		add("当前进度", fmt.Sprintf("%d%%", task.Progress))
+	}
+	if len(task.Tags) > 0 {
+		var cleanTags []string
+		for _, tg := range task.Tags {
+			if s := strings.TrimSpace(tg); s != "" {
+				cleanTags = append(cleanTags, s)
+			}
+		}
+		if len(cleanTags) > 0 {
+			add("标签", strings.Join(cleanTags, "、"))
+		}
+	}
+	return lines, seen
+}
+
+// BuildUnifiedPrompt assembles a clean task prompt with all associated context (metadata, fields,
+// progress, comments, confirmed linked contexts, source updates, split children, review/rework notes,
+// subtasks, extra notes, media/attachments) plus the active source write-isolation boundary
 // so all stations (including Orca, Codex, T3 Code, Claude, Agy, and Cloud AI) honor StarHelm's review gate.
 func BuildUnifiedPrompt(task domain.Task, subtasks []domain.BatchSubtask, _ string, policy domain.IsolationPolicy) string {
 	var sb strings.Builder
+	allMedia := collectAllPromptMedia(task)
 	title := strings.TrimSpace(task.Title)
 	rawDesc := strings.TrimSpace(task.Description)
-	desc := ResolveMediaReferencesInText(rawDesc, task.SourceMedia)
+	desc := ResolveMediaReferencesInText(rawDesc, allMedia)
 	if title != "" {
 		sb.WriteString(title)
 	}
@@ -636,8 +993,11 @@ func BuildUnifiedPrompt(task domain.Task, subtasks []domain.BatchSubtask, _ stri
 		}
 		sb.WriteString(truncateRunes(desc, 12000))
 	}
+
+	metaLines, metaSeen := FormatTaskMetaLinesForPrompt(task)
+	var extra []string
+	extra = append(extra, metaLines...)
 	if len(task.Fields) > 0 {
-		var extra []string
 		for _, f := range task.Fields {
 			k := strings.TrimSpace(f.Key)
 			v := strings.TrimSpace(f.Value)
@@ -647,29 +1007,157 @@ func BuildUnifiedPrompt(task domain.Task, subtasks []domain.BatchSubtask, _ stri
 			if (k == "描述" || k == "说明") && (v == rawDesc || v == desc) {
 				continue
 			}
-			resolvedVal := ResolveMediaReferencesInText(v, task.SourceMedia)
+			resolvedVal := ResolveMediaReferencesInText(v, allMedia)
+			if prev, dup := metaSeen[k]; dup && prev == resolvedVal {
+				continue
+			}
 			extra = append(extra, fmt.Sprintf("- %s：%s", truncateRunes(k, 80), truncateRunes(resolvedVal, 1000)))
 		}
-		if len(extra) > 0 {
-			sb.WriteString("\n\n")
-			sb.WriteString(strings.Join(extra, "\n"))
+	}
+	if len(extra) > 0 {
+		sb.WriteString("\n\n")
+		sb.WriteString(strings.Join(extra, "\n"))
+	}
+
+	prog := strings.TrimSpace(task.LatestProgress)
+	if prog != "" {
+		sb.WriteString("\n\n最新进展：\n")
+		sb.WriteString(truncateRunes(ResolveMediaReferencesInText(prog, allMedia), 2000))
+	}
+
+	if commentLines := FormatTaskCommentsForPrompt(task.Comments, allMedia, 30, 16000); len(commentLines) > 0 {
+		sb.WriteString("\n\n任务评论与备注：\n")
+		sb.WriteString(strings.Join(commentLines, "\n\n"))
+	}
+
+	notes := strings.TrimSpace(task.ExtraNotes)
+	if linkedLines := FormatLinkedContextsForPrompt(task.LinkedContexts, allMedia, notes, 14000); len(linkedLines) > 0 {
+		sb.WriteString("\n\n已关联上下文：\n")
+		sb.WriteString(strings.Join(linkedLines, "\n\n"))
+	}
+
+	if len(task.SourceEvents) > 0 {
+		var evLines []string
+		for _, ev := range task.SourceEvents {
+			if ev.Dismissed {
+				continue
+			}
+			msg := strings.TrimSpace(ev.Message)
+			if msg == "" {
+				continue
+			}
+			resolvedMsg := ResolveMediaReferencesInText(msg, allMedia)
+			if prog != "" && strings.Contains(prog, msg) {
+				continue
+			}
+			ts := ""
+			if !ev.CreatedAt.IsZero() {
+				ts = ev.CreatedAt.Local().Format("01-02 15:04")
+			}
+			if ts != "" {
+				evLines = append(evLines, fmt.Sprintf("- [%s] %s", ts, truncateRunes(resolvedMsg, 500)))
+			} else {
+				evLines = append(evLines, fmt.Sprintf("- %s", truncateRunes(resolvedMsg, 500)))
+			}
+		}
+		if len(evLines) > 10 {
+			evLines = evLines[len(evLines)-10:]
+		}
+		if len(evLines) > 0 {
+			sb.WriteString("\n\n来源变更动态：\n")
+			sb.WriteString(strings.Join(evLines, "\n"))
 		}
 	}
-	if prog := strings.TrimSpace(task.LatestProgress); prog != "" {
-		sb.WriteString("\n\n最新进展：\n")
-		sb.WriteString(truncateRunes(ResolveMediaReferencesInText(prog, task.SourceMedia), 2000))
+
+	if splitLines := FormatSplitChildrenForPrompt(task.SplitChildren, ""); len(splitLines) > 0 {
+		sb.WriteString("\n\n已拆分子单与协作进展：\n")
+		sb.WriteString(strings.Join(splitLines, "\n"))
 	}
+
+	if len(task.ReviewFindings) > 0 {
+		var findingLines []string
+		for _, rf := range task.ReviewFindings {
+			if rf.Resolved {
+				continue
+			}
+			ft := strings.TrimSpace(rf.Title)
+			fd := strings.TrimSpace(rf.Detail)
+			if ft == "" && fd == "" {
+				continue
+			}
+			if ft != "" && notes != "" && strings.Contains(notes, ft) {
+				continue
+			}
+			loc := strings.TrimSpace(rf.File)
+			if loc != "" && rf.Line > 0 {
+				loc = fmt.Sprintf("%s:%d", loc, rf.Line)
+			}
+			sev := strings.ToUpper(strings.TrimSpace(rf.Severity))
+			if sev == "" {
+				sev = "INFO"
+			}
+			line := fmt.Sprintf("- [%s]", sev)
+			if loc != "" {
+				line += " " + loc
+			}
+			if ft != "" {
+				line += " " + truncateRunes(ft, 160)
+			}
+			if fd != "" {
+				line += "：" + truncateRunes(fd, 400)
+			}
+			if sug := strings.TrimSpace(rf.Suggestion); sug != "" {
+				line += "（建议：" + truncateRunes(sug, 240) + "）"
+			}
+			findingLines = append(findingLines, line)
+		}
+		if len(findingLines) > 0 {
+			sb.WriteString("\n\n历史代码评审未解决问题：\n")
+			sb.WriteString(strings.Join(findingLines, "\n"))
+		}
+	}
+
+	if len(task.ReworkHistory) > 0 {
+		var rwLines []string
+		start := 0
+		if len(task.ReworkHistory) > 5 {
+			start = len(task.ReworkHistory) - 5
+		}
+		for _, rw := range task.ReworkHistory[start:] {
+			reason := strings.TrimSpace(rw.Reason)
+			if reason == "" {
+				continue
+			}
+			if notes != "" && strings.Contains(notes, reason) {
+				continue
+			}
+			ts := ""
+			if !rw.HappenedAt.IsZero() {
+				ts = rw.HappenedAt.Local().Format("01-02 15:04")
+			}
+			if ts != "" {
+				rwLines = append(rwLines, fmt.Sprintf("- [%s] %s", ts, truncateRunes(reason, 400)))
+			} else {
+				rwLines = append(rwLines, fmt.Sprintf("- %s", truncateRunes(reason, 400)))
+			}
+		}
+		if len(rwLines) > 0 {
+			sb.WriteString("\n\n历史返工记录：\n")
+			sb.WriteString(strings.Join(rwLines, "\n"))
+		}
+	}
+
 	if len(subtasks) > 0 {
 		sb.WriteString("\n\n合并子任务：\n")
 		for i, st := range subtasks {
 			sb.WriteString(fmt.Sprintf("%d. %s\n", i+1, truncateRunes(st.Title, 300)))
 		}
 	}
-	if notes := strings.TrimSpace(task.ExtraNotes); notes != "" {
+	if notes != "" {
 		sb.WriteString("\n\n补充说明：\n")
-		sb.WriteString(truncateRunes(ResolveMediaReferencesInText(notes, task.SourceMedia), 8000))
+		sb.WriteString(truncateRunes(ResolveMediaReferencesInText(notes, allMedia), 24000))
 	}
-	if mediaLines := FormatPromptMediaLines(task.SourceMedia, task.Attachments); len(mediaLines) > 0 {
+	if mediaLines := FormatPromptMediaLines(allMedia, task.Attachments); len(mediaLines) > 0 {
 		sb.WriteString("\n\n关联文件与图片（可直接读取本机路径）：\n")
 		for _, line := range mediaLines {
 			sb.WriteString(line)

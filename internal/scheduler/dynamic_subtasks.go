@@ -47,8 +47,56 @@ func formatBatchSubtaskSection(idx int, t domain.Task) string {
 	if u := strings.TrimSpace(t.SourceURL); u != "" {
 		fmt.Fprintf(&sb, "\n原任务链接：%s", u)
 	}
-	if d := strings.TrimSpace(t.Description); d != "" {
-		fmt.Fprintf(&sb, "\n%s", d)
+	metaLines, metaSeen := agents.FormatTaskMetaLinesForPrompt(t)
+	var attrLines []string
+	for _, ml := range metaLines {
+		// SourceLabel is already in the section heading.
+		if strings.HasPrefix(ml, "- 来源：") {
+			continue
+		}
+		attrLines = append(attrLines, ml)
+	}
+	rawDesc := strings.TrimSpace(t.Description)
+	for _, f := range t.Fields {
+		k := strings.TrimSpace(f.Key)
+		v := strings.TrimSpace(f.Value)
+		if k == "" || v == "" {
+			continue
+		}
+		if (k == "描述" || k == "说明") && v == rawDesc {
+			continue
+		}
+		if prev, dup := metaSeen[k]; dup && prev == v {
+			continue
+		}
+		attrLines = append(attrLines, fmt.Sprintf("- %s：%s", clipPromptText(k, 80), clipPromptText(v, 800)))
+	}
+	if len(attrLines) > 0 {
+		sb.WriteString("\n")
+		sb.WriteString(strings.Join(attrLines, "\n"))
+	}
+	if rawDesc != "" {
+		fmt.Fprintf(&sb, "\n%s", rawDesc)
+	}
+	if prog := strings.TrimSpace(t.LatestProgress); prog != "" {
+		fmt.Fprintf(&sb, "\n\n最新进展：\n%s", clipPromptText(prog, 1500))
+	}
+	// Keep inline media tokens raw here so BuildUnifiedPrompt / buildDynamicAppendPrompt resolves
+	// them AFTER preparePromptTaskMedia has downloaded and staged all media into the target AttachDir.
+	if cmts := agents.FormatTaskCommentsForPromptOpts(t.Comments, nil, 20, 8000, false); len(cmts) > 0 {
+		sb.WriteString("\n\n任务评论与备注：\n")
+		sb.WriteString(strings.Join(cmts, "\n\n"))
+	}
+	if links := agents.FormatLinkedContextsForPromptOpts(t.LinkedContexts, nil, t.ExtraNotes, 6000, false); len(links) > 0 {
+		sb.WriteString("\n\n已关联上下文：\n")
+		sb.WriteString(strings.Join(links, "\n\n"))
+	}
+	if splitLines := agents.FormatSplitChildrenForPrompt(t.SplitChildren, ""); len(splitLines) > 0 {
+		sb.WriteString("\n\n已拆分子单：\n")
+		sb.WriteString(strings.Join(splitLines, "\n"))
+	}
+	if notes := strings.TrimSpace(t.ExtraNotes); notes != "" {
+		fmt.Fprintf(&sb, "\n\n补充说明：\n%s", clipPromptText(notes, 4000))
 	}
 	return sb.String()
 }
