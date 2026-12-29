@@ -106,10 +106,19 @@ function renderSplitStatusPill(
       }
       if (job.draftHeld) {
         const cnt = Number(job.blockingClarificationCount || job.clarificationCount || 0);
+        if (cnt === 0) {
+          return (
+            <View style={[styles.badge, { backgroundColor: theme.okSoft }]}>
+              <Text style={{ color: theme.ok, fontSize: 11, fontWeight: '700' }}>
+                ✓ 预审清晰
+              </Text>
+            </View>
+          );
+        }
         return (
           <View style={[styles.badge, { backgroundColor: theme.warnSoft }]}>
             <Text style={{ color: theme.warn, fontSize: 11, fontWeight: '700' }}>
-              待澄清{cnt > 0 ? ` · ${cnt} 项` : ''}
+              待澄清 · {cnt} 项
             </Text>
           </View>
         );

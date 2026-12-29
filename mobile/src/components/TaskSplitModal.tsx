@@ -119,6 +119,12 @@ function mergeJobProposal(
   return {
     ...prev,
     ...jobProp,
+    // Always replace per-run fields so omitted omitempty fields never leak from previous rounds.
+    rationale: jobProp.rationale || '',
+    warnings: Array.isArray(jobProp.warnings) ? jobProp.warnings : [],
+    clarification: jobProp.clarification ?? null,
+    codeInspected: Boolean(jobProp.codeInspected),
+    inspectedRepos: Array.isArray(jobProp.inspectedRepos) ? jobProp.inspectedRepos : [],
     members: jobProp.members?.length ? jobProp.members : prev.members,
     yunxiaoProjects: jobProp.yunxiaoProjects?.length ? jobProp.yunxiaoProjects : prev.yunxiaoProjects,
     workitemTypes: jobProp.workitemTypes?.length ? jobProp.workitemTypes : prev.workitemTypes,
@@ -189,7 +195,7 @@ function formatSprintBadge(status?: string): string {
 
 export function TaskSplitModal(props: TaskSplitModalProps) {
   if (!props.visible || !props.task) return null;
-  return <TaskSplitModalInner {...props} task={props.task} />;
+  return <TaskSplitModalInner key={props.task.id} {...props} task={props.task} />;
 }
 
 function TaskSplitModalInner({
@@ -272,6 +278,8 @@ function TaskSplitModalInner({
   const [handoffAssigneeName, setHandoffAssigneeName] = useState('');
   const [handoffSearch, setHandoffSearch] = useState('');
   const [handoffNote, setHandoffNote] = useState('');
+  const [handoffSourceKeys, setHandoffSourceKeys] = useState<string[]>([]);
+  const [handoffPreview, setHandoffPreview] = useState(false);
   const [memberSearch, setMemberSearch] = useState('');
 
   const seqRef = useRef(0);
@@ -759,9 +767,9 @@ function TaskSplitModalInner({
   const existingChildren = Array.isArray(task?.splitChildren) ? task!.splitChildren! : [];
   const isSplitChild = Boolean(
     task?.isSplitChild ||
-      (Array.isArray((task as { fields?: Array<{ key?: string; value?: string }> } | null)?.fields) &&
-        ((task as { fields?: Array<{ key?: string; value?: string }> }).fields || []).some(
-          f => (f?.key === '父需求' || f?.key === '拆分自') && String(f?.value || '').trim().length > 0,
+      (Array.isArray(task?.fields) &&
+        task.fields.some(
+          f => (f?.k === '父需求' || f?.k === '拆分自') && String(f?.v || '').trim().length > 0,
         )),
   );
   const isNonYxTask = task.source !== 'yunxiao';
@@ -827,9 +835,9 @@ function TaskSplitModalInner({
       : Array.isArray(proposal?.splitMemberProfiles)
         ? proposal!.splitMemberProfiles!
         : [];
-    const out: { id: string; name: string; hint: string; isProfile: boolean }[] = [];
+    const out: { id: string; name: string; hint: string; scope: 'profile' | 'project' | 'org'; isProfile: boolean }[] = [];
     const seen = new Set<string>();
-    const add = (id: string, name: string, hint: string, isProfile: boolean) => {
+    const add = (id: string, name: string, hint: string, scope: 'profile' | 'project' | 'org') => {
       const cid = id.trim();
       const cnm = name.trim();
       if (!cid && !cnm) return;
@@ -839,16 +847,24 @@ function TaskSplitModalInner({
       if (seen.has(key) || (nameKey && seen.has(nameKey))) return;
       seen.add(key);
       if (nameKey) seen.add(nameKey);
-      out.push({ id: cid, name: cnm || cid, hint: hint.trim(), isProfile });
+      const cleanHint = hint.trim();
+      out.push({
+        id: cid,
+        name: cnm || cid,
+        hint: cleanHint === '本项目成员' || cleanHint === '组织成员' ? '' : cleanHint,
+        scope,
+        isProfile: scope === 'profile',
+      });
     };
     for (const mp of profiles) {
       const mid = String(mp?.id || '').trim();
       const mnm = String(mp?.name || '').trim();
       const yxMatch = (mid ? yxById.get(mid.toLowerCase()) : undefined) || (mnm ? yxByName.get(mnm.toLowerCase()) : undefined);
-      add(yxMatch?.id || mid, yxMatch?.name || mnm, String(mp?.responsibility || ''), true);
+      add(yxMatch?.id || mid, yxMatch?.name || mnm, String(mp?.responsibility || ''), 'profile');
     }
     for (const m of members) {
-      add(String(m?.id || ''), String(m?.name || ''), String(m?.role || ''), false);
+      const role = String(m?.role || '').trim();
+      add(String(m?.id || ''), String(m?.name || ''), role, role === '组织成员' ? 'org' : 'project');
     }
     return out;
   }, [members, proposal, propMemberProfiles]);
@@ -1190,8 +1206,9 @@ function TaskSplitModalInner({
     const cItems = Array.isArray(clar?.items) ? clar.items : [];
     const lines: string[] = [];
     if (syncMode === 'confirm') {
-      const resolved = cItems.filter(it => it && (it.resolved || String(it.answer || '').trim()));
-      const pick = resolved.length ? resolved : cItems;
+      const activeCItems = cItems.filter(it => it && !it.ignored);
+      const resolved = activeCItems.filter(it => it.resolved || String(it.answer || '').trim());
+      const pick = resolved.length ? resolved : activeCItems;
       lines.push('需求关键口径已确认，同步记录如下，后续按此拆解推进：', '');
       pick.forEach((it, idx) => {
         const ans = String(it.answer || '').trim() || String(it.defaultAssumption || '').trim() || '按默认方案推进';
@@ -1199,8 +1216,9 @@ function TaskSplitModalInner({
       });
       return lines.join('\n');
     }
-    const open = cItems.filter(it => it && !it.resolved && !String(it.answer || '').trim());
-    const pick = open.length ? open : cItems;
+    const activeCItems = cItems.filter(it => it && !it.ignored);
+    const open = activeCItems.filter(it => !it.resolved && !String(it.answer || '').trim());
+    const pick = open.length ? open : activeCItems;
     lines.push('看了一下这个需求，拆解开工前有几处口径需要先确认下：', '');
     pick.forEach((it, idx) => {
       const extras: string[] = [];
@@ -1229,7 +1247,10 @@ function TaskSplitModalInner({
       Alert.alert('提示', '请先填写要同步的澄清内容');
       return;
     }
-    const itemIds = (proposal?.clarification?.items || []).map(it => it.id).filter(Boolean);
+    const itemIds = (proposal?.clarification?.items || [])
+      .filter(it => it && !it.ignored && (clarifySyncMode === 'confirm' || (!it.resolved && !String(it.answer || '').trim())))
+      .map(it => it.id)
+      .filter(Boolean);
     setClarifySyncSending(true);
     try {
       const res = await callRpc<{ clarification?: SplitClarificationReport; job?: SplitJob }>('mobile.syncSplitClarification', {
@@ -1286,7 +1307,7 @@ function TaskSplitModalInner({
       jobUpdatedAtRef.current = '';
       setItems([]);
       setHistory([]);
-      setProposal(prev => (prev ? { ...prev, items: [], rationale: '' } : prev));
+      setProposal(prev => (prev ? { ...prev, items: [], rationale: '', warnings: [], clarification: null } : prev));
     }
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
 
@@ -1454,9 +1475,111 @@ function TaskSplitModalInner({
     }
   };
 
+  const getHandoffCommentSources = () => {
+    const sources: Array<{ key: string; label: string; text: string; defaultOn: boolean }> = [];
+    const list = items.filter(
+      it => it && (String(it.title || '').trim() || String(it.description || '').trim() || String(it.yunxiaoDescription || '').trim()),
+    );
+    const stripSelfRefLines = (txt: string) =>
+      String(txt || '')
+        .replace(/^\s*[-*]\s*\*{0,2}关联原单\*{0,2}[：:].*$/gim, '')
+        .replace(/^\s*[-*]\s*\*{0,2}指派依据.*$/gim, '')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+
+    if (list.length === 1) {
+      const it = list[0];
+      const yxDesc = stripSelfRefLines(it.yunxiaoDescription || '');
+      let text = '';
+      if (yxDesc) {
+        text = yxDesc;
+      } else {
+        const parts: string[] = [];
+        const desc = String(it.description || '').trim();
+        const acc = String(it.acceptance || '').trim();
+        if (desc) parts.push(`### 任务说明\n${desc}`);
+        if (acc) parts.push(`### 验收标准\n${acc}`);
+        text = parts.join('\n\n');
+      }
+      if (text) {
+        sources.push({ key: 'task_desc', label: '任务说明与验收', text, defaultOn: true });
+      }
+    } else if (list.length > 1) {
+      const lines = list.map((it, i) => {
+        const title = String(it.title || '').trim() || `要点 ${i + 1}`;
+        const desc = String(it.description || '').trim();
+        const acc = String(it.acceptance || '').trim();
+        const parts = [`${i + 1}. **${title}**`];
+        if (desc) parts.push(`   ${desc.replace(/\n+/g, '\n   ')}`);
+        if (acc) parts.push(`   验收：${acc.replace(/\n+/g, '；')}`);
+        return parts.join('\n');
+      });
+      sources.push({ key: 'task_desc', label: `任务要点 (${list.length})`, text: `### 任务要点\n${lines.join('\n')}`, defaultOn: true });
+    }
+
+    const clar = proposal?.clarification;
+    const clarItems = Array.isArray(clar?.items) ? clar.items.filter(x => x && !x.ignored) : [];
+    const resolvedClar = clarItems.filter(x => x.resolved || String(x.answer || '').trim());
+    const pendingClar = clarItems.filter(x => !x.resolved && !String(x.answer || '').trim());
+    if (resolvedClar.length > 0) {
+      sources.push({
+        key: 'clar_resolved',
+        label: `已确认口径 (${resolvedClar.length})`,
+        text: `### 已确认口径\n${resolvedClar
+          .map(x => {
+            const q = String(x.question || '').trim();
+            const a = String(x.answer || x.defaultAssumption || '').trim();
+            return a ? `- **${q}**：${a}` : `- ${q}`;
+          })
+          .join('\n')}`,
+        defaultOn: true,
+      });
+    }
+    const hasPrimary = sources.length > 0;
+    if (pendingClar.length > 0) {
+      sources.push({
+        key: 'clar_pending',
+        label: `待确认事项 (${pendingClar.length})`,
+        text: `### 待确认事项\n${pendingClar
+          .map(x => {
+            const q = String(x.question || '').trim();
+            const defA = String(x.defaultAssumption || '').trim();
+            return defA ? `- ${q}（默认参考：${defA}）` : `- ${q}`;
+          })
+          .join('\n')}`,
+        defaultOn: !hasPrimary,
+      });
+    }
+    const clarSum = String(clar?.summary || '').trim();
+    const rat = String(proposal?.rationale || '').trim();
+    const analysisTxt = clarSum ? `### 需求预审结论\n${clarSum}` : (rat ? `### 需求分析\n${rat}` : '');
+    if (analysisTxt) {
+      sources.push({
+        key: 'rationale',
+        label: clarSum ? '预审结论' : '需求分析',
+        text: analysisTxt,
+        defaultOn: sources.every(s => !s.defaultOn),
+      });
+    }
+    return sources;
+  };
+
+  const composeHandoffCommentFromKeys = (keys: string[]) => {
+    const keySet = new Set(keys);
+    return getHandoffCommentSources()
+      .filter(s => keySet.has(s.key))
+      .map(s => s.text)
+      .join('\n\n')
+      .trim();
+  };
+
   const openHandoffSheet = () => {
     setHandoffSearch('');
-    setHandoffNote('');
+    const sources = getHandoffCommentSources();
+    const defKeys = sources.filter(s => s.defaultOn).map(s => s.key);
+    setHandoffSourceKeys(defKeys);
+    setHandoffPreview(false);
+    setHandoffNote(sources.filter(s => s.defaultOn).map(s => s.text).join('\n\n').trim());
     if (isSingleColleagueProposal) {
       setHandoffAssigneeId(singleColleagueId);
       setHandoffAssigneeName(singleColleagueName);
@@ -1489,6 +1612,12 @@ function TaskSplitModalInner({
       SPLIT_DRAFTS.delete(task.id);
       if (res?.warning) {
         Alert.alert('已转派', res.warning);
+      } else {
+        setBannerMsg(
+          note.trim()
+            ? `已转派给 ${asgName || asgId} 并同步发布云效评论`
+            : `已转派给 ${asgName || asgId}`,
+        );
       }
       if (onNextTask) {
         seqRef.current++;
@@ -1988,7 +2117,9 @@ function TaskSplitModalInner({
                     {canYX
                       ? `${task.source !== 'yunxiao' ? '可建云效单' : '云效直连'} · ${
                           proposal?.yunxiaoProjectName || task.sourceProject || '默认项目'
-                        } · 成员 ${members.length} 人${
+                        } · 项目 ${
+                          members.filter(m => m?.role !== '组织成员').length || members.length
+                        } 人${
                           proposal?.syncedCommentCount ? ` · ${proposal.syncedCommentCount} 条评论` : ''
                         }`
                       : preparing
@@ -3037,24 +3168,37 @@ function TaskSplitModalInner({
                     const clar = proposal?.clarification;
                     if (!clar) return null;
                     const cItems = Array.isArray(clar.items) ? clar.items : [];
-                    if (cItems.length === 0 && !clar.draftHeld) {
-                      if (clar.clarity !== 'clear' && !clar.summary) return null;
+                    const activeCItems = cItems.filter(it => it && !it.ignored);
+                    if (activeCItems.length === 0) {
+                      if (!clar.draftHeld && clar.clarity !== 'clear' && !clar.summary) return null;
                       return (
-                        <View style={[styles.infoStrip, { backgroundColor: theme.okSoft, borderColor: theme.okBorder }]}>
+                        <View style={[styles.infoStrip, { backgroundColor: theme.okSoft, borderColor: theme.okBorder, flexDirection: 'column', alignItems: 'stretch', gap: 8 }]}>
                           <View style={{ flex: 1, gap: 2 }}>
-                            <Text style={{ color: theme.ok, fontSize: 11.5, fontWeight: '700' }}>✓ 需求清晰</Text>
+                            <Text style={{ color: theme.ok, fontSize: 11.5, fontWeight: '700' }}>
+                              {cItems.length > 0 ? '✓ 已全部忽略' : '✓ 需求清晰'}
+                            </Text>
                             <Text style={{ color: theme.text1, fontSize: 12, lineHeight: 18 }}>
                               {clar.summary || '核心范围与验收口径明确，可直接拆解推进。'}
                             </Text>
                           </View>
+                          {clar.draftHeld && !hasResults && (
+                            <GlassButton
+                              theme={theme}
+                              variant="primary"
+                              size="sm"
+                              label="开始 AI 拆单"
+                              disabled={effectiveLoading}
+                              onPress={() => void runSplit(true, false, { ignoreAmbiguityBlock: true, clarifications: cItems })}
+                            />
+                          )}
                         </View>
                       );
                     }
-                    const unresolvedBlocking = cItems.filter(
+                    const unresolvedBlocking = activeCItems.filter(
                       it => !it.resolved && !String(it.answer || '').trim() && String(it.severity || '').toLowerCase() === 'blocking',
                     ).length;
-                    const resolvedCnt = cItems.filter(it => it.resolved || String(it.answer || '').trim()).length;
-                    const allResolved = cItems.length > 0 && resolvedCnt === cItems.length;
+                    const resolvedCnt = activeCItems.filter(it => it.resolved || String(it.answer || '').trim()).length;
+                    const allResolved = activeCItems.length > 0 && resolvedCnt === activeCItems.length;
                     const toneBg = allResolved ? theme.okSoft : unresolvedBlocking > 0 || clar.draftHeld ? theme.warnSoft : theme.accentSoft;
                     const toneBd = allResolved ? theme.okBorder : unresolvedBlocking > 0 || clar.draftHeld ? theme.warnBorder : theme.accentBorder;
                     const toneColor = allResolved ? theme.ok : unresolvedBlocking > 0 || clar.draftHeld ? theme.warn : theme.accent;
@@ -4390,7 +4534,7 @@ function TaskSplitModalInner({
                     }}
                   />
                 )}
-                {existingChildren.length === 0 && !isSplitChild && !task.splitReviewed && task.source === 'yunxiao' && (
+                {existingChildren.length === 0 && !isSplitChild && task.source === 'yunxiao' && (
                   <GlassButton
                     theme={theme}
                     variant="glass"
@@ -4933,8 +5077,11 @@ function TaskSplitModalInner({
                         <Text style={{ color: theme.text3, fontSize: 12.5, textAlign: 'center', paddingVertical: 14 }}>
                           {handoffCandidates.length > 0 ? '无匹配成员' : '暂无可选云效成员'}
                         </Text>
-                      ) : (
-                        filtered.map(c => {
+                      ) : (() => {
+                        const profs = filtered.filter(c => c.scope === 'profile');
+                        const projs = filtered.filter(c => c.scope === 'project');
+                        const orgs = filtered.filter(c => c.scope === 'org');
+                        const renderCand = (c: (typeof filtered)[number]) => {
                           const selected =
                             (selIdLow && c.id && c.id.toLowerCase() === selIdLow) ||
                             (!selIdLow && selNameLow && c.name.toLowerCase() === selNameLow);
@@ -4983,20 +5130,156 @@ function TaskSplitModalInner({
                               ) : null}
                             </Pressable>
                           );
-                        })
-                      )}
+                        };
+                        return (
+                          <>
+                            {profs.length > 0 && (
+                              <>
+                                <Text style={{ color: theme.text3, fontSize: 11.5, fontWeight: '700', marginTop: 2 }}>
+                                  已配置分工 · {profs.length}
+                                </Text>
+                                {profs.map(renderCand)}
+                              </>
+                            )}
+                            {projs.length > 0 && (
+                              <>
+                                <Text style={{ color: theme.text3, fontSize: 11.5, fontWeight: '700', marginTop: 4 }}>
+                                  本项目成员 · {projs.length}
+                                </Text>
+                                {projs.map(renderCand)}
+                              </>
+                            )}
+                            {orgs.length > 0 && (
+                              <>
+                                <Text style={{ color: theme.text3, fontSize: 11.5, fontWeight: '700', marginTop: 4 }}>
+                                  其他组织成员 · {orgs.length}
+                                </Text>
+                                {orgs.map(renderCand)}
+                              </>
+                            )}
+                          </>
+                        );
+                      })()}
                     </View>
                   </ScrollView>
-                  <TextInput
-                    value={handoffNote}
-                    onChangeText={setHandoffNote}
-                    placeholder="附言（可选，同步写入云效评论）"
-                    placeholderTextColor={theme.text3}
-                    style={[
-                      styles.smInput,
-                      { color: theme.text1, backgroundColor: theme.sub, borderColor: theme.border },
-                    ]}
-                  />
+                  {(() => {
+                    const handoffSources = getHandoffCommentSources();
+                    const activeKeySet = new Set(handoffSourceKeys);
+                    const allSelected = handoffSources.length > 0 && handoffSources.every(s => activeKeySet.has(s.key));
+                    return (
+                      <View style={{ gap: 6 }}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                          <Text style={{ color: theme.text2, fontSize: 12, fontWeight: '600' }}>
+                            同步云效评论{handoffNote.trim() ? `（${handoffNote.trim().length} 字）` : ''}
+                          </Text>
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                            {handoffSources.length > 1 && !allSelected && (
+                              <Pressable
+                                hitSlop={6}
+                                onPress={() => {
+                                  const allKeys = handoffSources.map(s => s.key);
+                                  setHandoffSourceKeys(allKeys);
+                                  setHandoffNote(composeHandoffCommentFromKeys(allKeys));
+                                }}
+                              >
+                                <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>全选</Text>
+                              </Pressable>
+                            )}
+                            {Boolean(handoffNote.trim()) && (
+                              <Pressable hitSlop={6} onPress={() => setHandoffPreview(v => !v)}>
+                                <Text style={{ color: theme.accent, fontSize: 11.5, fontWeight: '600' }}>
+                                  {handoffPreview ? '编辑' : '预览'}
+                                </Text>
+                              </Pressable>
+                            )}
+                            {Boolean(handoffNote.trim()) && (
+                              <Pressable
+                                hitSlop={6}
+                                onPress={() => {
+                                  setHandoffSourceKeys([]);
+                                  setHandoffNote('');
+                                  setHandoffPreview(false);
+                                }}
+                              >
+                                <Text style={{ color: theme.text3, fontSize: 11.5 }}>清空</Text>
+                              </Pressable>
+                            )}
+                          </View>
+                        </View>
+                        {handoffSources.length > 0 && (
+                          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                            {handoffSources.map(src => {
+                              const on = activeKeySet.has(src.key);
+                              return (
+                                <Pressable
+                                  key={src.key}
+                                  onPress={() => {
+                                    const nextSet = new Set(handoffSourceKeys);
+                                    if (nextSet.has(src.key)) nextSet.delete(src.key);
+                                    else nextSet.add(src.key);
+                                    const nextKeys = [...nextSet];
+                                    setHandoffSourceKeys(nextKeys);
+                                    setHandoffNote(composeHandoffCommentFromKeys(nextKeys));
+                                  }}
+                                  style={{
+                                    paddingHorizontal: 8,
+                                    paddingVertical: 4,
+                                    borderRadius: 6,
+                                    borderWidth: StyleSheet.hairlineWidth,
+                                    borderColor: on ? theme.accentBorder : theme.border,
+                                    backgroundColor: on ? theme.accentSoft : theme.sub,
+                                  }}
+                                >
+                                  <Text style={{ color: on ? theme.accent : theme.text2, fontSize: 11.5, fontWeight: on ? '600' : '400' }}>
+                                    {on ? '☑ ' : '☐ '}
+                                    {src.label}
+                                  </Text>
+                                </Pressable>
+                              );
+                            })}
+                          </View>
+                        )}
+                        {handoffPreview && handoffNote.trim() ? (
+                          <ScrollView
+                            style={{
+                              maxHeight: 190,
+                              minHeight: 100,
+                              paddingHorizontal: 10,
+                              paddingVertical: 8,
+                              borderRadius: RADIUS.sm,
+                              borderWidth: StyleSheet.hairlineWidth,
+                              borderColor: theme.border,
+                              backgroundColor: theme.sub,
+                            }}
+                          >
+                            <MarkdownView theme={theme} content={handoffNote} compact taskId={task.id} />
+                          </ScrollView>
+                        ) : (
+                          <TextInput
+                            value={handoffNote}
+                            onChangeText={setHandoffNote}
+                            multiline
+                            numberOfLines={5}
+                            textAlignVertical="top"
+                            placeholder="可选：勾选上方分析模块或手动输入，转派时同步发布为云效评论（支持 Markdown）"
+                            placeholderTextColor={theme.text3}
+                            style={[
+                              styles.smInput,
+                              {
+                                color: theme.text1,
+                                backgroundColor: theme.sub,
+                                borderColor: theme.border,
+                                minHeight: 100,
+                                maxHeight: 190,
+                                paddingTop: 8,
+                                paddingBottom: 8,
+                              },
+                            ]}
+                          />
+                        )}
+                      </View>
+                    );
+                  })()}
                   <View style={{ flexDirection: 'row', gap: 8 }}>
                     <GlassButton
                       theme={theme}
@@ -5013,7 +5296,9 @@ function TaskSplitModalInner({
                         applying
                           ? '转派中…'
                           : canConfirm
-                            ? `确认转派给 ${handoffAssigneeName || handoffAssigneeId}`
+                            ? (handoffNote.trim()
+                                ? `转派并评论给 ${handoffAssigneeName || handoffAssigneeId}`
+                                : `确认转派给 ${handoffAssigneeName || handoffAssigneeId}`)
                             : '请选择负责人'
                       }
                       disabled={!canConfirm || applying}
@@ -5026,18 +5311,20 @@ function TaskSplitModalInner({
             })()}
             {picker?.kind === 'more_actions' && (
               <View style={{ gap: 8, paddingBottom: 12 }}>
-                <Pressable
-                  onPress={() => {
-                    setPicker(null);
-                    void runSplit(true, false, { analyzeOnly: true });
-                  }}
-                  style={[styles.pickRow, { backgroundColor: theme.sub, borderColor: theme.border }]}
-                >
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                    <Ionicons name="help-circle-outline" size={16} color={theme.text2} />
-                    <Text style={{ color: theme.text1, fontSize: 14, fontWeight: '600' }}>仅做需求预审（识别待澄清点）</Text>
-                  </View>
-                </Pressable>
+                {isReqMode && (
+                  <Pressable
+                    onPress={() => {
+                      setPicker(null);
+                      void runSplit(true, false, { analyzeOnly: true });
+                    }}
+                    style={[styles.pickRow, { backgroundColor: theme.sub, borderColor: theme.border }]}
+                  >
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                      <Ionicons name="help-circle-outline" size={16} color={theme.text2} />
+                      <Text style={{ color: theme.text1, fontSize: 14, fontWeight: '600' }}>仅做需求预审（识别待澄清点）</Text>
+                    </View>
+                  </Pressable>
+                )}
                 <Pressable
                   onPress={() => {
                     setPicker(null);
@@ -5309,37 +5596,58 @@ function TaskSplitModalInner({
                               </Pressable>
                             );
                           })}
-                          {restMembers.length > 0 && (
-                            <Text style={{ color: theme.text3, fontSize: 11.5, fontWeight: '700', marginTop: 4 }}>
-                              全部项目成员
-                            </Text>
-                          )}
                         </>
                       )}
 
-                      {restMembers.map(m => {
-                        const active = curIt?.assigneeId === m.id;
-                        const isMe = m.id === proposal?.currentUserId || m.role === '我';
+                      {(() => {
+                        const restProj = restMembers.filter(m => m?.role !== '组织成员');
+                        const restOrg = restMembers.filter(m => m?.role === '组织成员');
+                        const renderMemberRow = (m: TaskMemberOption) => {
+                          const active = curIt?.assigneeId === m.id;
+                          const isMe = m.id === proposal?.currentUserId || m.role === '我';
+                          return (
+                            <Pressable
+                              key={m.id}
+                              onPress={() => selectMember(m)}
+                              style={[
+                                styles.pickRow,
+                                {
+                                  backgroundColor: active ? theme.accentSoft : theme.sub,
+                                  borderColor: active ? theme.accent : theme.border,
+                                },
+                              ]}
+                            >
+                              <Text style={{ color: active ? theme.accent : theme.text1, fontSize: 14, fontWeight: '600' }}>
+                                {m.name}
+                                {isMe ? '（我）' : ''}
+                              </Text>
+                              {active && <Ionicons name="checkmark" size={16} color={theme.accent} />}
+                            </Pressable>
+                          );
+                        };
                         return (
-                          <Pressable
-                            key={m.id}
-                            onPress={() => selectMember(m)}
-                            style={[
-                              styles.pickRow,
-                              {
-                                backgroundColor: active ? theme.accentSoft : theme.sub,
-                                borderColor: active ? theme.accent : theme.border,
-                              },
-                            ]}
-                          >
-                            <Text style={{ color: active ? theme.accent : theme.text1, fontSize: 14, fontWeight: '600' }}>
-                              {m.name}
-                              {isMe ? '（我）' : ''}
-                            </Text>
-                            {active && <Ionicons name="checkmark" size={16} color={theme.accent} />}
-                          </Pressable>
+                          <>
+                            {restProj.length > 0 && (
+                              <>
+                                {(roleMatchedMembers.length > 0 || restOrg.length > 0) && (
+                                  <Text style={{ color: theme.text3, fontSize: 11.5, fontWeight: '700', marginTop: 4 }}>
+                                    本项目成员 · {restProj.length}
+                                  </Text>
+                                )}
+                                {restProj.map(renderMemberRow)}
+                              </>
+                            )}
+                            {restOrg.length > 0 && (
+                              <>
+                                <Text style={{ color: theme.text3, fontSize: 11.5, fontWeight: '700', marginTop: 4 }}>
+                                  其他组织成员 · {restOrg.length}
+                                </Text>
+                                {restOrg.map(renderMemberRow)}
+                              </>
+                            )}
+                          </>
                         );
-                      })}
+                      })()}
                     </View>
                   </ScrollView>
                 </View>

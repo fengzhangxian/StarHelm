@@ -6674,12 +6674,34 @@ export default function App() {
                 void refreshAllFromHost(clientRef.current, activeHost.hostId);
               }
               if (selectedTask) void reloadSelectedTaskDetail(selectedTask.id);
+              if (splitTargetTask) {
+                void callPreviewRpc<MobileTaskDetail>(
+                  'mobile.getTaskDetail',
+                  { taskId: splitTargetTask.id },
+                  { idempotent: true, timeoutMs: 12_000 },
+                )
+                  .then(fresh => {
+                    if (fresh?.id === splitTargetTask.id) setSplitTargetTask(fresh);
+                  })
+                  .catch(() => {});
+              }
             }}
             onReviewedChanged={() => {
               if (clientRef.current && activeHost) {
                 void refreshAllFromHost(clientRef.current, activeHost.hostId);
               }
               if (selectedTask) void reloadSelectedTaskDetail(selectedTask.id);
+              if (splitTargetTask) {
+                void callPreviewRpc<MobileTaskDetail>(
+                  'mobile.getTaskDetail',
+                  { taskId: splitTargetTask.id },
+                  { idempotent: true, timeoutMs: 12_000 },
+                )
+                  .then(fresh => {
+                    if (fresh?.id === splitTargetTask.id) setSplitTargetTask(fresh);
+                  })
+                  .catch(() => {});
+              }
             }}
           />
           )}

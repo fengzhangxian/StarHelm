@@ -5996,16 +5996,17 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 
 	case "syncSplitChildrenFromYunxiao":
 		var p struct {
-			TaskID      string   `json:"taskId"`
-			WorkItemIDs []string `json:"workItemIds"`
-			Lean        bool     `json:"lean"`
+			TaskID        string   `json:"taskId"`
+			WorkItemIDs   []string `json:"workItemIds"`
+			EnterTracking bool     `json:"enterTracking"`
+			Lean          bool     `json:"lean"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
 		rCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
 		defer cancel()
-		res, err := s.sched.SyncYunxiaoSplitChildren(rCtx, p.TaskID, p.WorkItemIDs)
+		res, err := s.sched.SyncYunxiaoSplitChildrenWithOptions(rCtx, p.TaskID, p.WorkItemIDs, p.EnterTracking)
 		if err != nil {
 			return nil, err
 		}

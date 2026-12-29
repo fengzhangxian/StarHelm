@@ -618,6 +618,10 @@ func ToolDefinitions() []ToolDefinition {
 					"items":       map[string]any{"type": "string"},
 					"description": "可选；指定要绑定的云效子单 ID 或单号列表（如 [\"WTFP-2153\", \"WTFP-2154\"]）。留空时自动按父需求在云效的 SUB 子项关系拉取。",
 				},
+				"enterTracking": map[string]any{
+					"type":        "boolean",
+					"description": "可选；为 true 时在关联云效子单后主动将父任务移入「拆分追踪」（适合从搁置/已完结等状态重新纳入追踪）。",
+				},
 			}, []string{"taskId"}),
 		},
 		{

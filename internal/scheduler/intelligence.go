@@ -529,10 +529,11 @@ func (s *Scheduler) PrepareTaskSplitWithProject(ctx context.Context, taskID, mod
 
 	yxTask := *task
 	if pid := strings.TrimSpace(yunxiaoProjectID); pid != "" {
-		yxTask.SourceProjectID = pid
-		if yxTask.SourceProject != "" && pid != strings.TrimSpace(task.SourceProjectID) {
+		if pid != strings.TrimSpace(task.SourceProjectID) {
 			yxTask.SourceProject = ""
+			yxTask.SourceWorkItemTypeID = ""
 		}
+		yxTask.SourceProjectID = pid
 	}
 
 	var (
@@ -603,7 +604,11 @@ func (s *Scheduler) PrepareTaskSplitWithProject(ctx context.Context, taskID, mod
 		allTasks, _ = s.store.ListTasksLight(ctx)
 	}
 	if s.syncer != nil && cfg.EffectiveFeatures().YunxiaoSource {
-		yxCtx.Members = intelMergeLocalSplitMembers(allTasks, cfg, *task, yxCtx.Members)
+		mergeParent := yxTask
+		if strings.TrimSpace(yxCtx.ProjectID) != "" {
+			mergeParent.SourceProjectID = strings.TrimSpace(yxCtx.ProjectID)
+		}
+		yxCtx.Members = intelMergeLocalSplitMembers(allTasks, cfg, mergeParent, yxCtx.Members)
 	}
 
 	repoPath := intelResolveSplitRepoPath(*task, cfg, "")
@@ -821,31 +826,44 @@ func intelMergeLocalSplitMembers(allTasks []domain.Task, cfg domain.AppSettings,
 		})
 	}
 	targetProj := strings.TrimSpace(parent.SourceProjectID)
-	for _, tk := range allTasks {
-		if tk.Source != domain.SourceYunxiao {
-			continue
-		}
-		if targetProj != "" && strings.TrimSpace(tk.SourceProjectID) != "" && strings.TrimSpace(tk.SourceProjectID) != targetProj {
-			continue
-		}
-		if name := strings.TrimSpace(tk.SourceAssignee); name != "" && sources.IsLikelyYunxiaoAccountID(tk.SourceAssigneeID) {
-			extra = append(extra, domain.TaskMemberOption{
-				ID:   strings.TrimSpace(tk.SourceAssigneeID),
-				Name: name,
-				Role: "本项目成员",
-			})
-		}
-		for _, ch := range tk.SplitChildren {
-			if name := strings.TrimSpace(ch.AssigneeName); name != "" && sources.IsLikelyYunxiaoAccountID(ch.AssigneeID) {
+	if targetProj != "" {
+		for _, tk := range allTasks {
+			if tk.Source != domain.SourceYunxiao {
+				continue
+			}
+			if strings.TrimSpace(tk.SourceProjectID) != targetProj {
+				continue
+			}
+			if name := strings.TrimSpace(tk.SourceAssignee); name != "" && sources.IsLikelyYunxiaoAccountID(tk.SourceAssigneeID) {
 				extra = append(extra, domain.TaskMemberOption{
-					ID:   strings.TrimSpace(ch.AssigneeID),
+					ID:   strings.TrimSpace(tk.SourceAssigneeID),
 					Name: name,
 					Role: "本项目成员",
 				})
 			}
+			for _, ch := range tk.SplitChildren {
+				if name := strings.TrimSpace(ch.AssigneeName); name != "" && sources.IsLikelyYunxiaoAccountID(ch.AssigneeID) {
+					extra = append(extra, domain.TaskMemberOption{
+						ID:   strings.TrimSpace(ch.AssigneeID),
+						Name: name,
+						Role: "本项目成员",
+					})
+				}
+			}
 		}
 	}
-	return sources.MergeMemberOptions(remote, extra)
+	merged := sources.MergeMemberOptions(remote, extra)
+	// Keep project/team members ahead of org-only fallback members while preserving relative order.
+	proj := make([]domain.TaskMemberOption, 0, len(merged))
+	orgOnly := make([]domain.TaskMemberOption, 0)
+	for _, m := range merged {
+		if m.Role == "组织成员" {
+			orgOnly = append(orgOnly, m)
+		} else {
+			proj = append(proj, m)
+		}
+	}
+	return append(proj, orgOnly...)
 }
 
 func intelResolveSplitRepoPath(task domain.Task, cfg domain.AppSettings, requested string) string {
@@ -1307,13 +1325,18 @@ func (s *Scheduler) splitTaskProposalWithStage(ctx context.Context, taskID strin
 		report(domain.SplitJobPreparing, "同步云效项目、成员与工作项类型")
 		yxTask := *task
 		if pid := strings.TrimSpace(opts.YunxiaoProjectID); pid != "" {
-			yxTask.SourceProjectID = pid
-			if yxTask.SourceProject != "" && pid != strings.TrimSpace(task.SourceProjectID) {
+			if pid != strings.TrimSpace(task.SourceProjectID) {
 				yxTask.SourceProject = ""
+				yxTask.SourceWorkItemTypeID = ""
 			}
+			yxTask.SourceProjectID = pid
 		}
 		yxCtx = s.syncer.FetchSplitContext(ctx, cfg, yxTask)
-		yxCtx.Members = intelMergeLocalSplitMembers(allTasks, cfg, *task, yxCtx.Members)
+		mergeParent := yxTask
+		if strings.TrimSpace(yxCtx.ProjectID) != "" {
+			mergeParent.SourceProjectID = strings.TrimSpace(yxCtx.ProjectID)
+		}
+		yxCtx.Members = intelMergeLocalSplitMembers(allTasks, cfg, mergeParent, yxCtx.Members)
 	}
 
 	primaryRepoPath := ""
@@ -1610,9 +1633,12 @@ func (s *Scheduler) splitTaskProposalWithStage(ctx context.Context, taskID strin
 		prop.Clarification = intelHeuristicClarification(*task, opts)
 	}
 	report(domain.SplitJobAnalyzing, "校验与补全拆单方案")
+	// Attach evidence/coverage downgrades BEFORE applying ambiguity policy so downgraded
+	// low-confidence items do not falsely hold the draft with zero blocking items.
+	intelReconcileClarificationFollowUp(prop.Clarification, opts)
+	intelAttachClarificationCoverage(&prop, *task, opts, splitFiles)
 	// Apply ambiguity policy deterministically (A: draft_with_warning | B: clarify_first | analyze_only)
 	intelApplyClarificationPolicy(&prop, cfg, opts)
-	intelAttachClarificationCoverage(&prop, *task, opts, splitFiles)
 	prop.Mode = mode
 	prop.RepoPath = primaryRepoPath
 	prop.SyncedCommentCount = len(task.Comments)
@@ -1846,9 +1872,11 @@ func (s *Scheduler) applyTaskSplitCore(ctx context.Context, parentTaskID string,
 	}
 
 	type yxCreateOutcome struct {
-		res          sources.CreateLinkedWorkItemResult
-		err          error
-		dedupSkipped bool
+		res              sources.CreateLinkedWorkItemResult
+		err              error
+		dedupSkipped     bool
+		matchedExisting  bool
+		existingLocalID  string
 	}
 	yxOutcomes := make([]yxCreateOutcome, len(cleanItems))
 
@@ -1884,6 +1912,8 @@ func (s *Scheduler) applyTaskSplitCore(ctx context.Context, parentTaskID string,
 			wbKey := fmt.Sprintf("split_child:%s:%s:%s", parentSyncKey, normRole, syncShortHash(normTitle))
 			if ex, exists := existingChildByNormTitle[normTitle]; exists && strings.TrimSpace(ex.YunxiaoID) != "" {
 				yxOutcomes[idx] = yxCreateOutcome{
+					matchedExisting: true,
+					existingLocalID: strings.TrimSpace(ex.LocalTaskID),
 					res: sources.CreateLinkedWorkItemResult{
 						OrgID:            ex.YunxiaoOrgID,
 						ProjectID:        ex.YunxiaoProjectID,
@@ -2001,10 +2031,25 @@ func (s *Scheduler) applyTaskSplitCore(ctx context.Context, parentTaskID string,
 		}
 
 		var yxRes sources.CreateLinkedWorkItemResult
+		skipLocalBecauseDedup := false
 		if item.CreateYunxiao {
 			outc := yxOutcomes[i]
 			if outc.dedupSkipped {
+				skipLocalBecauseDedup = true
 				result.Warnings = append(result.Warnings, fmt.Sprintf("「%s」已创建云效子单，已自动去重跳过", title))
+			} else if outc.matchedExisting {
+				yxRes = outc.res
+				childRec.YunxiaoOrgID = intelFallbackStr(yxRes.OrgID, yxOrgID)
+				childRec.YunxiaoProjectID = intelFallbackStr(yxRes.ProjectID, childRec.YunxiaoProjectID)
+				childRec.YunxiaoID = yxRes.WorkitemID
+				childRec.YunxiaoSerial = yxRes.SerialNumber
+				childRec.YunxiaoURL = yxRes.URL
+				childRec.YunxiaoStatus = intelFallbackStr(yxRes.Status, "待处理")
+				if outc.existingLocalID != "" {
+					childRec.LocalTaskID = outc.existingLocalID
+					skipLocalBecauseDedup = true
+				}
+				result.Warnings = append(result.Warnings, fmt.Sprintf("「%s」已存在同标题云效子单（%s），已自动避重", title, intelFallbackStr(yxRes.SerialNumber, yxRes.WorkitemID)))
 			} else if outc.err != nil {
 				childRec.SyncError = outc.err.Error()
 				result.YunxiaoFailed++
@@ -2044,7 +2089,7 @@ func (s *Scheduler) applyTaskSplitCore(ctx context.Context, parentTaskID string,
 			}
 		}
 
-		if createLocal {
+		if createLocal && !skipLocalBecauseDedup {
 			newID := "tsk_" + uuid.NewString()[:8]
 			childSource := domain.SourceLocal
 			childExtID := newID
@@ -2196,15 +2241,15 @@ func (s *Scheduler) applyTaskSplitCore(ctx context.Context, parentTaskID string,
 
 	// Filter out phantom pure-local records that never persisted after a SaveTask failure,
 	// while ALWAYS keeping already-created Yunxiao/failed records so traceability & anti-pollution never break!
-	persistedChildren := newChildren
-	if failedFrom >= 0 {
-		persistedChildren = make([]domain.SplitChildRecord, 0, len(newChildren))
-		for i, ch := range newChildren {
-			if i >= failedFrom && ch.LocalTaskID == "" && ch.YunxiaoID == "" && ch.SyncError == "" {
-				continue
-			}
-			persistedChildren = append(persistedChildren, ch)
+	persistedChildren := make([]domain.SplitChildRecord, 0, len(newChildren))
+	for i, ch := range newChildren {
+		if i < len(yxOutcomes) && yxOutcomes[i].dedupSkipped && ch.LocalTaskID == "" && ch.YunxiaoID == "" && ch.SyncError == "" {
+			continue
 		}
+		if failedFrom >= 0 && i >= failedFrom && ch.LocalTaskID == "" && ch.YunxiaoID == "" && ch.SyncError == "" {
+			continue
+		}
+		persistedChildren = append(persistedChildren, ch)
 	}
 
 	if len(persistedChildren) > 0 || result.YunxiaoCreated > 0 {
@@ -2228,11 +2273,14 @@ func (s *Scheduler) applyTaskSplitCore(ctx context.Context, parentTaskID string,
 			}
 			cur.SplitReviewed = false
 			cur.SplitReviewNote = ""
+			if cur.Status == domain.StatusInbox && !hasParentAgentWork(cur) && strings.TrimSpace(cur.Phase) == "" && len(cur.SplitChildren) > 0 {
+				cur.Phase = "拆分追踪中"
+			}
 			return true, nil
 		})
 		s.EvaluateSplitParentCompletion(persistCtx, parent.ID)
-		// Mark secondary merged tasks as split-reviewed so they cleanly move out of「未拆」without duplicating subtasks.
-		if len(mergedTaskIDs) > 0 {
+		// Mark secondary merged tasks as split-reviewed ONLY when at least one child actually succeeded.
+		if len(mergedTaskIDs) > 0 && (result.YunxiaoCreated > 0 || len(result.CreatedLocal) > 0) {
 			seenM := map[string]bool{parent.ID: true}
 			mergeNote := fmt.Sprintf("已合并至「%s」统一拆单", intelTruncateRunes(strings.TrimSpace(parent.Title), 44))
 			for _, rawMID := range mergedTaskIDs {
@@ -2470,6 +2518,13 @@ func inferSyncedSplitChildRoleAndOwner(item sources.YunxiaoSubWorkItem, cfg doma
 // backfills LocalTaskID when a matching local task exists, persists via store.UpdateTask for cross-device sync,
 // and triggers EvaluateSplitParentCompletion.
 func (s *Scheduler) SyncYunxiaoSplitChildren(ctx context.Context, parentTaskID string, workItemIDs []string) (domain.SyncSplitChildrenResult, error) {
+	return s.SyncYunxiaoSplitChildrenWithOptions(ctx, parentTaskID, workItemIDs, false)
+}
+
+// SyncYunxiaoSplitChildrenWithOptions extends SyncYunxiaoSplitChildren with enterTracking=true,
+// moving non-running parent tasks (e.g. inbox/shelved/done) into split tracking ("拆分追踪中") once
+// Yunxiao child work items are present, then evaluating completion to promote to review if all done.
+func (s *Scheduler) SyncYunxiaoSplitChildrenWithOptions(ctx context.Context, parentTaskID string, workItemIDs []string, enterTracking bool) (domain.SyncSplitChildrenResult, error) {
 	var out domain.SyncSplitChildrenResult
 	parent, err := s.store.GetTask(ctx, strings.TrimSpace(parentTaskID))
 	if err != nil {
@@ -2486,12 +2541,12 @@ func (s *Scheduler) SyncYunxiaoSplitChildren(ctx context.Context, parentTaskID s
 	if err != nil {
 		return out, err
 	}
-	if len(fetched.Items) == 0 {
+	if len(fetched.Items) == 0 && !(enterTracking && len(parent.SplitChildren) > 0) {
 		out.SplitChildren = parent.SplitChildren
 		out.TotalCount = len(parent.SplitChildren)
 		return out, nil
 	}
-	return s.mergeSyncedYunxiaoSplitChildren(ctx, parent, cfg, fetched, nil, true)
+	return s.mergeSyncedYunxiaoSplitChildren(ctx, parent, cfg, fetched, nil, true, enterTracking)
 }
 
 func (s *Scheduler) mergeSyncedYunxiaoSplitChildren(
@@ -2501,7 +2556,9 @@ func (s *Scheduler) mergeSyncedYunxiaoSplitChildren(
 	fetched sources.ExistingSplitChildrenResult,
 	extraStatusUpdates map[string]sources.SplitChildStatusUpdate,
 	forceSyncClock bool,
+	enterTracking ...bool,
 ) (domain.SyncSplitChildrenResult, error) {
+	wantEnterTracking := len(enterTracking) > 0 && enterTracking[0]
 	var out domain.SyncSplitChildrenResult
 	allTasks, _ := s.store.ListTasksLight(ctx)
 	localByExt := make(map[string]string, len(allTasks))
@@ -2779,6 +2836,35 @@ func (s *Scheduler) mergeSyncedYunxiaoSplitChildren(
 			}
 			if cur.Status == domain.StatusInbox && !hasParentAgentWork(cur) && strings.TrimSpace(cur.Phase) == "" {
 				cur.Phase = "拆分追踪中"
+			}
+		}
+		if wantEnterTracking && len(cur.SplitChildren) > 0 {
+			if cur.SplitReviewed {
+				cur.SplitReviewed = false
+				cur.SplitReviewNote = ""
+				changed = true
+				realChanged = true
+			}
+			switch cur.Status {
+			case domain.StatusShelved, domain.StatusDone, domain.StatusCancelled, domain.StatusFailed, domain.StatusArchived:
+				cur.Status = domain.StatusInbox
+				cur.ManuallyArchived = false
+				cur.CompletedAt = nil
+				cur.ShelvedUntil = nil
+				cur.ShelvedFrom = ""
+				cur.HandedOffTo = ""
+				cur.HandedOffToID = ""
+				cur.HandedOffAt = nil
+				cur.SplitReadyPrompted = false
+				cur.Phase = "拆分追踪中"
+				changed = true
+				realChanged = true
+			case domain.StatusInbox:
+				if strings.TrimSpace(cur.Phase) == "" {
+					cur.Phase = "拆分追踪中"
+					changed = true
+					realChanged = true
+				}
 			}
 		}
 		return changed, nil
@@ -3098,7 +3184,8 @@ func (s *Scheduler) RefreshTrackedSplitParents(ctx context.Context, force bool) 
 							ch.StatusUpdatedAt = &tc
 							changed = true
 							realFieldChanged = true
-						} else if ch.StatusUpdatedAt == nil {
+						} else {
+							// Stamp StatusUpdatedAt so the 90s throttle resets even when statuses are unchanged.
 							tc := now
 							ch.StatusUpdatedAt = &tc
 							changed = true
@@ -3456,6 +3543,18 @@ func (s *Scheduler) RemoveSplitChild(ctx context.Context, parentTaskID, childID 
 	if err != nil {
 		return nil, err
 	}
+	// Clear the removed child's writeback idempotency key so re-splitting the same subtask is not permanently blocked.
+	if updated != nil && strings.TrimSpace(removedRec.Title) != "" && s.store != nil {
+		cfg, _ := s.store.LoadSettings(ctx)
+		parentSyncKey := strings.TrimSpace(updated.ExternalID)
+		if parentSyncKey == "" {
+			parentSyncKey = updated.ID
+		}
+		normRole := intelNormalizeSplitRoleWithCfg(removedRec.Role, cfg)
+		normTitle := strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(removedRec.Title)), " "))
+		wbKey := fmt.Sprintf("split_child:%s:%s:%s", parentSyncKey, normRole, syncShortHash(normTitle))
+		_ = s.store.DeleteWritebackKey(ctx, updated.ID, wbKey)
+	}
 	// If the removed record was a pure local split child (no Yunxiao work item), detach its "父需求" field
 	// so the parent doesn't stay stuck with a ghost inferred child count!
 	if strings.TrimSpace(removedRec.LocalTaskID) != "" && strings.TrimSpace(removedRec.YunxiaoID) == "" {
@@ -3637,6 +3736,9 @@ func (s *Scheduler) HandoffTaskWithoutSplit(ctx context.Context, taskID, assigne
 	if task == nil {
 		return domain.Task{}, "", errors.New("任务不存在")
 	}
+	if task.Status == domain.StatusRunning || task.Status == domain.StatusQueued {
+		return domain.Task{}, "", errors.New("当前任务正在执行或排队中，请先停止后再转派")
+	}
 
 	cfg, _ := s.store.LoadSettings(ctx)
 	if task.Source == domain.SourceYunxiao && !cfg.YunxiaoTwoWaySync {
@@ -3691,7 +3793,7 @@ func (s *Scheduler) HandoffTaskWithoutSplit(ctx context.Context, taskID, assigne
 				}
 			}
 		}
-		if !matchedRealMember && len(yxCtx.Members) > 0 && (resolvedID == "" || strings.EqualFold(resolvedID, resolvedName)) {
+		if !matchedRealMember && (resolvedID == "" || !sources.IsLikelyYunxiaoAccountID(resolvedID) || strings.EqualFold(resolvedID, resolvedName)) {
 			return domain.Task{}, "", fmt.Errorf("未找到「%s」对应的云效账号 ID，请从云效项目成员列表选择", intelFallbackStr(resolvedName, resolvedID))
 		}
 	}
@@ -3703,11 +3805,14 @@ func (s *Scheduler) HandoffTaskWithoutSplit(ctx context.Context, taskID, assigne
 	trimmedNote := strings.TrimSpace(note)
 	reviewNote := "不拆并转派给 " + resolvedName
 	if trimmedNote != "" {
-		reviewNote += "：" + intelTruncateRunes(trimmedNote, 80)
+		plainSnippet := strings.Join(strings.Fields(strings.NewReplacer("###", "", "##", "", "#", "", "**", "", "`", "").Replace(trimmedNote)), " ")
+		if plainSnippet != "" {
+			reviewNote += "：" + intelTruncateRunes(plainSnippet, 80)
+		}
 	}
 
 	editAssigneeID := resolvedID
-	if task.Source == domain.SourceDida {
+	if task.Source == domain.SourceDida || task.Source == domain.SourceDingTalkDida {
 		// Never forward a Yunxiao accountId into Dida365's assigneeUsername field.
 		editAssigneeID = ""
 	}
@@ -3764,9 +3869,12 @@ func (s *Scheduler) HandoffTaskWithoutSplit(ctx context.Context, taskID, assigne
 		if cur.HandedOffAt == nil {
 			cur.HandedOffAt = &nowHandoff
 		}
-		if cur.Status == domain.StatusInbox {
+		switch cur.Status {
+		case domain.StatusInbox, domain.StatusShelved, domain.StatusReview, domain.StatusPaused:
 			cur.Status = domain.StatusArchived
 			cur.ManuallyArchived = false
+			cur.ShelvedUntil = nil
+			cur.ShelvedFrom = ""
 			cur.Pinned = false
 			cur.Phase = "已转交给 " + resolvedName
 		}
@@ -5154,7 +5262,6 @@ func intelValidateSplitProposal(prop *domain.SubtaskSplitProposal, codeInspected
 	if prop == nil || len(prop.Items) == 0 {
 		return
 	}
-	prop.Warnings = nil
 	for i := range prop.Items {
 		prop.Items[i].Warning = ""
 	}
@@ -5347,6 +5454,9 @@ func intelBuildSplitPromptWithOptions(
 	hasVisualFiles bool,
 ) string {
 	inspectCode := len(codeRepos) > 0
+	if opts.AnalyzeOnly {
+		return intelBuildPreflightOnlyPrompt(task, cfg, yxCtx, opts, files, projectRules, codeMode, codeRepos, hasVisualFiles)
+	}
 	if mode != "requirement" {
 		var b strings.Builder
 		b.WriteString("请以客观、干脆、清晰的工作项表述，把下面的任务拆成 2~5 个可执行子任务，并标好先后顺序。直接写清楚做什么和怎么验，不要写聊天喊话、客套话或「拆分依据」「根据分析」这类套话。\n")
@@ -6747,11 +6857,12 @@ func intelClarificationQuestionsSimilar(a, b string) bool {
 }
 
 func intelReconcileClarificationFollowUp(clar *domain.SplitClarificationReport, opts domain.SplitProposalOptions) {
-	if clar == nil || !opts.ClarifyFollowUp || len(opts.Clarifications) == 0 {
+	if clar == nil || len(opts.Clarifications) == 0 {
 		return
 	}
-	// Preserve user-entered answers/synced flags on items that still remain, and automatically
-	// record previously open items that AI eliminated without explicitly listing in dismissedItems.
+	// Preserve user-entered answers/ignored/synced flags on items that still remain,
+	// retain previously answered or ignored items omitted by AI so confirmed decisions
+	// are never lost across rounds, and record auto-dismissed items during ClarifyFollowUp.
 	existingDismissed := make([]domain.SplitClarificationDismissed, 0, len(clar.DismissedItems))
 	existingDismissed = append(existingDismissed, clar.DismissedItems...)
 	for i := range clar.Items {
@@ -6773,7 +6884,7 @@ func intelReconcileClarificationFollowUp(clar *domain.SplitClarificationReport, 
 	}
 	for _, prev := range opts.Clarifications {
 		pq := strings.TrimSpace(prev.Question)
-		if pq == "" || prev.Ignored || prev.Resolved || strings.TrimSpace(prev.Answer) != "" {
+		if pq == "" {
 			continue
 		}
 		stillPresent := false
@@ -6784,6 +6895,18 @@ func intelReconcileClarificationFollowUp(clar *domain.SplitClarificationReport, 
 			}
 		}
 		if stillPresent {
+			continue
+		}
+		if prev.Ignored || prev.Resolved || strings.TrimSpace(prev.Answer) != "" {
+			// Retain confirmed/ignored items so subsequent AI split rounds keep user decisions & ignore state.
+			retained := prev
+			if strings.TrimSpace(retained.Answer) != "" {
+				retained.Resolved = true
+			}
+			clar.Items = append(clar.Items, retained)
+			continue
+		}
+		if !opts.ClarifyFollowUp {
 			continue
 		}
 		alreadyDismissed := false
@@ -6802,7 +6925,8 @@ func intelReconcileClarificationFollowUp(clar *domain.SplitClarificationReport, 
 		}
 	}
 	clar.DismissedItems = existingDismissed
-	if len(clar.Items) == 0 {
+	openCnt, _ := intelCountUnresolvedClarifications(clar)
+	if opts.ClarifyFollowUp && openCnt == 0 {
 		clar.Clarity = "clear"
 		if strings.TrimSpace(clar.Summary) == "" {
 			clar.Summary = "经追问复核，待澄清项已全部消除，需求清晰可直接拆解。"
@@ -7212,7 +7336,7 @@ func intelEnrichSplitProposalWithOptions(prop *domain.SubtaskSplitProposal, task
 				if intelSplitRoleOwnerWithCfg(it.Role, cfg) == "self" {
 					// Re-map self role to a non-self backend role when assigned to a colleague.
 					for _, cr := range cfg.EffectiveSplitRoles() {
-						if cr.OwnerScope == "other" && (cr.ID == "backend_other" || strings.Contains(cr.Label, "后端")) {
+						if cr.OwnerScope == "other" && roleAllowed(cr.ID) && (cr.ID == "backend_other" || strings.Contains(cr.Label, "后端")) {
 							it.Role = cr.ID
 							it.RoleLabel = cr.Label
 							break

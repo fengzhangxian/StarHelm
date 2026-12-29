@@ -663,14 +663,19 @@ func (m *splitJobManager) loadPersisted() {
 			changed = true
 			j.UpdatedAt = now
 			j.FinishedAt = &now
-			hasDraft := len(j.DraftItems) > 0 || (j.Proposal != nil && len(j.Proposal.Items) > 0)
+			hasDraft := len(j.DraftItems) > 0 || (j.Proposal != nil && (len(j.Proposal.Items) > 0 || j.Proposal.Clarification != nil))
 			if hasDraft {
 				if len(j.DraftItems) == 0 && j.Proposal != nil {
 					j.DraftItems = cloneSplitItems(j.Proposal.Items)
 				}
 				j.Status = domain.SplitJobReady
-				j.Stage = fmt.Sprintf("重启后已恢复上一轮方案（%d 条子任务）", len(j.DraftItems))
-				j.Notice = "上次拆单因应用重启中断，已保留上一轮可审阅方案"
+				if len(j.DraftItems) > 0 {
+					j.Stage = fmt.Sprintf("重启后已恢复上一轮方案（%d 条子任务）", len(j.DraftItems))
+					j.Notice = "上次拆单因应用重启中断，已保留上一轮可审阅方案"
+				} else {
+					j.Stage = "重启后已恢复上一轮需求预审"
+					j.Notice = "上次预审复核因应用重启中断，已保留上一轮预审结论"
+				}
 			} else {
 				j.Status = domain.SplitJobFailed
 				j.Stage = "因应用重启中断，可点击重试"
@@ -1631,6 +1636,8 @@ func (m *splitJobManager) runProposalWorker(runCtx context.Context, taskID strin
 			e.job.History = e.job.History[len(e.job.History)-10:]
 		}
 		e.job.Options.ExtraPrompt = ""
+		e.job.Options.FreshReset = false
+		e.job.Options.ClarifyFollowUp = false
 	}
 	e.job.Status = domain.SplitJobReady
 	if prop.Clarification != nil && prop.Clarification.DraftHeld {

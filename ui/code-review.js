@@ -29,7 +29,10 @@
     lastLoadedAt: 0,
     lastMutationAt: 0,
     pointerDownInPanel: false,
+    listScrollingUntil: 0,
+    listScrollFlushTimer: null,
     itemsVersion: 0,
+    itemsDigest: '',
     loadReqVersion: 0,
     syncing: false,
     submitting: false,
@@ -546,10 +549,23 @@
     C()?.updateCodeReviewStats?.(stats);
   }
 
+  function computeItemsDigest(items) {
+    const list = Array.isArray(items) ? items : [];
+    const parts = new Array(list.length);
+    for (let i = 0; i < list.length; i++) {
+      const it = list[i];
+      const fLen = Array.isArray(it?.findings) ? it.findings.length : 0;
+      const hLen = Array.isArray(it?.history) ? it.history.length : 0;
+      parts[i] = `${it?.id || ''}|${it?.status || ''}|${it?.verdict || ''}|${it?.stage || ''}|${it?.reviewRound || 0}|${it?.updatedAt || it?.mrUpdatedAt || ''}|${it?.headCommitSha || ''}|${fLen}|${hLen}|${it?.title || ''}|${it?.reviewerHostId || ''}|${it?.linkedWorkitemSerial || ''}`;
+    }
+    return parts.join('\n');
+  }
+
   function commitItemsFromMutation(items) {
-    S.itemsVersion++;
     S.lastMutationAt = Date.now();
     S.items = mergeItemsPreservingDrafts(items);
+    S.itemsDigest = computeItemsDigest(S.items);
+    S.itemsVersion++;
   }
 
   async function loadReviews(force = false) {
@@ -559,13 +575,21 @@
       return S.loadPromise || undefined;
     }
     const myLoadVersion = ++S.loadReqVersion;
-    const myVersion = ++S.itemsVersion;
+    const baseItemsVersion = S.itemsVersion;
+    const wasLoaded = S.loaded;
     S.loading = true;
     const p = (async () => {
       try {
         const res = await core.callBackend('listCodeReviews', {});
-        if (myVersion !== S.itemsVersion) return;
-        S.items = mergeItemsPreservingDrafts(res?.items);
+        if (baseItemsVersion !== S.itemsVersion) return;
+        const merged = mergeItemsPreservingDrafts(res?.items);
+        const nextDigest = computeItemsDigest(merged);
+        const itemsChanged = !wasLoaded || nextDigest !== S.itemsDigest;
+        S.items = merged;
+        if (itemsChanged) {
+          S.itemsDigest = nextDigest;
+          S.itemsVersion++;
+        }
         applyStats(res?.stats);
         S.loaded = true;
         S.lastLoadedAt = Date.now();
@@ -2066,7 +2090,7 @@
     ].map(([k, lbl]) => `<button type="button" class="cr-filter-chip${S.filter === k ? ' active' : ''}${counts[k] === 0 && k !== 'all' ? ' is-zero' : ''}" data-cr-filter="${k}">${lbl}${counts[k] > 0 ? ` <span>${counts[k]}</span>` : ''}</button>`).join('');
   }
 
-  function updateListDOM() {
+  function updateListDOM(preserveScroll = false) {
     const stage = document.getElementById('mainStage');
     if (!stage || !stage.querySelector('.cr-shell')) {
       rerenderIfActive(true);
@@ -2078,7 +2102,14 @@
     const filterRow = stage.querySelector('.cr-filter-row');
     if (filterRow) filterRow.innerHTML = renderFilterRowHTML(computeCounts());
     const listScroll = stage.querySelector('.cr-list-scroll');
-    if (listScroll) listScroll.innerHTML = renderListCardsHTML(list, sel);
+    if (listScroll) {
+      const prevScroll = preserveScroll ? listScroll.scrollTop : 0;
+      const nextHtml = renderListCardsHTML(list, sel);
+      if (listScroll.innerHTML !== nextHtml) {
+        listScroll.innerHTML = nextHtml;
+        if (preserveScroll && prevScroll > 0) listScroll.scrollTop = prevScroll;
+      }
+    }
     const cntEl = stage.querySelector('[data-cr-list-count]');
     if (cntEl) cntEl.textContent = `${list.length} 项`;
   }
@@ -2213,7 +2244,7 @@
   let activeSplit = null;
 
   function isEditingInsidePanel(stage) {
-    if (activeSplit || S.pointerDownInPanel || S.editingFindingId || S.inlineCommentDraft || S.addingFinding || S.rerunOpen || S.triggerOpen || S.pendingConfirm || S.linkEditOpenId || (S.selectedId && (S.summaryEditing[S.selectedId] || S.linkSavingIds[S.selectedId] || S.briefGeneratingIds[S.selectedId]))) {
+    if (activeSplit || S.pointerDownInPanel || (S.listScrollingUntil && Date.now() < S.listScrollingUntil) || S.editingFindingId || S.inlineCommentDraft || S.addingFinding || S.rerunOpen || S.triggerOpen || S.pendingConfirm || S.linkEditOpenId || (S.selectedId && (S.summaryEditing[S.selectedId] || S.linkSavingIds[S.selectedId] || S.briefGeneratingIds[S.selectedId]))) {
       return true;
     }
     const sel = window.getSelection?.();
@@ -2272,8 +2303,17 @@
     const concInnerHtml = `${(runCnt > 0 || remoteRunCnt > 0) ? '<span class="cr-spin-dot"></span>' : ''}${runCnt}/${maxConc}${qCnt > 0 ? ` · 排队 ${qCnt}` : ''}${remoteRunCnt > 0 ? ` · 远端 ${remoteRunCnt}` : ''}`;
 
     // Skip redundant full DOM rebuilds triggered by unrelated background task `state:changed` events.
-    const panelSig = `${S.itemsVersion}|${S.loaded ? 1 : 0}|${S.loading ? 1 : 0}|${S.syncing ? 1 : 0}|${S.selectedId}|${S.filter}|${S.repoFilter}|${S.search}|${S.hideClosed ? 1 : 0}|${S.activeTab}|${S.triggerOpen ? 1 : 0}|${S.rerunOpen ? 1 : 0}|${S.editingFindingId}|${S.addingFinding ? 1 : 0}|${runCnt}|${qCnt}|${remoteRunCnt}|${maxConc}`;
+    const panelSig = `${S.itemsVersion}|${S.loaded ? 1 : 0}|${(!S.loaded && S.loading) ? 1 : 0}|${S.syncing ? 1 : 0}|${S.selectedId}|${S.filter}|${S.repoFilter}|${S.search}|${S.hideClosed ? 1 : 0}|${S.activeTab}|${S.triggerOpen ? 1 : 0}|${S.rerunOpen ? 1 : 0}|${S.editingFindingId}|${S.addingFinding ? 1 : 0}|${runCnt}|${qCnt}|${remoteRunCnt}|${maxConc}`;
     if (!forceFull && stage.querySelector('.cr-shell') && S.lastPanelSig === panelSig) {
+      const syncEl = stage.querySelector('.cr-list-sync-l');
+      if (syncEl) {
+        const nextBadge = stats.rateLimited
+          ? `<span class="cr-pill is-warn">限流退避中</span>`
+          : (stats.lastError
+            ? `<span class="cr-pill is-err" title="${esc(stats.lastError)}">⚠ 同步异常</span>`
+            : (stats.lastPollAt ? `<span class="cr-sync-ts">同步于 ${esc(relTime(stats.lastPollAt))}</span>` : '<span class="cr-sync-ts">自动同步已就绪</span>'));
+        if (syncEl.innerHTML !== nextBadge) syncEl.innerHTML = nextBadge;
+      }
       ensureElapsedTimer();
       return;
     }
@@ -3658,6 +3698,22 @@
         setTimeout(() => flushPendingRefreshIfIdle(), 0);
       }
     };
+    const markListScrolling = () => {
+      S.listScrollingUntil = Date.now() + 420;
+      clearTimeout(S.listScrollFlushTimer);
+      S.listScrollFlushTimer = setTimeout(() => {
+        S.listScrollFlushTimer = null;
+        if (S.pendingRefresh) flushPendingRefreshIfIdle();
+      }, 450);
+    };
+    document.addEventListener('scroll', e => {
+      if (!isPanelActive()) return;
+      if (e.target?.classList?.contains?.('cr-list-scroll')) markListScrolling();
+    }, { capture: true, passive: true });
+    document.addEventListener('wheel', e => {
+      if (!isPanelActive()) return;
+      if (e.target?.closest?.('.cr-list-scroll')) markListScrolling();
+    }, { passive: true });
     document.addEventListener('pointerdown', e => {
       if (!isPanelActive() || e.button !== 0) return;
       if (e.target?.closest?.('.cr-shell')) {

@@ -2033,6 +2033,7 @@ func pruneYXCacheMap[V any](m map[string]V, fetchedAt func(V) time.Time, ttl tim
 }
 
 type YunxiaoAdapter struct {
+	openAPIBaseURL    string
 	memberMu          sync.Mutex
 	memberCache       map[string]yxMemberCacheEntry
 	memberFetchMu     [32]sync.Mutex
@@ -2834,7 +2835,14 @@ func (y *YunxiaoAdapter) FetchSplitContext(ctx context.Context, cfg domain.AppSe
 	out.CanCreate = true
 
 	// Lazily discover parent's workitemTypeId & sprintId in parallel with metadata/members/types!
-	parentWtID := strings.TrimSpace(parent.SourceWorkItemTypeID)
+	// Only inherit parent workitemType/sprint/SUB relation when targeting the parent's own Yunxiao project.
+	sameYunxiaoParentProject := parent.Source == domain.SourceYunxiao &&
+		strings.TrimSpace(parent.ExternalID) != "" &&
+		(strings.TrimSpace(parent.SourceProjectID) == "" || spaceID == strings.TrimSpace(parent.SourceProjectID))
+	parentWtID := ""
+	if sameYunxiaoParentProject {
+		parentWtID = strings.TrimSpace(parent.SourceWorkItemTypeID)
+	}
 	parentSprintID := ""
 	discoveredWtID := ""
 
@@ -2844,14 +2852,19 @@ func (y *YunxiaoAdapter) FetchSplitContext(ctx context.Context, cfg domain.AppSe
 	var sprints []domain.YunxiaoSprintOption
 	var versions []domain.YunxiaoVersionOption
 
-	typeCacheKey := credScope + "\x00" + orgID + ":" + spaceID + ":" + parentWtID
+	typeCacheSuffix := parentWtID
+	if !sameYunxiaoParentProject {
+		typeCacheSuffix = "non_yx"
+	}
+	typeCacheKey := credScope + "\x00" + orgID + ":" + spaceID + ":" + typeCacheSuffix
 	var cachedTypes yxSplitTypeCacheEntry
 	hasCachedTypes := false
 	metaCacheKey := credScope + "\x00" + orgID + ":" + spaceID
 	var cachedMeta yxSplitMetaCacheEntry
 	hasCachedMeta := false
 	y.memberMu.Lock()
-	if y.splitTypeCache != nil {
+	// For Yunxiao parents whose workitemTypeId hasn't been discovered yet, skip splitTypeCache so SUB types are discovered cleanly.
+	if y.splitTypeCache != nil && (!sameYunxiaoParentProject || parentWtID != "") {
 		if ce, ok := y.splitTypeCache[typeCacheKey]; ok && time.Since(ce.fetchedAt) < 15*time.Minute && len(ce.types) > 0 {
 			cachedTypes = ce
 			hasCachedTypes = true
@@ -2865,7 +2878,7 @@ func (y *YunxiaoAdapter) FetchSplitContext(ctx context.Context, cfg domain.AppSe
 	}
 	y.memberMu.Unlock()
 
-	if parent.Source == domain.SourceYunxiao && strings.TrimSpace(parent.ExternalID) != "" {
+	if sameYunxiaoParentProject {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -2932,7 +2945,8 @@ func (y *YunxiaoAdapter) FetchSplitContext(ctx context.Context, cfg domain.AppSe
 				Role: "我",
 			})
 		}
-		if parent.SourceAssignee != "" || parent.SourceAssigneeID != "" {
+		if sameYunxiaoParentProject && (parent.SourceAssignee != "" || parent.SourceAssigneeID != "") &&
+			(strings.TrimSpace(parent.SourceAssigneeID) == "" || IsLikelyYunxiaoAccountID(parent.SourceAssigneeID)) {
 			all = append(all, domain.TaskMemberOption{
 				ID:   fallbackStr(parent.SourceAssigneeID, parent.SourceAssignee),
 				Name: fallbackStr(parent.SourceAssignee, parent.SourceAssigneeID),
@@ -4387,10 +4401,14 @@ func (y *YunxiaoAdapter) RefreshSplitChildrenStatuses(ctx context.Context, cfg d
 				return
 			}
 			wi := objs[0]
+			statusStr := extractObjectName(wi["status"], wi["statusName"])
+			if strings.EqualFold(strings.TrimSpace(strAny(wi["logicalStatus"])), "DELETED") {
+				statusStr = "已删除"
+			}
 			upd := SplitChildStatusUpdate{
 				YunxiaoID:    id,
 				SerialNumber: fallbackStr(strAny(wi["serialNumber"]), strAny(wi["identifier"])),
-				Status:       extractObjectName(wi["status"], wi["statusName"]),
+				Status:       statusStr,
 				AssigneeID:   extractObjectID(wi["assignedTo"], wi["assignee"]),
 				AssigneeName: extractObjectName(wi["assignedTo"], wi["assignee"]),
 				SprintID:     extractObjectID(wi["sprint"]),
@@ -5082,7 +5100,11 @@ func (y *YunxiaoAdapter) FetchComments(ctx context.Context, cfg domain.AppSettin
 
 // AddComment posts a Markdown comment directly to a Yunxiao work item.
 func (y *YunxiaoAdapter) AddComment(ctx context.Context, cfg domain.AppSettings, task domain.Task, content string) (domain.TaskComment, error) {
-	if task.SourceOrgID == "" || task.ExternalID == "" {
+	orgID := fallbackStr(strings.TrimSpace(task.SourceOrgID), strings.TrimSpace(cfg.YunxiaoOrgID))
+	if orgID == "" {
+		orgID = strings.TrimSpace(y.ResolveOrgID(ctx, cfg))
+	}
+	if orgID == "" || strings.TrimSpace(task.ExternalID) == "" {
 		return domain.TaskComment{}, errors.New("缺少云效 organizationId 或 workItemId")
 	}
 	ep := resolveYunxiaoEndpoint(cfg)
@@ -5090,7 +5112,7 @@ func (y *YunxiaoAdapter) AddComment(ctx context.Context, cfg domain.AppSettings,
 	curID, curName := y.currentUser(ctx, cfg)
 	clean := strings.TrimSpace(content)
 	raw, err := client.CallTool(ctx, "yunxiao__create_work_item_comment", map[string]any{
-		"organizationId": task.SourceOrgID,
+		"organizationId": orgID,
 		"workItemId":     task.ExternalID,
 		"formatType":     "MARKDOWN",
 		"content":        clean,
@@ -5430,23 +5452,111 @@ func isLocalhostEndpoint(ep string) bool {
 		strings.HasPrefix(low, "http://[::1]")
 }
 
+func (y *YunxiaoAdapter) resolveYunxiaoOpenAPIBaseURL() string {
+	if y != nil && strings.TrimSpace(y.openAPIBaseURL) != "" {
+		return strings.TrimRight(strings.TrimSpace(y.openAPIBaseURL), "/")
+	}
+	return "https://openapi-rdc.aliyuncs.com"
+}
+
+func (y *YunxiaoAdapter) canUseYunxiaoOpenAPI(cfg domain.AppSettings) (string, bool) {
+	if y != nil && strings.TrimSpace(y.openAPIBaseURL) != "" {
+		tok := resolveYunxiaoOpenAPIToken(cfg)
+		if tok == "" {
+			tok = "test-token"
+		}
+		return tok, true
+	}
+	ep := strings.TrimSpace(resolveYunxiaoEndpoint(cfg))
+	if ep != "" && !isOfficialYunxiaoEndpoint(ep) && !strings.Contains(strings.ToLower(ep), "aliyuncs.com") {
+		if !isLocalhostEndpoint(ep) || strings.TrimSpace(cfg.YunxiaoToken) == "" {
+			return "", false
+		}
+	}
+	tok := resolveYunxiaoOpenAPIToken(cfg)
+	if tok == "" {
+		return "", false
+	}
+	return tok, true
+}
+
+// fetchYunxiaoProjectMembersOpenAPI queries Yunxiao's official OpenAPI project member list
+// (/oapi/v1/projex/organizations/{orgId}/projects/{projectId}/members), returning deduplicated
+// project members (a user may hold multiple project roles and appear multiple times in raw output).
+func (y *YunxiaoAdapter) fetchYunxiaoProjectMembersOpenAPI(ctx context.Context, cfg domain.AppSettings, orgID, projectID string) []domain.TaskMemberOption {
+	if strings.TrimSpace(orgID) == "" || strings.TrimSpace(projectID) == "" {
+		return nil
+	}
+	tok, ok := y.canUseYunxiaoOpenAPI(cfg)
+	if !ok {
+		return nil
+	}
+	apiURL := fmt.Sprintf("%s/oapi/v1/projex/organizations/%s/projects/%s/members",
+		y.resolveYunxiaoOpenAPIBaseURL(),
+		url.PathEscape(strings.TrimSpace(orgID)),
+		url.PathEscape(strings.TrimSpace(projectID)),
+	)
+	reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, apiURL, nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("x-yunxiao-token", tok)
+	req.Header.Set("Accept", "application/json")
+	httpCli := &http.Client{Timeout: 8 * time.Second, Transport: sharedMCPTransport}
+	resp, err := httpCli.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil
+	}
+	body, rErr := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if rErr != nil || len(body) == 0 {
+		return nil
+	}
+	var out []domain.TaskMemberOption
+	seen := map[string]struct{}{}
+	for _, m := range decodeJSONObjects(string(body), "members", "items", "data", "result") {
+		name := strings.TrimSpace(strAny(m["userName"], m["name"], m["displayName"], m["nickName"], m["username"]))
+		id := strings.TrimSpace(strAny(m["userId"], m["id"], m["identifier"]))
+		if name == "" || !IsLikelyYunxiaoAccountID(id) {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, domain.TaskMemberOption{
+			ID:       id,
+			Name:     name,
+			Username: strings.TrimSpace(strAny(m["username"], m["nickName"])),
+			Role:     "本项目成员",
+		})
+	}
+	return out
+}
+
 // fetchYunxiaoOrgMembersOpenAPI queries Yunxiao's official OpenAPI organization member list (paginated across
 // all pages, since Yunxiao OpenAPI caps perPage at 100) using cfg.YunxiaoToken or env YUNXIAO_ACCESS_TOKEN,
 // capturing every organization member including brand-new teammates who have not touched a work item yet.
 func (y *YunxiaoAdapter) fetchYunxiaoOrgMembersOpenAPI(ctx context.Context, cfg domain.AppSettings, orgID string) []domain.TaskMemberOption {
-	tok := resolveYunxiaoOpenAPIToken(cfg)
-	if tok == "" || strings.TrimSpace(orgID) == "" {
+	if strings.TrimSpace(orgID) == "" {
 		return nil
 	}
-	ep := strings.TrimSpace(resolveYunxiaoEndpoint(cfg))
-	if ep != "" && !isOfficialYunxiaoEndpoint(ep) && !strings.Contains(strings.ToLower(ep), "aliyuncs.com") && !isLocalhostEndpoint(ep) {
+	tok, ok := y.canUseYunxiaoOpenAPI(cfg)
+	if !ok {
 		return nil
 	}
+	baseURL := y.resolveYunxiaoOpenAPIBaseURL()
 	httpCli := &http.Client{Timeout: 8 * time.Second, Transport: sharedMCPTransport}
 	var out []domain.TaskMemberOption
 	const pageSize = 100
 	for page := 1; page <= 10; page++ {
-		apiURL := fmt.Sprintf("https://openapi-rdc.aliyuncs.com/oapi/v1/platform/organizations/%s/members?perPage=%d&page=%d", url.PathEscape(strings.TrimSpace(orgID)), pageSize, page)
+		apiURL := fmt.Sprintf("%s/oapi/v1/platform/organizations/%s/members?perPage=%d&page=%d", baseURL, url.PathEscape(strings.TrimSpace(orgID)), pageSize, page)
 		reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, apiURL, nil)
 		if err != nil {
@@ -5532,6 +5642,7 @@ func (y *YunxiaoAdapter) fetchProjectMembers(ctx context.Context, cfg domain.App
 
 	var (
 		wg          sync.WaitGroup
+		projMembers []domain.TaskMemberOption
 		orgMembers  []domain.TaskMemberOption
 		byCreate    []domain.TaskMemberOption
 		byModified  []domain.TaskMemberOption
@@ -5559,7 +5670,11 @@ func (y *YunxiaoAdapter) fetchProjectMembers(ctx context.Context, cfg domain.App
 		return out
 	}
 
-	wg.Add(3)
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		projMembers = y.fetchYunxiaoProjectMembersOpenAPI(ctx, cfg, orgID, projectID)
+	}()
 	go func() {
 		defer wg.Done()
 		orgMembers = y.fetchYunxiaoOrgMembersOpenAPI(ctx, cfg, orgID)
@@ -5574,8 +5689,15 @@ func (y *YunxiaoAdapter) fetchProjectMembers(ctx context.Context, cfg domain.App
 	}()
 	wg.Wait()
 
-	merged := MergeMemberOptions(byCreate, byModified, orgMembers, prevCached)
-	sort.Slice(merged, func(i, j int) bool { return merged[i].Name < merged[j].Name })
+	merged := MergeMemberOptions(projMembers, byCreate, byModified, orgMembers, prevCached)
+	sort.Slice(merged, func(i, j int) bool {
+		iOrg := merged[i].Role == "组织成员"
+		jOrg := merged[j].Role == "组织成员"
+		if iOrg != jOrg {
+			return !iOrg
+		}
+		return merged[i].Name < merged[j].Name
+	})
 	if len(merged) > 0 {
 		now := time.Now()
 		y.memberMu.Lock()
@@ -5654,14 +5776,14 @@ func MergeMemberOptions(lists ...[]domain.TaskMemberOption) []domain.TaskMemberO
 				if out[idx].Username == "" && m.Username != "" {
 					out[idx].Username = m.Username
 				}
-				if out[idx].Role == "" && m.Role != "" {
+				if (out[idx].Role == "" || (out[idx].Role == "组织成员" && m.Role != "组织成员")) && m.Role != "" {
 					out[idx].Role = m.Role
 				}
 				continue
 			}
 			if id != name {
 				if idx, ok := byID[id]; ok {
-					if out[idx].Role == "" && m.Role != "" {
+					if (out[idx].Role == "" || (out[idx].Role == "组织成员" && m.Role != "组织成员")) && m.Role != "" {
 						out[idx].Role = m.Role
 					}
 					continue

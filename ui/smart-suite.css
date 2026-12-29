@@ -510,10 +510,14 @@ body.has-open-modal .activity-pop {
   margin: 4px 0;
 }
 
-.sm-act-msg.md-prose .md-body ul,
+.sm-act-msg.md-prose .md-body ul {
+  margin: 4px 0 6px;
+  padding-left: 20px;
+}
+
 .sm-act-msg.md-prose .md-body ol {
   margin: 4px 0 6px;
-  padding-left: 18px;
+  padding-left: 26px;
 }
 
 .sm-act-msg.md-prose .md-body li {
@@ -1422,7 +1426,7 @@ body.has-open-modal .activity-pop {
 
 .sm-split-members-mgr-list.is-modal-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(360px, 100%), 1fr));
   gap: 10px;
   max-height: none;
   overflow: visible;
@@ -1471,13 +1475,15 @@ body.has-open-modal .activity-pop {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  flex-shrink: 0;
+  min-width: 0;
+  flex: 1 1 auto;
 }
 
 .sm-split-member-name-inp {
-  width: 110px;
+  min-width: 96px;
+  max-width: 180px;
   flex-shrink: 0;
-  height: 26px !important;
+  height: 28px !important;
   font-size: 13px !important;
   font-weight: 600;
   padding: 0 7px !important;
@@ -1576,11 +1582,11 @@ body.has-open-modal .activity-pop {
 
 .sm-split-member-resp-ta {
   width: 100%;
-  min-height: 40px;
-  max-height: 120px;
-  font-size: 12px !important;
-  line-height: 1.44;
-  padding: 5px 8px !important;
+  min-height: 76px;
+  max-height: 260px;
+  font-size: 12.2px !important;
+  line-height: 1.52;
+  padding: 7px 10px !important;
   resize: vertical;
   white-space: pre-wrap;
 }
@@ -4986,7 +4992,8 @@ body.has-open-modal .activity-pop {
 .sm-md-compact .md-body > :first-child { margin-top: 0; }
 .sm-md-compact .md-body > :last-child { margin-bottom: 0; }
 .sm-md-compact .md-body p { margin: 2px 0; color: inherit; line-height: inherit; }
-.sm-md-compact .md-body ul, .sm-md-compact .md-body ol { margin: 3px 0; padding-left: 18px; }
+.sm-md-compact .md-body ul { margin: 3px 0; padding-left: 20px; }
+.sm-md-compact .md-body ol { margin: 3px 0; padding-left: 26px; }
 .sm-md-compact code { font-size: 0.92em; }
 
 /* Collab contributor pill */

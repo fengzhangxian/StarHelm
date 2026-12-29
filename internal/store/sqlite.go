@@ -3568,6 +3568,26 @@ VALUES(?, ?, ?, ?, ?, ?)
 	return s.commitTx(tx)
 }
 
+// DeleteWritebackKey removes a single idempotency key from writeback_ledger (used when removing a split child so re-splitting is allowed).
+func (s *Store) DeleteWritebackKey(ctx context.Context, taskID, key string) error {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer s.rollbackTx(tx)
+	if _, err := tx.ExecContext(ctx, `DELETE FROM writeback_ledger WHERE idempotency_key = ?`, key); err != nil {
+		return err
+	}
+	if err := s.recordWritebackDeleteOpsTx(ctx, tx, strings.TrimSpace(taskID), []string{key}); err != nil {
+		return err
+	}
+	return s.commitTx(tx)
+}
+
 // DeleteWritebackKeysForTask clears recorded writeback idempotency keys for a task (used when resetting to inbox or reopening).
 func (s *Store) DeleteWritebackKeysForTask(ctx context.Context, taskID string) error {
 	if taskID == "" {

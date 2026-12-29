@@ -185,9 +185,18 @@ export interface SplitClarificationItem {
   impact?: string;
   defaultAssumption?: string;
   suggestedOwner?: string;
+  evidence?: string;
+  confidence?: 'high' | 'medium' | 'low' | string;
   resolved?: boolean;
+  ignored?: boolean;
   answer?: string;
   syncedTo?: string[];
+}
+
+export interface SplitClarificationDismissed {
+  id?: string;
+  question: string;
+  reason?: string;
 }
 
 export interface SplitClarificationReport {
@@ -195,9 +204,11 @@ export interface SplitClarificationReport {
   summary?: string;
   policyApplied?: string;
   draftHeld?: boolean;
+  reviewRound?: number;
   items?: SplitClarificationItem[];
+  dismissedItems?: SplitClarificationDismissed[];
   lastSyncedAt?: string;
-  lastSyncedTo?: string;
+  lastSyncedTo?: string[] | string;
 }
 
 export interface MobileBootstrapData {

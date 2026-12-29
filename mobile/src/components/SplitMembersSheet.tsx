@@ -220,11 +220,14 @@ export const SplitMembersSheet = React.memo(function SplitMembersSheet({
             style={[styles.searchInput, { color: theme.text1 }]}
             value={search}
             onChangeText={setSearch}
-            placeholder={
-              projectMembers.length > 0
-                ? `搜索 ${projectMembers.length} 位成员添加或筛选…`
-                : '搜索或添加成员…'
-            }
+            placeholder={(() => {
+              if (!projectMembers.length) return '搜索或添加成员…';
+              const projCnt = projectMembers.filter(m => m?.role !== '组织成员').length;
+              const orgCnt = projectMembers.length - projCnt;
+              return orgCnt > 0
+                ? `搜索本项目 ${projCnt} 人（含组织共 ${projectMembers.length} 人）…`
+                : `搜索 ${projectMembers.length} 位成员添加或筛选…`;
+            })()}
             placeholderTextColor={theme.text3}
           />
           {search.length > 0 && (
