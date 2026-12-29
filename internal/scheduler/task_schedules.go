@@ -89,7 +89,14 @@ func (s *Scheduler) shelveTaskUntil(ctx context.Context, taskID string, wakeAt *
 	)
 	s.mu.Lock()
 	liveScr := s.liveScreens[taskID]
+	if liveScr == "" {
+		liveScr = s.livePickerScreens[taskID]
+	}
+	ptyHandle := s.livePTYs[taskID]
 	s.mu.Unlock()
+	if liveScr == "" && ptyHandle != nil {
+		liveScr = ptyHandle.PlainScreen()
+	}
 
 	updated, err := s.store.UpdateTask(ctx, taskID, func(cur *domain.Task) (bool, error) {
 		if cur.Status == domain.StatusShelved {

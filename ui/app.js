@@ -4937,7 +4937,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             nt._liveDockForMainHash = pt._liveDockForMainHash;
           }
         }
-        if (Array.isArray(pt._rawScreenLines)) {
+        if (Array.isArray(pt._rawScreenLines) && !(nt.liveScreen && pt._rawScreenLines.length === 0 && !pt._liveScreenDirty)) {
           nt._rawScreenLines = pt._rawScreenLines;
           nt._incParseCache = pt._incParseCache;
           nt._screenSeq = pt._screenSeq || 0;
@@ -13153,9 +13153,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   function renderNativeTerminalPartsForTask(t, isRunning, maxLines, prevMainSig, skipBodyHtml, hideInterceptedQuestion) {
     const hideQ = Boolean(hideInterceptedQuestion);
     // Focus terminal O(tail) incremental fast path when backed by _rawScreenLines!
-    if (t && !maxLines && !Array.isArray(t._rawScreenLines) && typeof t.liveScreen === 'string') {
+    if (t && !maxLines && typeof t.liveScreen === 'string' && (!Array.isArray(t._rawScreenLines) || (!t._liveScreenDirty && t._rawScreenLines.length === 0 && t.liveScreen.length > 0))) {
       t._rawScreenLines = t.liveScreen ? t.liveScreen.split('\n') : [];
       t._liveScreenDirty = false;
+      delete t._incParseCache;
+      delete t._deltaKeepFrom;
     }
     if (t && !maxLines && Array.isArray(t._rawScreenLines)) {
       const rawLines = t._rawScreenLines;
@@ -13462,8 +13464,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const isRunning = t.st === 'running';
     const hideInterceptedQuestion = Boolean(t.activeCheckpoint);
     const fullText = getTaskLiveScreenText(t);
-    if (!Array.isArray(t._rawScreenLines)) {
+    if (!Array.isArray(t._rawScreenLines) || (!t._liveScreenDirty && t._rawScreenLines.length === 0 && fullText.length > 0)) {
       t._rawScreenLines = fullText ? fullText.split('\n') : [];
+      delete t._incParseCache;
+      delete t._deltaKeepFrom;
     }
     const parts = applyLiveDockOverride(t, renderNativeTerminalPartsForTask(t, isRunning, 0, '', false, hideInterceptedQuestion));
     if (!ui._lastTermRenderedLines) ui._lastTermRenderedLines = Object.create(null);
@@ -13511,7 +13515,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       ? parts.bodyHtml
       : (parts.lines.length
         ? renderTermTurnBlocksHTML(parts.lines, isRunning, { hideInterceptedQuestion })
-        : `<div class="term-empty">${isRunning ? '正在连接终端画面…<span class="blink-cur"></span>' : (t.st === 'archived' && ui.taskDetailLoading?.has(t.id) ? '正在加载归档终端记录…' : '暂无终端屏幕输出')}</div>`);
+        : `<div class="term-empty">${isRunning ? '正在连接终端画面…<span class="blink-cur"></span>' : (t.st === 'archived' && ui.taskDetailLoading?.has(t.id) ? '正在加载归档终端记录…' : ((ui.taskDetailLoading?.has(t.id) || ui._screenHydrateInFlight?.has(t.id)) ? '正在加载终端记录…' : '暂无终端屏幕输出'))}</div>`);
     return `
       <div class="term-shell${ui.termExpanded ? ' is-expanded' : ''}${ui.termCompactMode ? ' is-compact-term' : ''}" id="termShell" data-term-task="${esc(t.id)}"${canInteract ? ` data-drop-scope="term:${esc(t.id)}"` : ''}>
         <div class="term-hd">
@@ -14689,8 +14693,15 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if ((!Array.isArray(target.attachments) || target.attachments.length === 0) && Array.isArray(cached.attachments)) {
       target.attachments = cached.attachments;
     }
+    const prevLiveScreen = target.liveScreen;
     for (const k of HYDRATED_TASK_STRING_FIELDS) {
       if (!target[k] && cached[k]) target[k] = cached[k];
+    }
+    if (target.liveScreen && target.liveScreen !== prevLiveScreen) {
+      delete target._rawScreenLines;
+      delete target._incParseCache;
+      delete target._deltaKeepFrom;
+      target._liveScreenDirty = false;
     }
     for (const k of HYDRATED_TASK_ARRAY_FIELDS) {
       if ((HYDRATED_ALWAYS_MERGE_ARRAYS.has(k) || !Array.isArray(target[k]) || target[k].length === 0) && Array.isArray(cached[k]) && cached[k].length > 0) {
@@ -18237,7 +18248,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     // Auto-hydrate empty terminal output on focus (works even for legacy tasks with empty ownerHostId).
     const needScreenHydrate = !hasTaskLiveScreen(t)
-      && (t.st === 'review' || t.st === 'running' || t.st === 'needs_me' || t.st === 'paused' || t.st === 'done' || t.st === 'failed');
+      && (t.st === 'review' || t.st === 'running' || t.st === 'needs_me' || t.st === 'paused' || t.st === 'shelved' || t.st === 'done' || t.st === 'failed');
     if (needScreenHydrate) {
       if (!ui._screenHydrateAt) ui._screenHydrateAt = Object.create(null);
       if (!ui._screenHydrateInFlight) ui._screenHydrateInFlight = new Set();

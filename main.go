@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"embed"
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
@@ -31,6 +32,8 @@ import (
 
 //go:embed ui
 var embeddedUI embed.FS
+
+const mainWindowBoundsKVKey = "main_window_bounds_v1"
 
 func main() {
 	isMCP := false
@@ -413,6 +416,10 @@ func run(args []string) error {
 			cancel()
 		})
 	}
+	var mainBounds desktop.MainWindowBounds
+	if raw, kvErr := st.GetKV(ctx, mainWindowBoundsKVKey); kvErr == nil && strings.TrimSpace(raw) != "" {
+		_ = json.Unmarshal([]byte(raw), &mainBounds)
+	}
 	wCfg := domain.NormalizeDesktopWidgetConfig(cfg.DesktopWidget)
 	runErr := ctrl.Run(uiFS, desktop.Options{
 		StartSilent:        startSilent,
@@ -422,6 +429,19 @@ func run(args []string) error {
 		BlurStrength:       cfg.BlurStrength,
 		ColorMode:          cfg.ColorMode,
 		QuickCaptureHotkey: cfg.QuickCaptureHotkey,
+		MainBounds:         mainBounds,
+		OnMainBounds: func(b desktop.MainWindowBounds) {
+			if !b.HasBounds {
+				return
+			}
+			raw, mErr := json.Marshal(b)
+			if mErr != nil {
+				return
+			}
+			wCtx, wCancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+			defer wCancel()
+			_ = st.SetKV(wCtx, mainWindowBoundsKVKey, string(raw))
+		},
 		Widget: desktop.WidgetOptions{
 			Enabled:         wCfg.Enabled,
 			PinMode:         wCfg.PinMode,

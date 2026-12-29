@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/egoist/mygo"
 )
 
 func TestAppIconAndFrontendURLAllowlist(t *testing.T) {
@@ -292,4 +294,110 @@ func TestAcquireSingleInstanceWaitOnlyNeverWakesOrTerminates(t *testing.T) {
 
 func TestIsDesktopUIPIBlockedFastNoPanic(t *testing.T) {
 	_ = IsDesktopUIPIBlocked()
+}
+
+func TestClampMainWindowBoundsAgainstDisplays(t *testing.T) {
+	primary := mygo.Display{
+		Bounds:   mygo.Rectangle{X: 0, Y: 0, Width: 1920, Height: 1080},
+		WorkArea: mygo.Rectangle{X: 0, Y: 0, Width: 1920, Height: 1040},
+	}
+	secondary := mygo.Display{
+		Bounds:   mygo.Rectangle{X: 1920, Y: 0, Width: 2560, Height: 1440},
+		WorkArea: mygo.Rectangle{X: 1920, Y: 0, Width: 2560, Height: 1400},
+	}
+	displays := []mygo.Display{primary, secondary}
+
+	// 1) No saved bounds -> returns ok=false with defaults.
+	if _, _, w, h, ok := clampMainWindowBoundsAgainstDisplays(MainWindowBounds{}, primary, displays); ok || w != defaultMainWidth || h != defaultMainHeight {
+		t.Fatalf("expected default fallback when HasBounds=false, got w=%d h=%d ok=%v", w, h, ok)
+	}
+
+	// 2) Exact top-left (0, 0) must be preserved verbatim (no accidental recentering).
+	x, y, w, h, ok := clampMainWindowBoundsAgainstDisplays(MainWindowBounds{
+		X: 0, Y: 0, Width: 1200, Height: 800, HasBounds: true,
+	}, primary, displays)
+	if !ok || x != 0 || y != 0 || w != 1200 || h != 800 {
+		t.Fatalf("expected exact (0,0,1200,800), got (%d,%d,%d,%d) ok=%v", x, y, w, h, ok)
+	}
+
+	// 3) Secondary monitor placement must be preserved when monitor is connected.
+	x, y, w, h, ok = clampMainWindowBoundsAgainstDisplays(MainWindowBounds{
+		X: 2100, Y: 120, Width: 1600, Height: 950, HasBounds: true,
+	}, primary, displays)
+	if !ok || x != 2100 || y != 120 || w != 1600 || h != 950 {
+		t.Fatalf("expected secondary display bounds preserved, got (%d,%d,%d,%d) ok=%v", x, y, w, h, ok)
+	}
+
+	// 4) Unplugged secondary monitor -> safely relocated centered onto primary work area, capped to fit.
+	x, y, w, h, ok = clampMainWindowBoundsAgainstDisplays(MainWindowBounds{
+		X: 2100, Y: 120, Width: 2200, Height: 1200, HasBounds: true,
+	}, primary, []mygo.Display{primary})
+	if !ok || x != 0 || y != 0 || w != 1920 || h != 1040 {
+		t.Fatalf("expected unplugged display clamped to primary (0,0,1920,1040), got (%d,%d,%d,%d) ok=%v", x, y, w, h, ok)
+	}
+
+	// 5) Windows minimized sentinel (-32000, -32000) -> safely relocated centered onto primary display.
+	x, y, w, h, ok = clampMainWindowBoundsAgainstDisplays(MainWindowBounds{
+		X: -32000, Y: -32000, Width: 1400, Height: 840, HasBounds: true,
+	}, primary, displays)
+	if !ok || x != 260 || y != 100 || w != 1400 || h != 840 {
+		t.Fatalf("expected sentinel coords centered on primary (260,100,1400,840), got (%d,%d,%d,%d) ok=%v", x, y, w, h, ok)
+	}
+
+	// 6) Undersized saved bounds are clamped up to minMainWidth x minMainHeight.
+	x, y, w, h, ok = clampMainWindowBoundsAgainstDisplays(MainWindowBounds{
+		X: 100, Y: 80, Width: 400, Height: 300, HasBounds: true,
+	}, primary, displays)
+	if !ok || w != minMainWidth || h != minMainHeight || x != 100 || y != 80 {
+		t.Fatalf("expected min dimensions enforced, got (%d,%d,%d,%d) ok=%v", x, y, w, h, ok)
+	}
+}
+
+func TestUpdateMainBoundsFromStatePreservesNormalRectAcrossMaximizeAndMinimize(t *testing.T) {
+	normal := MainWindowBounds{X: 140, Y: 90, Width: 1420, Height: 880, HasBounds: true}
+
+	// Maximizing keeps the last normal X/Y/Width/Height intact and sets Maximized=true.
+	maxed, ok := updateMainBoundsFromState(normal, mygo.Rectangle{X: 0, Y: 0, Width: 1920, Height: 1040}, true, false)
+	if !ok || !maxed.Maximized || maxed.X != 140 || maxed.Y != 90 || maxed.Width != 1420 || maxed.Height != 880 {
+		t.Fatalf("maximize should preserve normal rect, got %+v ok=%v", maxed, ok)
+	}
+
+	// Minimizing while maximized keeps BOTH Maximized=true and the normal rect intact.
+	minimized, ok := updateMainBoundsFromState(maxed, mygo.Rectangle{X: -32000, Y: -32000, Width: 160, Height: 28}, false, true)
+	if !ok || minimized != maxed {
+		t.Fatalf("minimize must not clobber bounds or maximized flag, got %+v want %+v", minimized, maxed)
+	}
+
+	// Unmaximizing clears Maximized and adopts the restored normal rect.
+	restored, ok := updateMainBoundsFromState(maxed, mygo.Rectangle{X: 200, Y: 110, Width: 1300, Height: 820}, false, false)
+	if !ok || restored.Maximized || restored.X != 200 || restored.Y != 110 || restored.Width != 1300 || restored.Height != 820 {
+		t.Fatalf("unmaximize should adopt restored normal rect, got %+v ok=%v", restored, ok)
+	}
+}
+
+func TestFlushMainWindowGeometryGuardsSilentStartAndFlushesCachedBounds(t *testing.T) {
+	c := NewController()
+	var saved []MainWindowBounds
+	c.onMainBounds = func(b MainWindowBounds) {
+		saved = append(saved, b)
+	}
+	c.mainBounds = MainWindowBounds{X: 120, Y: 80, Width: 1500, Height: 900, HasBounds: true, Maximized: true}
+
+	// 1) Before mainWinReady (e.g. silent-start-then-quit), flush must NOT overwrite saved bounds.
+	c.flushMainWindowGeometryMain(true)
+	if len(saved) != 0 {
+		t.Fatalf("expected silent-start flush to skip save, got %+v", saved)
+	}
+
+	// 2) Once mainWinReady is true, flushing even after window handle is cleared persists cached dirty bounds once.
+	c.mainWinReady.Store(true)
+	c.flushMainWindowGeometryMain(true)
+	if len(saved) != 1 || saved[0] != c.mainBounds {
+		t.Fatalf("expected cached bounds saved once, got %+v", saved)
+	}
+	// Repeat flush with unchanged bounds is a no-op.
+	c.flushMainWindowGeometryMain(true)
+	if len(saved) != 1 {
+		t.Fatalf("expected duplicate flush to be deduplicated, got %+v", saved)
+	}
 }

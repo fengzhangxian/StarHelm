@@ -1674,7 +1674,8 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 				tk.Status == domain.StatusRunning ||
 				tk.Status == domain.StatusNeedsMe ||
 				tk.Status == domain.StatusPaused ||
-				tk.Status == domain.StatusFailed
+				tk.Status == domain.StatusFailed ||
+				tk.Status == domain.StatusShelved
 			if hasExecHistory {
 				if peerRes, ok := s.fetchScreenFromOnlinePeers(ctx, tid, tk); ok {
 					return peerRes, nil

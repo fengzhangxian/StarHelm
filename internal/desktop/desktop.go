@@ -18,7 +18,23 @@ import (
 	"github.com/egoist/mygo"
 )
 
-const frontendURL = "mygo://localhost/"
+const (
+	frontendURL       = "mygo://localhost/"
+	defaultMainWidth  = 1380
+	defaultMainHeight = 860
+	minMainWidth      = 960
+	minMainHeight     = 520
+)
+
+// MainWindowBounds stores the main desktop window's logical DIP bounds and maximized state.
+type MainWindowBounds struct {
+	X         int  `json:"x"`
+	Y         int  `json:"y"`
+	Width     int  `json:"width"`
+	Height    int  `json:"height"`
+	HasBounds bool `json:"hasBounds,omitempty"`
+	Maximized bool `json:"maximized,omitempty"`
+}
 
 // PtyChunkPayload streams coalesced raw ANSI/UTF-8 bytes from a StarHelm-managed ConPTY/PTY to xterm.js
 // via mygo.Event (fire-and-forget Window.enqueue batching, zero CDP Page.Eval round-trip blocking).
@@ -73,6 +89,8 @@ type Options struct {
 	BlurStrength       string
 	ColorMode          string // dark | light | system
 	QuickCaptureHotkey string // e.g. "Alt+Shift+N"
+	MainBounds         MainWindowBounds
+	OnMainBounds       func(MainWindowBounds)
 	Widget             WidgetOptions
 	OnSyncTray         func()
 	OnToggleDND        func()
@@ -121,6 +139,14 @@ type Controller struct {
 	widgetDispatchOpenFlag   atomic.Bool
 	widgetDispatchDialogOpen atomic.Bool
 	widgetDispatchDragGen    atomic.Uint64
+	mainPendingMax           atomic.Bool
+	mainWinReady             atomic.Bool
+
+	mainBoundsMu        sync.Mutex
+	mainBounds          MainWindowBounds
+	lastSavedMainBounds MainWindowBounds
+	mainBoundTmr        *time.Timer
+	onMainBounds        func(MainWindowBounds)
 
 	widgetMu              sync.Mutex
 	widgetCfg             WidgetOptions
@@ -327,14 +353,7 @@ func (c *Controller) ShowAndFocus() bool {
 			return
 		}
 		win := c.window.Load()
-		if win == nil || win.IsDestroyed() {
-			return
-		}
-		if win.IsMinimized() {
-			win.Restore()
-		}
-		win.Show()
-		win.Focus()
+		c.revealMainWindowOnMain(win)
 	})
 	return true
 }
@@ -343,6 +362,7 @@ func (c *Controller) HideToTray() {
 	mygo.RunOnMain(func() {
 		win := c.window.Load()
 		if win != nil && !win.IsDestroyed() {
+			c.flushMainWindowGeometryMain(false)
 			win.Hide()
 		}
 	})
@@ -355,6 +375,7 @@ func (c *Controller) Minimize() {
 			return
 		}
 		if c.minimizeToTray.Load() {
+			c.flushMainWindowGeometryMain(false)
 			win.Hide()
 		} else {
 			win.Minimize()
@@ -383,6 +404,7 @@ func (c *Controller) RequestClose() {
 			return
 		}
 		if c.closeToTray.Load() {
+			c.flushMainWindowGeometryMain(false)
 			win.Hide()
 			return
 		}
@@ -445,9 +467,10 @@ func (c *Controller) ForceQuit() {
 	default:
 	}
 	mygo.RunOnMain(func() {
-		// Flush widget geometry FIRST while widgetDispatchOpen/widgetDispatchPreflight are still intact
-		// and before stopping geometry timers or destroying native windows, so resizing/moving the Widget
-		// Dispatch Preflight window right before ForceQuit never loses its saved bounds.
+		// Flush main & widget geometry FIRST while window handles and widget flags are still intact
+		// and before stopping geometry timers or destroying native windows, so moving/resizing right
+		// before ForceQuit never loses saved bounds.
+		c.flushMainWindowGeometryMain(true)
 		c.flushWidgetGeometryMain(true)
 		// Explicitly destroy all native windows BEFORE mygo.App.Quit() so ICoreWebView2Controller::Close()
 		// runs synchronously and msedgewebview2.exe exits cleanly instead of lingering as an orphan!
@@ -1260,6 +1283,17 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 	c.onBeforeExit = opts.OnBeforeExit
 	c.onSessionEnding = opts.OnSessionEnding
 	c.mu.Unlock()
+	c.mainBoundsMu.Lock()
+	c.mainBounds = opts.MainBounds
+	if opts.MainBounds.HasBounds {
+		c.lastSavedMainBounds = opts.MainBounds
+	} else {
+		c.lastSavedMainBounds = MainWindowBounds{}
+	}
+	c.onMainBounds = opts.OnMainBounds
+	c.mainBoundsMu.Unlock()
+	c.mainPendingMax.Store(false)
+	c.mainWinReady.Store(false)
 	c.widgetMu.Lock()
 	c.widgetCfg = opts.Widget
 	c.widgetDetailW = clampDetailWidthDIP(opts.Widget.DrawerWidth)
@@ -1346,7 +1380,8 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 		if rmHook != nil {
 			rmHook()
 		}
-		// Flush widget geometry BEFORE triggerSessionEnd cancels ctx and closes SQLite!
+		// Flush main & widget geometry BEFORE triggerSessionEnd cancels ctx and closes SQLite!
+		c.flushMainWindowGeometryMain(true)
 		c.flushWidgetGeometryMain(true)
 		if e != nil && e.SessionEnding {
 			c.triggerSessionEnd()
@@ -1398,14 +1433,37 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 		if opts.StartSilent {
 			preload = preload + "\n;(function(){try{document.documentElement.dataset.winHidden='true';}catch(e){}})();"
 		}
+		initW, initH := defaultMainWidth, defaultMainHeight
+		var restoreRect mygo.Rectangle
+		hasRestoreRect := false
+		if opts.MainBounds.HasBounds {
+			if rx, ry, rw, rh, ok := clampMainWindowBoundsDIP(opts.MainBounds); ok {
+				initW, initH = rw, rh
+				restoreRect = mygo.Rectangle{X: rx, Y: ry, Width: rw, Height: rh}
+				hasRestoreRect = true
+				c.mainBoundsMu.Lock()
+				c.mainBounds = MainWindowBounds{
+					X:         rx,
+					Y:         ry,
+					Width:     rw,
+					Height:    rh,
+					HasBounds: true,
+					Maximized: opts.MainBounds.Maximized,
+				}
+				c.mainBoundsMu.Unlock()
+				if opts.MainBounds.Maximized {
+					c.mainPendingMax.Store(true)
+				}
+			}
+		}
 		// Transparent: true + omitted BackgroundColor puts the window in WS_EX_NOREDIRECTIONBITMAP
 		// with RGBA(0,0,0,0) WebView2 default background so Windows 11 DWM Acrylic/Mica blur shines through at 0%-100%!
 		winOpts := mygo.WindowOptions{
 			Title:             "星舵 StarHelm",
-			Width:             1380,
-			Height:            860,
-			MinWidth:          960,
-			MinHeight:         520,
+			Width:             initW,
+			Height:            initH,
+			MinWidth:          minMainWidth,
+			MinHeight:         minMainHeight,
 			TitleBarStyle:     mygo.TitleBarHidden,
 			TitleBarHeight:    40,
 			HideWindowButtons: runtime.GOOS != "darwin",
@@ -1427,6 +1485,28 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 			mygo.App.Quit()
 			return
 		}
+		if hasRestoreRect {
+			// Always restore via SetBounds while hidden (avoiding WindowOptions X=0,Y=0 auto-centering).
+			// Apply a second pass if a cross-DPI monitor jump adjusted dimensions on Windows Per-Monitor DPI v2.
+			win.SetBounds(restoreRect)
+			got := win.Bounds()
+			if absInt(got.X-restoreRect.X) > 2 || absInt(got.Y-restoreRect.Y) > 2 ||
+				absInt(got.Width-restoreRect.Width) > 2 || absInt(got.Height-restoreRect.Height) > 2 {
+				win.SetBounds(restoreRect)
+			}
+		} else {
+			if b := win.Bounds(); isValidMainBoundsRect(b) {
+				c.mainBoundsMu.Lock()
+				c.mainBounds = MainWindowBounds{
+					X:         b.X,
+					Y:         b.Y,
+					Width:     b.Width,
+					Height:    b.Height,
+					HasBounds: true,
+				}
+				c.mainBoundsMu.Unlock()
+			}
+		}
 		win.SetActiveAppearance(true)
 		if runtime.GOOS == "windows" {
 			setPersistentBackdropHook(win.NativeHandle(), vib != mygo.VibrancyNone)
@@ -1444,13 +1524,30 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 			}
 			if c.closeToTray.Load() {
 				e.PreventDefault()
+				c.flushMainWindowGeometryMain(false)
 				win.Hide()
 				return
 			}
 			if opts.OnBeforeExit != nil && !opts.OnBeforeExit() {
 				e.PreventDefault()
 				c.PushEvent("app:quit-prompt", nil)
+				return
 			}
+			c.flushMainWindowGeometryMain(true)
+		})
+		win.OnMove(func() {
+			c.recordMainNormalBoundsOnMain(win)
+			c.scheduleMainBoundsSave(300 * time.Millisecond)
+		})
+		win.OnResize(func() {
+			c.recordMainNormalBoundsOnMain(win)
+			c.scheduleMainBoundsSave(300 * time.Millisecond)
+		})
+		win.OnMaximize(func() {
+			c.scheduleMainBoundsSave(80 * time.Millisecond)
+		})
+		win.OnUnmaximize(func() {
+			c.scheduleMainBoundsSave(120 * time.Millisecond)
 		})
 		win.OnMinimize(func() {
 			c.winVisible.Store(false)
@@ -1515,11 +1612,7 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 						return
 					}
 					w := c.window.Load()
-					if w == nil || w.IsDestroyed() {
-						return
-					}
-					w.Show()
-					w.Focus()
+					c.revealMainWindowOnMain(w)
 				})
 			})
 		}
@@ -1530,7 +1623,8 @@ func (c *Controller) Run(assets fs.FS, opts Options, call func(context.Context, 
 		c.window.Store(win)
 		removeHook := installSessionEndHook(win.NativeHandle(), func() {
 			c.quitting.Store(true)
-			// Flush widget geometry FIRST while SQLite is still open, then run bounded shutdown & ForceQuit.
+			// Flush main & widget geometry FIRST while SQLite is still open, then run bounded shutdown & ForceQuit.
+			c.flushMainWindowGeometryMain(true)
 			c.flushWidgetGeometryMain(true)
 			c.triggerSessionEnd()
 			c.ForceQuit()
@@ -1679,4 +1773,262 @@ func createWindowSafe(opts mygo.WindowOptions) (win *mygo.Window, err error) {
 		}
 	}()
 	return mygo.NewWindow(opts), nil
+}
+
+func isValidMainBoundsRect(b mygo.Rectangle) bool {
+	return b.Width >= minMainWidth && b.Height >= minMainHeight &&
+		b.Width <= 10000 && b.Height <= 10000 &&
+		b.X > -16000 && b.Y > -16000 &&
+		b.X < 32000 && b.Y < 32000
+}
+
+func clampMainWindowBoundsDIP(b MainWindowBounds) (int, int, int, int, bool) {
+	primary := mygo.Screen.PrimaryDisplay()
+	displays := mygo.Screen.Displays()
+	return clampMainWindowBoundsAgainstDisplays(b, primary, displays)
+}
+
+func clampMainWindowBoundsAgainstDisplays(b MainWindowBounds, primary mygo.Display, displays []mygo.Display) (int, int, int, int, bool) {
+	if !b.HasBounds {
+		return 0, 0, defaultMainWidth, defaultMainHeight, false
+	}
+	w := b.Width
+	if w <= 0 {
+		w = defaultMainWidth
+	} else if w < minMainWidth {
+		w = minMainWidth
+	} else if w > 10000 {
+		w = 10000
+	}
+	h := b.Height
+	if h <= 0 {
+		h = defaultMainHeight
+	} else if h < minMainHeight {
+		h = minMainHeight
+	} else if h > 10000 {
+		h = 10000
+	}
+
+	wa := primary.WorkArea
+	if wa.Width <= 0 || wa.Height <= 0 {
+		wa = primary.Bounds
+	}
+	if wa.Width <= 0 || wa.Height <= 0 {
+		wa = mygo.Rectangle{X: 0, Y: 0, Width: 1440, Height: 900}
+	}
+
+	x, y := b.X, b.Y
+	if x > -16000 && y > -16000 && x < 32000 && y < 32000 {
+		if len(displays) == 0 {
+			displays = []mygo.Display{primary}
+		}
+		bestArea := mygo.Rectangle{}
+		bestOverlap := int64(0)
+		for _, d := range displays {
+			a := d.WorkArea
+			if a.Width <= 0 || a.Height <= 0 {
+				a = d.Bounds
+			}
+			if a.Width <= 0 || a.Height <= 0 {
+				continue
+			}
+			ix1 := maxInt(x, a.X)
+			iy1 := maxInt(y, a.Y)
+			ix2 := minInt(x+w, a.X+a.Width)
+			iy2 := minInt(y+h, a.Y+a.Height)
+			iw := ix2 - ix1
+			ih := iy2 - iy1
+			if iw >= 120 && ih >= 80 {
+				area := int64(iw) * int64(ih)
+				if area > bestOverlap {
+					bestOverlap = area
+					bestArea = a
+				}
+			}
+		}
+		if bestOverlap > 0 {
+			cx, cy, cw, ch := clampRectToDisplayWorkArea(x, y, w, h, bestArea)
+			return cx, cy, cw, ch, true
+		}
+	}
+
+	// Saved display was unplugged or coordinates are off-screen: center safely on primary display.
+	w = minInt(w, wa.Width)
+	h = minInt(h, wa.Height)
+	cx := wa.X + maxInt(0, (wa.Width-w)/2)
+	cy := wa.Y + maxInt(0, (wa.Height-h)/2)
+	return cx, cy, w, h, true
+}
+
+func updateMainBoundsFromState(prev MainWindowBounds, rect mygo.Rectangle, maximized, minimized bool) (MainWindowBounds, bool) {
+	if minimized {
+		return prev, prev.HasBounds
+	}
+	next := prev
+	if maximized {
+		next.Maximized = true
+		if !next.HasBounds && isValidMainBoundsRect(rect) {
+			next.X = rect.X
+			next.Y = rect.Y
+			next.Width = rect.Width
+			next.Height = rect.Height
+			next.HasBounds = true
+		}
+		return next, next.HasBounds
+	}
+	next.Maximized = false
+	if isValidMainBoundsRect(rect) {
+		next.X = rect.X
+		next.Y = rect.Y
+		next.Width = rect.Width
+		next.Height = rect.Height
+		next.HasBounds = true
+	}
+	return next, next.HasBounds
+}
+
+// revealMainWindowOnMain shows and focuses the main window, applies any pending restored maximize state,
+// and arms geometry tracking once initial reveal/maximize events have completed. Must run on the main thread.
+func (c *Controller) revealMainWindowOnMain(w *mygo.Window) {
+	if c == nil || w == nil || w.IsDestroyed() {
+		return
+	}
+	if w.IsMinimized() {
+		w.Restore()
+	}
+	w.Show()
+	if c.mainPendingMax.Swap(false) {
+		w.Maximize()
+	}
+	w.Focus()
+	if !c.mainWinReady.Swap(true) {
+		if !w.IsMaximized() && !w.IsMinimized() {
+			if b := w.Bounds(); isValidMainBoundsRect(b) {
+				c.mainBoundsMu.Lock()
+				if !c.mainBounds.HasBounds {
+					c.mainBounds = MainWindowBounds{
+						X:         b.X,
+						Y:         b.Y,
+						Width:     b.Width,
+						Height:    b.Height,
+						HasBounds: true,
+					}
+				}
+				c.mainBoundsMu.Unlock()
+			}
+		}
+	}
+}
+
+// recordMainNormalBoundsOnMain immediately snapshots normal (unmaximized, unminimized) window bounds in memory
+// so maximizing right after a move/resize still preserves the latest normal position/size. Must run on the main thread.
+func (c *Controller) recordMainNormalBoundsOnMain(w *mygo.Window) {
+	if c == nil || w == nil || w.IsDestroyed() || !c.mainWinReady.Load() || c.quitting.Load() {
+		return
+	}
+	if w.IsMinimized() || w.IsMaximized() {
+		return
+	}
+	b := w.Bounds()
+	if !isValidMainBoundsRect(b) {
+		return
+	}
+	c.mainBoundsMu.Lock()
+	c.mainBounds.X = b.X
+	c.mainBounds.Y = b.Y
+	c.mainBounds.Width = b.Width
+	c.mainBounds.Height = b.Height
+	c.mainBounds.HasBounds = true
+	c.mainBounds.Maximized = false
+	c.mainBoundsMu.Unlock()
+}
+
+func (c *Controller) captureMainBoundsOnMain() (MainWindowBounds, func(MainWindowBounds), bool) {
+	if c == nil || !c.mainWinReady.Load() {
+		return MainWindowBounds{}, nil, false
+	}
+	win := c.window.Load()
+	live := win != nil && !win.IsDestroyed()
+	var (
+		minimized bool
+		maximized bool
+		rect      mygo.Rectangle
+	)
+	if live {
+		minimized = win.IsMinimized()
+		maximized = win.IsMaximized()
+		if !minimized && !maximized {
+			rect = win.Bounds()
+		}
+	}
+	c.mainBoundsMu.Lock()
+	next := c.mainBounds
+	ok := next.HasBounds
+	if live {
+		next, ok = updateMainBoundsFromState(c.mainBounds, rect, maximized, minimized)
+		if ok {
+			c.mainBounds = next
+		}
+	}
+	cb := c.onMainBounds
+	shouldSave := ok && cb != nil && next != c.lastSavedMainBounds
+	if shouldSave {
+		c.lastSavedMainBounds = next
+	}
+	c.mainBoundsMu.Unlock()
+	return next, cb, shouldSave
+}
+
+func (c *Controller) scheduleMainBoundsSave(delay time.Duration) {
+	if c == nil || !c.mainWinReady.Load() || c.quitting.Load() {
+		return
+	}
+	c.mainBoundsMu.Lock()
+	if c.onMainBounds == nil {
+		c.mainBoundsMu.Unlock()
+		return
+	}
+	if c.mainBoundTmr != nil {
+		c.mainBoundTmr.Stop()
+	}
+	c.mainBoundTmr = time.AfterFunc(delay, func() {
+		mygo.RunOnMain(func() {
+			if c.quitting.Load() {
+				return
+			}
+			snap, cb, shouldSave := c.captureMainBoundsOnMain()
+			if shouldSave {
+				go cb(snap)
+			}
+		})
+	})
+	c.mainBoundsMu.Unlock()
+}
+
+// flushMainWindowGeometryMain captures live main window geometry and persists it synchronously
+// (or asynchronously when syncSave is false) so exiting or hiding right after a move/resize never loses geometry.
+// Must be called on the main thread.
+func (c *Controller) flushMainWindowGeometryMain(syncSave bool) {
+	if c == nil {
+		return
+	}
+	c.mainBoundsMu.Lock()
+	if c.mainBoundTmr != nil {
+		c.mainBoundTmr.Stop()
+		c.mainBoundTmr = nil
+	}
+	c.mainBoundsMu.Unlock()
+
+	if !c.mainWinReady.Load() {
+		return
+	}
+	snap, cb, shouldSave := c.captureMainBoundsOnMain()
+	if !shouldSave {
+		return
+	}
+	if syncSave {
+		cb(snap)
+	} else {
+		go cb(snap)
+	}
 }
