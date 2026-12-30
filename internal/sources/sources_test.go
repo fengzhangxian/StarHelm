@@ -1445,6 +1445,19 @@ func TestIsYunxiaoRecycledOrDeletedErr(t *testing.T) {
 	if got := StripInternalStationTag("【完成】11-30 16:14 依据：已发布（工位：Orca）"); strings.Contains(got, "工位") || got != "【完成】11-30 16:14 依据：已发布" {
 		t.Fatalf("expected internal station tag stripped, got %q", got)
 	}
+	if !isYunxiaoWorkitemDeleted(map[string]any{"logicalStatus": "RECYCLED", "status": map[string]any{"name": "待处理"}}) {
+		t.Fatalf("expected logicalStatus=RECYCLED to be detected as deleted")
+	}
+	if !isYunxiaoWorkitemDeleted(map[string]any{"logicalStatus": "DELETED"}) {
+		t.Fatalf("expected logicalStatus=DELETED to be detected as deleted")
+	}
+	if isYunxiaoWorkitemDeleted(map[string]any{"logicalStatus": "NORMAL", "status": map[string]any{"name": "待处理"}}) {
+		t.Fatalf("expected logicalStatus=NORMAL NOT to be detected as deleted")
+	}
+	parsed := parseYunxiaoWorkitems(`{"workitems":[{"id":"w_live","subject":"正常任务","logicalStatus":"NORMAL","status":{"id":"100005","name":"待处理"}},{"id":"w_rec","subject":"回收站任务","logicalStatus":"RECYCLED","status":{"id":"100005","name":"待处理"}}]}`)
+	if len(parsed) != 1 || parsed[0].ID != "w_live" {
+		t.Fatalf("expected parseYunxiaoWorkitems to filter RECYCLED workitems, got %+v", parsed)
+	}
 }
 
 func TestDingTalkContextSelectionPreventsCrossTaskContamination(t *testing.T) {

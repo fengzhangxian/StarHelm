@@ -4402,7 +4402,7 @@ func (y *YunxiaoAdapter) RefreshSplitChildrenStatuses(ctx context.Context, cfg d
 			}
 			wi := objs[0]
 			statusStr := extractObjectName(wi["status"], wi["statusName"])
-			if strings.EqualFold(strings.TrimSpace(strAny(wi["logicalStatus"])), "DELETED") {
+			if isYunxiaoWorkitemDeleted(wi) {
 				statusStr = "已删除"
 			}
 			upd := SplitChildStatusUpdate{
@@ -4598,7 +4598,7 @@ func (y *YunxiaoAdapter) FetchExistingSubWorkItems(ctx context.Context, cfg doma
 				return
 			}
 			wi := objs[0]
-			if strings.EqualFold(strings.TrimSpace(strAny(wi["logicalStatus"])), "DELETED") {
+			if isYunxiaoWorkitemDeleted(wi) {
 				return
 			}
 			id := strings.TrimSpace(fallbackStr(strAny(wi["id"]), strAny(wi["identifier"])))
@@ -4873,7 +4873,7 @@ func (y *YunxiaoAdapter) SearchWorkItemsForLink(ctx context.Context, cfg domain.
 			SourceRef:    ref,
 			ExternalID:   id,
 			RemoteURL:    url,
-			RemoteStatus: statusName,
+			RemoteStatus: func() string { if isYunxiaoWorkitemDeleted(m) { return "已删除" }; return statusName }(),
 			OccurredAt:   strAny(m["gmtCreate"], m["createdAt"]),
 			LinkedAt:     now,
 			UpdatedAt:    now,
@@ -5264,6 +5264,10 @@ func (y *YunxiaoAdapter) FetchTaskMeta(ctx context.Context, cfg domain.AppSettin
 					}
 				} else if liveStID == "" {
 					liveStID = strAny(wiObj["status"])
+				}
+				if isYunxiaoWorkitemDeleted(wiObj) {
+					liveStName = "已删除"
+					liveStID = "deleted"
 				}
 				liveAssignee := extractPersonName(wiObj["assignedTo"], wiObj["assignee"], wiObj["assignedToName"])
 				var dm []domain.SourceMedia
@@ -5900,6 +5904,21 @@ func (y *YunxiaoAdapter) resolveTargetStatus(ctx context.Context, cfg domain.App
 	return statusID, statusName, alreadyAtTarget
 }
 
+// isYunxiaoWorkitemDeleted returns true when a Yunxiao work item JSON object represents a deleted or
+// recycled (Recycle Bin) item. Yunxiao Projex returns logicalStatus="RECYCLED" for items in the
+// Recycle Bin (and "DELETED" / deleted=true / isDeleted=true in other endpoints) while keeping the
+// original workflow statusName (e.g. "待处理").
+func isYunxiaoWorkitemDeleted(m map[string]any) bool {
+	if len(m) == 0 {
+		return false
+	}
+	if boolAny(m["deleted"]) || boolAny(m["isDeleted"]) || intAny(m["deleted"]) == 1 {
+		return true
+	}
+	ls := strings.ToUpper(strings.TrimSpace(strAny(m["logicalStatus"])))
+	return ls == "DELETED" || ls == "RECYCLED" || ls == "RECYCLE" || ls == "TRASH" || ls == "TRASHED"
+}
+
 // isYunxiaoRecycledOrDeletedErr detects when a Yunxiao work item was already moved to the Recycle Bin or
 // deleted remotely, so closing/archiving it locally (or inside a batch) completes cleanly instead of failing forever.
 func isYunxiaoRecycledOrDeletedErr(err error) bool {
@@ -6079,7 +6098,7 @@ func (y *YunxiaoAdapter) InspectMissingTask(ctx context.Context, cfg domain.AppS
 		return RemoteTaskInspection{Kind: RemoteStateUnknown}
 	}
 	m := objs[0]
-	if boolAny(m["deleted"]) || boolAny(m["isDeleted"]) || intAny(m["deleted"]) == 1 || strings.EqualFold(strAny(m["logicalStatus"]), "DELETED") {
+	if isYunxiaoWorkitemDeleted(m) {
 		return RemoteTaskInspection{Kind: RemoteStateDeleted, StatusID: "deleted", StatusName: "已删除"}
 	}
 	stName := strAny(m["statusName"])
@@ -6211,6 +6230,9 @@ func parseYunxiaoWorkitems(raw string) []yxWorkitem {
 	objs := decodeJSONObjects(raw, "workitems", "items", "data", "result")
 	var out []yxWorkitem
 	for _, m := range objs {
+		if isYunxiaoWorkitemDeleted(m) {
+			continue
+		}
 		id := strAny(m["id"], m["identifier"])
 		subj := strAny(m["subject"], m["title"])
 		if id == "" || subj == "" {
