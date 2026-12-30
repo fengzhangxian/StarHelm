@@ -32797,6 +32797,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     ui.dtReplySourceMode = opts?.bodyMode === 'source';
     setDtReplyEditorContent(initialText, taskId);
     if (hasExplicitInitDraft) {
+      delete ui.dtPolishInFlight[key];
+      delete ui.dtPolishAutoTask?.[key];
       ui.dtReplyDrafts[key] = {
         ...(saved || {}),
         originalText: initialText,
@@ -32849,7 +32851,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       engEl.textContent = isPolishing ? 'AI 正在润色...' : (ui.dtReplyDrafts[key]?.polishedEngine || '');
     }
     const dtSubEl = $('#dtReplySub');
-    if (dtSubEl) dtSubEl.textContent = t ? (t.title || '') : '';
+    if (dtSubEl) dtSubEl.textContent = t ? (t.title || '') : (opts?.subtitle || '');
     const startBodyMode = opts?.bodyMode === 'source' ? 'source' : 'wysiwyg';
     setDtReplyBodyMode(startBodyMode, false);
     renderDtReplyControls();
@@ -46522,6 +46524,47 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       lines.push(text);
     };
 
+    const isBlockEl = el => {
+      if (!el || el.nodeType !== 1) return false;
+      const t = el.tagName;
+      if (t === 'BR') return false;
+      if (RICH_COPY_STRUCT_TAGS.has(t)) return true;
+      if (t === 'DIV' || t === 'P' || t === 'LI' || t === 'PRE' || t === 'HR' || /^H[1-6]$/.test(t)) return true;
+      return Boolean(el.matches?.(RICH_COPY_BLK_SEL));
+    };
+
+    const pushInlineLines = (rawText, preserveLeading) => {
+      if (!rawText || !rawText.replace(/[ \t]+/g, '').length) return;
+      const parts = rawText.split('\n');
+      for (let i = 0; i < parts.length; i++) {
+        let ln = parts[i].replace(/[ \t]+$/, '');
+        if (!preserveLeading) ln = ln.replace(/^[ \t]+/, '');
+        if (ln === '') pushBlank();
+        else pushLine(ln);
+      }
+    };
+
+    const walkMixedChildren = (container, nowMd) => {
+      let inlineBuf = '';
+      const keepLeading = !nowMd || container.tagName === 'BLOCKQUOTE';
+      const flushInlineBuf = () => {
+        if (!inlineBuf) return;
+        const buf = inlineBuf;
+        inlineBuf = '';
+        pushInlineLines(buf, keepLeading);
+      };
+      for (const ch of container.childNodes) {
+        if (ch.nodeType === 1 && isBlockEl(ch)) {
+          flushInlineBuf();
+          walkBlocks(ch, nowMd);
+        } else if (ch.nodeType === 1 || ch.nodeType === 3) {
+          const part = extractInline(ch, !nowMd);
+          if (part) inlineBuf += part;
+        }
+      }
+      flushInlineBuf();
+    };
+
     const walkBlocks = (node, insideMd) => {
       if (!node) return;
       if (node.nodeType === 3) {
@@ -46653,12 +46696,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         const txt = extractInline(node, false).replace(/^[ \t]+|[ \t]+$/g, '');
         if (txt) {
           if (nowMd && lines.length > 0 && lines[lines.length - 1] !== '') pushBlank();
-          pushLine(txt);
+          pushInlineLines(txt, false);
         }
         return;
       }
 
-      // 9. Structural containers (UL/OL/TABLE/DIV wrappers): recurse into child elements
+      // 9. Structural containers (UL/OL/TABLE/BLOCKQUOTE/DIV wrappers): preserve mixed text/inline/<br> & block children
       const isStructWrap = RICH_COPY_STRUCT_TAGS.has(tag)
         || cls?.contains('term-body') || cls?.contains('term-turn-blk')
         || cls?.contains('term-table-block') || cls?.contains('term-code-block')
@@ -46671,26 +46714,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         const beforeLen = lines.length;
         if (wantGapBefore && beforeLen > 0 && lines[beforeLen - 1] !== '') pushBlank();
         const afterGapLen = lines.length;
-        for (const ch of node.children) {
-          walkBlocks(ch, nowMd);
-        }
+        walkMixedChildren(node, nowMd);
         // If nothing was added inside this container, undo the speculative blank line
         if (lines.length === afterGapLen && afterGapLen > beforeLen) lines.pop();
         return;
       }
 
-      // 10. Generic container: if it has block children, walk children; otherwise extract inline text
-      const hasBlockChild = Array.from(node.children || []).some(c =>
-        c.matches?.(RICH_COPY_BLK_SEL) || RICH_COPY_STRUCT_TAGS.has(c.tagName) || c.tagName === 'DIV'
-      );
+      // 10. Generic container: if it has block children, walk mixed children; otherwise extract inline text
+      const hasBlockChild = Array.from(node.children || []).some(isBlockEl);
       if (hasBlockChild) {
-        for (const ch of node.childNodes) {
-          if (ch.nodeType === 1) walkBlocks(ch, nowMd);
-          else if (ch.nodeType === 3 && (ch.nodeValue || '').trim()) walkBlocks(ch, nowMd);
-        }
+        walkMixedChildren(node, nowMd);
       } else {
         const txt = extractInline(node, !nowMd);
-        if (txt) pushLine(txt);
+        if (txt) pushInlineLines(txt, !nowMd);
       }
     };
 

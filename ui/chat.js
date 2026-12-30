@@ -17,6 +17,7 @@
     edit: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>',
     task: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>',
     bolt: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>',
+    dingtalk: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M8 10h8"/><path d="M8 14h5"/></svg>',
     clip: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>',
     at: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-3.92 7.94"/></svg>',
     slash: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 4L8 20"/></svg>',
@@ -757,6 +758,188 @@
     return imgGrid + chips;
   }
 
+  const DT_FAST_HINT_RE = /钉钉|可直接发送|可直接复制|回复文案|发群/;
+  const DT_HEADER_RE = /(?:钉钉.{0,12}(?:回复|文案|草稿|话术|发群|群发|通知文案|同步文案|沟通文案|反馈文案|消息文案|消息草稿|回复模板)|(?:发到|发往|发给|发送至|发在)钉钉|(?:回复|同步|反馈|沟通|发群|群内|群里).{0,8}(?:文案|草稿|话术|模板).{0,16}(?:可直接发送|可直接复制|直接发|复制发送|发群|发钉钉)|(?:可直接发送|可直接复制).{0,10}(?:回复|文案|草稿|话术|消息))/;
+  const DT_USER_ASK_RE = /钉钉.{0,24}(?:回复|润色|发群|发给|发到|写一[段条份个]|起草|整理|改写|怎么回|帮我回|文案|草稿|话术|同步给)|(?:回复|润色|起草|写一[段条份个]|发群|发给|发到|怎么回|帮我回).{0,24}钉钉/;
+  const DT_TEXT_FENCE_LANG_RE = /^(?:|text|txt|plain|md|markdown)$/i;
+
+  function cleanSectionHeaderText(rawLine) {
+    return String(rawLine || '')
+      .trim()
+      .replace(/^#{1,6}\s*/, '')
+      .replace(/^(?:\*{1,2}|_{1,2})/, '')
+      .replace(/(?:\*{1,2}|_{1,2})$/, '')
+      .replace(/^(?:[-*•]\s*|\d+[.、)）]\s*|[一二三四五六七八九十]+[、.．)）]\s*)/, '')
+      .replace(/^(?:\*{1,2}|_{1,2})/, '')
+      .replace(/(?:\*{1,2}|_{1,2})$/, '')
+      .replace(/[：:]\s*$/, '')
+      .trim();
+  }
+
+  function extractBlockAfterHeader(lines, headerIdx, headerLevel) {
+    let i = headerIdx + 1;
+    while (i < lines.length && !lines[i].trim()) i++;
+    if (i >= lines.length) return '';
+
+    // 1. Blockquote (> ...)
+    if (/^\s*>/.test(lines[i])) {
+      const buf = [];
+      while (i < lines.length) {
+        if (/^\s*>/.test(lines[i])) {
+          buf.push(lines[i].replace(/^\s*>\s?/, ''));
+          i++;
+        } else if (!lines[i].trim() && i + 1 < lines.length && /^\s*>/.test(lines[i + 1])) {
+          buf.push('');
+          i++;
+        } else {
+          break;
+        }
+      }
+      return buf.join('\n').trim();
+    }
+
+    // 2. Fenced code block (``` or ~~~)
+    const fenceOpen = lines[i].trim().match(/^(`{3,}|~{3,})([^\s`~]*)/);
+    if (fenceOpen) {
+      const mark = fenceOpen[1][0];
+      const markLen = fenceOpen[1].length;
+      const closeRe = new RegExp(`^\\s*${mark === '`' ? '`' : '~'}{${markLen},}\\s*$`);
+      i++;
+      const buf = [];
+      while (i < lines.length && !closeRe.test(lines[i])) {
+        buf.push(lines[i]);
+        i++;
+      }
+      return buf.join('\n').trim();
+    }
+
+    // 3. Plain section until next heading of same/higher level, horizontal rule, or next major section
+    const buf = [];
+    let inFence = false;
+    while (i < lines.length) {
+      const tr = lines[i].trim();
+      if (/^(`{3,}|~{3,})/.test(tr)) {
+        inFence = !inFence;
+        buf.push(lines[i]);
+        i++;
+        continue;
+      }
+      if (!inFence) {
+        const hMatch = tr.match(/^(#{1,6})\s+/);
+        if (hMatch && (headerLevel === 0 || hMatch[1].length <= headerLevel)) break;
+        if (/^(?:---+|\*\*\*+|___+)\s*$/.test(tr)) break;
+        if (/^(?:\*\*)?[一二三四五六七八九十]+[、.．]\s*/.test(tr) && tr.length <= 48 && buf.length > 0) break;
+      }
+      buf.push(lines[i]);
+      i++;
+    }
+    return buf.join('\n').trim();
+  }
+
+  function extractChatDingTalkReply(content, prevUserContent) {
+    const raw = String(content || '').replace(/\r\n/g, '\n').trim();
+    if (raw.length < 6) return null;
+    const prevRaw = String(prevUserContent || '').trim();
+    if (!DT_FAST_HINT_RE.test(raw) && !DT_FAST_HINT_RE.test(prevRaw)) return null;
+
+    const lines = raw.split('\n');
+    let bestDraft = '';
+    let inFence = false;
+    for (let i = 0; i < lines.length; i++) {
+      const tr = lines[i].trim();
+      if (/^(`{3,}|~{3,})/.test(tr)) {
+        inFence = !inFence;
+        continue;
+      }
+      if (inFence || !tr || tr.startsWith('>')) continue;
+      const hMatch = tr.match(/^(#{1,6})\s+/);
+      const isLeadLine = Boolean(hMatch) ||
+        (/^\*\*[^*]{2,60}\*\*[：:]?$/.test(tr)) ||
+        (/^(?:[一二三四五六七八九十]+[、.．]|\d+[.、])\s*\S+/.test(tr) && tr.length <= 64) ||
+        (/[：:]$/.test(tr) && tr.length <= 64);
+      if (!isLeadLine) continue;
+      const cleanHdr = cleanSectionHeaderText(tr);
+      if (!cleanHdr || cleanHdr.length > 64 || !DT_HEADER_RE.test(cleanHdr)) continue;
+      const body = extractBlockAfterHeader(lines, i, hMatch ? hMatch[1].length : 0);
+      if (body.length >= 6) {
+        bestDraft = body;
+      }
+    }
+    if (bestDraft) return { draft: bestDraft, source: 'section' };
+
+    // Fallback: user explicitly asked to draft/polish a DingTalk reply
+    if (prevRaw && DT_USER_ASK_RE.test(prevRaw)) {
+      let lastQuote = '';
+      let lastTextFence = '';
+      let curFenceLang = '';
+      let curFenceBuf = null;
+      let curFenceCloseRe = null;
+      for (let i = 0; i < lines.length; i++) {
+        const ln = lines[i];
+        const tr = ln.trim();
+        if (curFenceBuf !== null) {
+          if (curFenceCloseRe.test(ln)) {
+            if (DT_TEXT_FENCE_LANG_RE.test(curFenceLang)) {
+              const joined = curFenceBuf.join('\n').trim();
+              if (joined.length >= 10) lastTextFence = joined;
+            }
+            curFenceBuf = null;
+            curFenceCloseRe = null;
+            curFenceLang = '';
+          } else {
+            curFenceBuf.push(ln);
+          }
+          continue;
+        }
+        const fOpen = tr.match(/^(`{3,}|~{3,})([^\s`~]*)/);
+        if (fOpen) {
+          const mark = fOpen[1][0];
+          curFenceCloseRe = new RegExp(`^\\s*${mark === '`' ? '`' : '~'}{${fOpen[1].length},}\\s*$`);
+          curFenceLang = fOpen[2] || '';
+          curFenceBuf = [];
+          continue;
+        }
+        if (/^\s*>/.test(ln)) {
+          const qBuf = [];
+          while (i < lines.length && (/^\s*>/.test(lines[i]) || (!lines[i].trim() && i + 1 < lines.length && /^\s*>/.test(lines[i + 1])))) {
+            qBuf.push(lines[i].replace(/^\s*>\s?/, ''));
+            i++;
+          }
+          i--;
+          const qText = qBuf.join('\n').trim();
+          if (qText.length >= 10) lastQuote = qText;
+        }
+      }
+      if (lastQuote) return { draft: lastQuote, source: 'user_ask_quote' };
+      if (lastTextFence) return { draft: lastTextFence, source: 'user_ask_fence' };
+      let fallbackBody = raw;
+      const firstLine = lines[0]?.trim() || '';
+      if (lines.length >= 2 && firstLine.length <= 42 && /[：:]$/.test(firstLine)) {
+        fallbackBody = lines.slice(1).join('\n').trim();
+      }
+      if (fallbackBody.length >= 6) return { draft: fallbackBody, source: 'user_ask_body' };
+    }
+    return null;
+  }
+
+  function findLinkedDingTalkTaskId(msgs, fromIdx) {
+    const tasks = C()?.ui?.snap?.tasks || [];
+    if (!Array.isArray(msgs) || !tasks.length) return '';
+    const taskMap = new Map(tasks.map(t => [t.id, t]));
+    for (let i = Math.min(fromIdx, msgs.length - 1); i >= 0; i--) {
+      const refs = msgs[i]?.refs;
+      if (!Array.isArray(refs)) continue;
+      for (const r of refs) {
+        if (r?.kind !== 'task' || !r.id) continue;
+        const t = taskMap.get(r.id);
+        if (t && (t.source === 'dingtalk_dida' || t.dingTalkAnchor)) {
+          return t.id;
+        }
+      }
+    }
+    return '';
+  }
+
   function buildMessagesInnerHTML() {
     const msgs = S.detail?.session?.id === S.activeId ? (S.detail.messages || []) : [];
     const isRunning = isRunningForActive();
@@ -830,6 +1013,8 @@
       const metaParts = [m.engine || '', durTxt, m.createdAt ? fmtRelTime(m.createdAt) : ''].filter(Boolean);
       const metaText = metaParts.join(' · ');
       const errText = m.error ? (C()?.humanizeErrorText ? C().humanizeErrorText(m.error) : m.error) : '';
+      const prevUser = idx > 0 && msgs[idx - 1]?.role === 'user' ? msgs[idx - 1] : null;
+      const hasDtReply = Boolean(!m.error && m.content && extractChatDingTalkReply(m.content, prevUser?.content || ''));
       const bodyInner = m.error
         ? `<div class="chat-err-box"><span>${esc(errText)}</span>${!isRunning ? `<button type="button" class="sb-mini-act" data-chat-regen="${esc(m.id)}">重试</button>` : ''}</div>`
         : renderMdSafe(m.content);
@@ -850,6 +1035,7 @@
                   ${!isRunning ? `<button type="button" class="chat-act-btn" data-chat-regen="${esc(m.id)}" title="基于当前引擎重新生成">${ICONS.refresh}<span>重新生成</span></button>` : ''}
                   ${m.content ? `<button type="button" class="chat-act-btn" data-chat-to-task="${esc(m.id)}" title="转为本地待办任务">${ICONS.task}<span>转为任务</span></button>` : ''}
                   ${m.content ? `<button type="button" class="chat-act-btn" data-chat-to-auto="${esc(m.id)}" title="转为自动化规则草稿">${ICONS.bolt}<span>转为自动化</span></button>` : ''}
+                  ${hasDtReply ? `<button type="button" class="chat-act-btn is-dingtalk" data-chat-dt-reply="${esc(m.id)}" title="打开钉钉回复弹窗并填入已识别的回复文案">${ICONS.dingtalk}<span>钉钉回复</span></button>` : ''}
                 </div>
               </div>
             </div>
@@ -2687,6 +2873,26 @@
         const seedText = [prevUser?.content, msg?.content].filter(Boolean).join('\n\n').slice(0, 1500);
         closeDrawer();
         C()?.openAutomationAIWithPrompt?.(seedText);
+        return;
+      }
+      const dtReplyBtn = target.closest('[data-chat-dt-reply]');
+      if (dtReplyBtn) {
+        const mid = dtReplyBtn.dataset.chatDtReply;
+        const msgs = S.detail?.messages || [];
+        const idx = msgs.findIndex(m => m.id === mid);
+        const msg = idx >= 0 ? msgs[idx] : null;
+        if (!msg?.content) return;
+        const prevUser = idx > 0 && msgs[idx - 1]?.role === 'user' ? msgs[idx - 1] : null;
+        const extracted = extractChatDingTalkReply(msg.content, prevUser?.content || '');
+        const draft = String(extracted?.draft || msg.content || '').trim();
+        const linkedTaskId = findLinkedDingTalkTaskId(msgs, idx);
+        const sessTitle = String(currentSessionMeta()?.title || '').trim();
+        closeDrawer();
+        C()?.openDingTalkReplyModal?.(linkedTaskId, {
+          initialDraft: draft,
+          lockDraft: true,
+          subtitle: sessTitle ? `对话 · ${sessTitle}` : '来自 AI 对话',
+        });
         return;
       }
     });

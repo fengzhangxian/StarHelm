@@ -1243,6 +1243,16 @@
   color: var(--ok);
 }
 
+.chat-act-btn.is-dingtalk {
+  color: var(--accent-text, var(--accent));
+}
+
+.chat-act-btn.is-dingtalk:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text, var(--accent));
+}
+
 .chat-err-box {
   display: flex;
   align-items: center;
