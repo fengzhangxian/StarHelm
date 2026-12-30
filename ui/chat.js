@@ -6,6 +6,11 @@
   const esc = s => (C()?.esc ? C().esc(s) : String(s ?? '').replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m])));
 
   const MAX_PENDING_ATTACHMENTS = 20;
+  const DRAWER_WIDTH_KEY = 'starhelm_pref_chat_drawer_w';
+  const DRAWER_DEFAULT_WIDTH = 560;
+  const DRAWER_MIN_WIDTH = 380;
+  const DRAWER_MAX_WIDTH = 1120;
+  let _drawerJustResizedAt = 0;
 
   const ICONS = {
     spark: '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8L12 2z"/></svg>',
@@ -95,6 +100,7 @@
     detailReqSeq: 0,
     search: '',
     drawerOpen: false,
+    drawerWidth: 0,
     input: '',
     draftBySession: {}, // { [sessionId || '__draft__']: string }
     deletingSessionIds: new Set(),
@@ -714,16 +720,16 @@
     if (isDrawer) {
       return `
         <div class="chat-main-hd-l">
-          <select class="native-sel" data-chat-drawer-sess="1" style="height:26px;font-size:12px;max-width:190px">
+          <select class="native-sel chat-drawer-sess-sel" data-chat-drawer-sess="1" title="切换对话">
             <option value="">✦ 新对话</option>
             ${S.sessions.map(s => `<option value="${esc(s.id)}"${s.id === S.activeId ? ' selected' : ''}>${s.pinned ? '★ ' : ''}${esc(s.title || '新对话')}</option>`).join('')}
           </select>
           ${remoteBadge}
           <button type="button" class="sb-mini-act" data-chat-new="1">+ 新建</button>
         </div>
-        <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
+        <div class="chat-drawer-hd-r">
           <button type="button" class="sb-mini-act" data-chat-expand="1" title="切换到完整对话视图">展开全屏</button>
-          <button type="button" class="sb-mini-act" data-chat-close-drawer="1" title="关闭 (Esc)">✕</button>
+          <button type="button" class="sb-mini-act chat-drawer-close-btn" data-chat-close-drawer="1" title="关闭 (Esc)" aria-label="关闭">✕</button>
         </div>`;
     }
     return `
@@ -1693,6 +1699,90 @@
     updateAllRegions();
   }
 
+  function clampDrawerWidth(w) {
+    const vw = window.innerWidth || 1280;
+    const maxW = Math.max(DRAWER_MIN_WIDTH, Math.min(DRAWER_MAX_WIDTH, Math.floor(vw * 0.88)));
+    const n = Number(w);
+    if (!Number.isFinite(n) || n <= 0) return Math.min(DRAWER_DEFAULT_WIDTH, maxW);
+    return Math.max(DRAWER_MIN_WIDTH, Math.min(maxW, Math.round(n)));
+  }
+
+  function loadSavedDrawerWidth() {
+    try {
+      const raw = localStorage.getItem(DRAWER_WIDTH_KEY);
+      if (raw) {
+        const n = Number(raw);
+        if (Number.isFinite(n) && n >= DRAWER_MIN_WIDTH) return n;
+      }
+    } catch {}
+    return DRAWER_DEFAULT_WIDTH;
+  }
+
+  function applyDrawerWidth(w, persist) {
+    const clamped = clampDrawerWidth(w);
+    S.drawerWidth = clamped;
+    const panel = document.querySelector('#chatDrawerLayer .chat-drawer-panel');
+    if (panel) panel.style.width = `${clamped}px`;
+    if (persist) {
+      try { localStorage.setItem(DRAWER_WIDTH_KEY, String(clamped)); } catch {}
+    }
+    return clamped;
+  }
+
+  function bindDrawerResizer(panel) {
+    if (!panel || panel.dataset.chatResizeBound) return;
+    const handle = panel.querySelector('[data-chat-drawer-resize]');
+    if (!handle) return;
+    panel.dataset.chatResizeBound = '1';
+
+    handle.addEventListener('dblclick', e => {
+      e.preventDefault();
+      e.stopPropagation();
+      applyDrawerWidth(DRAWER_DEFAULT_WIDTH, true);
+    });
+
+    handle.addEventListener('mousedown', e => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const startX = e.clientX;
+      const startW = panel.getBoundingClientRect().width || S.drawerWidth || DRAWER_DEFAULT_WIDTH;
+      let latestW = startW;
+      let rafId = 0;
+
+      panel.classList.add('is-resizing');
+      document.body.classList.add('chat-drawer-resizing');
+
+      const paint = () => {
+        rafId = 0;
+        panel.style.width = `${latestW}px`;
+      };
+
+      const onMove = ev => {
+        latestW = clampDrawerWidth(startW + (startX - ev.clientX));
+        if (!rafId) rafId = requestAnimationFrame(paint);
+      };
+
+      const finish = () => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', finish);
+        window.removeEventListener('blur', finish);
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        panel.classList.remove('is-resizing');
+        document.body.classList.remove('chat-drawer-resizing');
+        applyDrawerWidth(latestW, true);
+        _drawerJustResizedAt = Date.now();
+      };
+
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', finish);
+      window.addEventListener('blur', finish);
+    });
+  }
+
   function ensureDrawerMounted() {
     const layer = document.getElementById('chatDrawerLayer');
     if (!layer) return null;
@@ -1700,9 +1790,13 @@
       layer.innerHTML = `
         <div class="chat-drawer-scrim" data-chat-close-drawer="1"></div>
         <div class="chat-drawer-panel" role="dialog" aria-label="星舵助手侧边对话">
+          <div class="chat-drawer-resizer" data-chat-drawer-resize="1" title="拖拽调整侧边栏宽度（双击恢复默认）"></div>
           ${buildThreadShellHTML('drawer')}
         </div>`;
+      const panel = layer.querySelector('.chat-drawer-panel');
       bindScrollListener(layer.querySelector('[data-chat-scroll="drawer"]'));
+      bindDrawerResizer(panel);
+      applyDrawerWidth(S.drawerWidth || loadSavedDrawerWidth(), false);
     }
     return layer;
   }
@@ -1720,6 +1814,7 @@
     }
     const layer = ensureDrawerMounted();
     if (!layer) return;
+    applyDrawerWidth(S.drawerWidth || loadSavedDrawerWidth(), false);
     S.drawerOpen = true;
     syncDrawerTriggerState();
     layer.setAttribute('aria-hidden', 'false');
@@ -2491,6 +2586,7 @@
       }
 
       if (target.closest('[data-chat-close-drawer]')) {
+        if (Date.now() - _drawerJustResizedAt < 150) return;
         closeDrawer();
         return;
       }
@@ -3354,6 +3450,11 @@
       }
     }, true);
     window.addEventListener('blur', closeChatCtxMenu);
+    window.addEventListener('resize', () => {
+      if (S.drawerWidth > 0 && document.querySelector('#chatDrawerLayer .chat-drawer-panel')) {
+        applyDrawerWidth(S.drawerWidth, false);
+      }
+    });
     document.addEventListener('visibilitychange', () => {
       syncRemoteChatPolling();
     });

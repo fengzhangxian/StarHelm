@@ -1302,22 +1302,11 @@
     listEl.dataset.smartEnhanced = '1';
     listEl._acts = [];
 
+    S.imeComposing = false;
+    _smImeComposing = false;
     inp.value = '';
     inp.placeholder = '输入命令、任务标题，或任意报错/文件名/评论关键词…';
-    inp.oninput = (e) => {
-      if (e.isComposing || S.imeComposing) return;
-      S.cmdQuery = inp.value;
-      S.cmdActiveIdx = 0;
-      renderEnhancedCmdList();
-      scheduleGlobalSearch();
-    };
-    inp.oncompositionend = () => {
-      S.imeComposing = false;
-      S.cmdQuery = inp.value;
-      S.cmdActiveIdx = 0;
-      renderEnhancedCmdList();
-      scheduleGlobalSearch();
-    };
+    inp.oninput = null;
 
     openModal(modal);
     renderEnhancedCmdList();
@@ -11680,6 +11669,16 @@
 
   function handleDocumentInput(e) {
     const t = e.target;
+    if (t.id === 'cmdInput') {
+      if ($('#cmdList')?.dataset?.smartEnhanced !== '1') return;
+      if (e.isComposing || S.imeComposing) return;
+      if (S.cmdQuery === t.value) return;
+      S.cmdQuery = t.value;
+      S.cmdActiveIdx = 0;
+      renderEnhancedCmdList();
+      scheduleGlobalSearch();
+      return;
+    }
     if (t.id === 'smWbFileFilter') {
       if (e.isComposing || S.imeComposing) return;
       const q = String(t.value || '').trim().toLowerCase();
@@ -13156,7 +13155,17 @@
       S.imeComposing = false;
       _smImeComposing = false;
       _smLastCompEndAt = performance.now();
-      if (e.target) handleDocumentInput({ target: e.target, isComposing: false });
+      if (e.target) {
+        const tgt = e.target;
+        handleDocumentInput({ target: tgt, isComposing: false });
+        if (tgt.id === 'cmdInput') {
+          setTimeout(() => {
+            if (!S.imeComposing && document.contains(tgt) && S.cmdQuery !== tgt.value) {
+              handleDocumentInput({ target: tgt, isComposing: false });
+            }
+          }, 0);
+        }
+      }
     }, true);
     document.addEventListener('compositioncancel', () => {
       S.imeComposing = false;
