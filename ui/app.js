@@ -1107,11 +1107,14 @@
     return parts.map(p => `<kbd>${esc(p)}</kbd>`).join('');
   }
 
-  function syncShortcutHints() {
+  function syncShortcutHints(force = false) {
+    const cfgMap = ui.snap?.settings?.shortcuts;
+    const sig = cfgMap && typeof cfgMap === 'object' ? JSON.stringify(cfgMap) : '';
+    if (!force && ui._lastShortcutHintsSig === sig) return;
+    ui._lastShortcutHintsSig = sig;
     try {
-      const cfgMap = ui.snap?.settings?.shortcuts;
       if (cfgMap && typeof cfgMap === 'object') {
-        localStorage.setItem('starhelm_shortcuts_v1', JSON.stringify(cfgMap));
+        localStorage.setItem('starhelm_shortcuts_v1', sig);
       }
     } catch (_) {}
     const cmdKbd = document.querySelector('#openCmd .kbd');
@@ -5409,7 +5412,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         const cnt = (snap?.tasks || []).filter(t => t.release?.stage === 'pending_prod' && !t.release?.blocked).length;
         return cnt > 0 ? { count: cnt, tone: 'accent' } : null;
       },
-      onActivate: () => window.StarHelmSmart?.loadReleaseCenter?.(false),
+      onActivate: () => window.StarHelmSmart?.onReleasePanelActivate?.(),
       render: stage => window.StarHelmSmart?.renderReleaseCenterPanel?.(stage),
     },
     {
@@ -5431,7 +5434,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       hasTaskSidebar: false,
       icon: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>',
       badge: () => null,
-      onActivate: () => loadAutomationsData(true),
+      onActivate: () => onAutomationsPanelActivate(),
       render: stage => renderAutomationsPanel(stage),
     },
     {
@@ -5510,6 +5513,27 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const pluginHost = $('#navRailPlugins');
     if (!coreHost || !pluginHost) return;
 
+    if (
+      ui.snapSeq !== undefined
+      && ui.snapSeq === ui._lastNavRailSnapSeq
+      && PANEL_REGISTRY.length === ui._lastNavRailRegLen
+      && ui.lastNavRailSig
+    ) {
+      if (ui.activePanel !== ui.lastNavRailActivePanel) {
+        ui.lastNavRailActivePanel = ui.activePanel;
+        const syncBtns = host => {
+          host.querySelectorAll('.nav-rail-btn[data-panel]').forEach(btn => {
+            const act = btn.dataset.panel === ui.activePanel;
+            btn.classList.toggle('active', act);
+            btn.setAttribute('aria-current', act ? 'page' : 'false');
+          });
+        };
+        syncBtns(coreHost);
+        syncBtns(pluginHost);
+      }
+      return;
+    }
+
     const stations = ui.snap?.stations || [];
     const readyCnt = stations.filter(s => s.ready).length;
     const dockDotCls = readyCnt > 0 ? 'ok' : (stations.length > 0 ? 'warn' : 'muted');
@@ -5525,15 +5549,33 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return { p, cnt, tone };
     });
 
-    const sig = [
-      ui.activePanel,
+    const structSig = [
       dockDotCls,
       readyCnt,
       stations.length,
       items.map(x => `${x.p.id}:${x.p.group}:${x.p.label}:${x.cnt}:${x.tone}`).join(','),
     ].join('|');
-    if (sig === ui.lastNavRailSig) return;
-    ui.lastNavRailSig = sig;
+    if (structSig === ui.lastNavRailSig) {
+      ui._lastNavRailSnapSeq = ui.snapSeq;
+      ui._lastNavRailRegLen = PANEL_REGISTRY.length;
+      if (ui.activePanel !== ui.lastNavRailActivePanel) {
+        ui.lastNavRailActivePanel = ui.activePanel;
+        const syncBtns = host => {
+          host.querySelectorAll('.nav-rail-btn[data-panel]').forEach(btn => {
+            const act = btn.dataset.panel === ui.activePanel;
+            btn.classList.toggle('active', act);
+            btn.setAttribute('aria-current', act ? 'page' : 'false');
+          });
+        };
+        syncBtns(coreHost);
+        syncBtns(pluginHost);
+      }
+      return;
+    }
+    ui.lastNavRailSig = structSig;
+    ui.lastNavRailActivePanel = ui.activePanel;
+    ui._lastNavRailSnapSeq = ui.snapSeq;
+    ui._lastNavRailRegLen = PANEL_REGISTRY.length;
 
     const btnHTML = ({ p, cnt, tone }) => {
       const active = p.id === ui.activePanel;
@@ -5569,6 +5611,86 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (ui.canvasMode === 'matrix') scheduleMatrixLinks();
   }
 
+  const CACHEABLE_PANELS = new Set(['tasks', 'chat', 'split', 'releases', 'dashboard', 'automations', 'codereview']);
+  const panelStageMap = new Map();
+
+  function invalidatePanelDomCache(panelId) {
+    const curStage = $('#mainStage');
+    if (panelId) {
+      const el = panelStageMap.get(panelId);
+      if (el && el !== curStage) {
+        try { el.remove(); } catch {}
+        panelStageMap.delete(panelId);
+      }
+      return;
+    }
+    for (const [pid, el] of [...panelStageMap.entries()]) {
+      if (el && el !== curStage) {
+        try { el.remove(); } catch {}
+        panelStageMap.delete(pid);
+      }
+    }
+  }
+
+  function parkPanelStage(panelId) {
+    const stage = $('#mainStage');
+    if (!stage) return;
+    if (document.activeElement && stage.contains(document.activeElement)) {
+      try { document.activeElement.blur(); } catch {}
+    }
+    if (!CACHEABLE_PANELS.has(panelId) || !stage.firstChild) {
+      stage.innerHTML = '';
+      stage.removeAttribute('id');
+      try { stage.remove(); } catch {}
+      if (panelStageMap.get(panelId) === stage) panelStageMap.delete(panelId);
+      return;
+    }
+    const pDef = PANEL_REGISTRY.find(p => p.id === panelId);
+    stage.dataset.stagePanel = panelId;
+    stage.dataset.hasSb = (pDef?.hasTaskSidebar && !ui.taskSidebarCollapsed) ? '1' : '0';
+    stage.removeAttribute('id');
+    stage.classList.add('is-panel-parked');
+    panelStageMap.set(panelId, stage);
+  }
+
+  function restorePanelStage(panelId) {
+    const ws = $('#workspace');
+    if (!ws) return false;
+    const pDef = PANEL_REGISTRY.find(p => p.id === panelId);
+    const hasSb = (pDef?.hasTaskSidebar && !ui.taskSidebarCollapsed) ? '1' : '0';
+    const cachedEl = panelStageMap.get(panelId);
+    if (cachedEl && cachedEl.isConnected && cachedEl.firstChild) {
+      const existing = $('#mainStage');
+      if (existing && existing !== cachedEl) {
+        existing.innerHTML = '';
+        existing.removeAttribute('id');
+        try { existing.remove(); } catch {}
+      }
+      cachedEl.dataset.stagePanel = panelId;
+      cachedEl.dataset.hasSb = hasSb;
+      cachedEl.classList.remove('is-panel-parked');
+      cachedEl.id = 'mainStage';
+      return true;
+    }
+    if (cachedEl && !cachedEl.isConnected) {
+      panelStageMap.delete(panelId);
+    }
+    let stage = $('#mainStage');
+    if (!stage) {
+      stage = document.createElement('main');
+      stage.className = 'main-stage';
+      stage.id = 'mainStage';
+      ws.appendChild(stage);
+    }
+    stage.dataset.stagePanel = panelId;
+    stage.dataset.hasSb = hasSb;
+    stage.classList.remove('is-panel-parked');
+    if (CACHEABLE_PANELS.has(panelId)) {
+      panelStageMap.set(panelId, stage);
+    }
+    return false;
+  }
+
   function activatePanel(panelId) {
     const mapped = panelId === 'focus' ? 'tasks' : panelId;
     let panel = PANEL_REGISTRY.find(p => p.id === mapped) || PANEL_REGISTRY[0];
@@ -5587,42 +5709,74 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (mel?.classList.contains('open')) closeModalLayer(mel);
     });
     if (ui.dockPreviewOpen || $('#dockOverlay')?.classList.contains('open')) closeDockOverlay();
-    saveDrafts();
     closeSidebarPopovers();
+
     const prevPanel = ui.activePanel;
+    const curStage = $('#mainStage');
+    if (prevPanel === panel.id && curStage?.firstChild && !curStage.classList.contains('is-panel-parked')) {
+      if (panel.id === 'tasks') {
+        const cur = (ui.snap?.tasks || []).find(x => x.id === ui.selectedId);
+        const view = cur ? getTaskStreamView(cur) : '';
+        const nextFocusSig = `${getRoleProfile()}|${ui.canvasMode}|${ui.rawView}|${view}|${computeSelectedTaskSig(cur)}`;
+        if (nextFocusSig !== ui.lastFocusSig) renderAll(false);
+      }
+      return;
+    }
+
+    if (prevPanel === 'tasks' || prevPanel === 'matrix') {
+      saveDrafts();
+      window.StarHelmPTY?.unmountAll();
+    }
     if (prevPanel && prevPanel !== panel.id) {
       document.querySelectorAll('.toast:not(.has-undo)').forEach(x => x.remove());
+      parkPanelStage(prevPanel);
     }
+
     ui._userSwitchedPanel = true;
     ui.activePanel = panel.id;
     ui.canvasMode = panel.canvasMode || panel.id;
     saveUiPref('starhelm_pref_active_panel', panel.id);
-    if (panel.id !== 'tasks') {
-      notifyBackendFocusTask('', false);
-      window.StarHelmSync?.syncRemoteScreenPolling?.(null, ui.snap);
-    }
-    if (panel.id !== 'matrix') {
-      clearMatrixConnectors();
-      if (prevPanel === 'matrix' || ui._lastVisibleMatrixSig) {
-        ui._lastVisibleMatrixSig = '';
-        callBackend('setVisibleTasks', { taskIds: [] }).catch(() => {});
+
+    // Frame 0 (<1ms): swap parked/active in-DOM <main> (preserving Blink style & layout cache!),
+    // highlight clicked nav button, and toggle task sidebar via content-visibility:hidden (zero LayoutObject destruction).
+    const restored = prevPanel !== panel.id ? restorePanelStage(panel.id) : Boolean($('#mainStage')?.firstChild);
+    renderNavRail();
+    const wsEl = $('#workspace');
+    if (wsEl) wsEl.classList.toggle('no-task-sidebar', !panel.hasTaskSidebar || Boolean(ui.taskSidebarCollapsed));
+
+    const switchSeq = (ui._panelSwitchSeq = (ui._panelSwitchSeq || 0) + 1);
+
+    // Frame 1 (post-paint): sync backend notifications, incremental sidebar/content diffs, and lazy panel activation hooks
+    // so Frame 0 ALWAYS paints immediately without blocking the click event!
+    requestAnimationFrame(() => {
+      if (ui._panelSwitchSeq !== switchSeq || ui.activePanel !== panel.id) return;
+      if (panel.id !== 'tasks') {
+        notifyBackendFocusTask('', false);
+        window.StarHelmSync?.syncRemoteScreenPolling?.(null, ui.snap);
       }
-    } else {
-      const mIds = getMatrixTasks().slice(0, 16).map(x => x.id);
-      const nextSig = mIds.join(',');
-      if (prevPanel !== 'matrix' || ui._lastVisibleMatrixSig !== nextSig) {
-        ui._lastVisibleMatrixSig = nextSig;
-        callBackend('setVisibleTasks', { taskIds: mIds }).catch(() => {});
+      if (panel.id !== 'matrix') {
+        clearMatrixConnectors();
+        if (prevPanel === 'matrix' || ui._lastVisibleMatrixSig) {
+          ui._lastVisibleMatrixSig = '';
+          callBackend('setVisibleTasks', { taskIds: [] }).catch(() => {});
+        }
+      } else {
+        const mIds = getMatrixTasks().slice(0, 16).map(x => x.id);
+        const nextSig = mIds.join(',');
+        if (prevPanel !== 'matrix' || ui._lastVisibleMatrixSig !== nextSig) {
+          ui._lastVisibleMatrixSig = nextSig;
+          callBackend('setVisibleTasks', { taskIds: mIds }).catch(() => {});
+        }
       }
-    }
-    if (panel.id === 'dashboard') {
-      ui.lastDashSig = '';
-      if (!ui.dashStats || Date.now() - (ui.dashLastFetchedAt || 0) > 2500) {
-        loadDashboardStats(Boolean(ui.dashStats));
+      if (panel.id === 'dashboard') {
+        if (!restored) ui.lastDashSig = '';
+        if (!ui.dashStats || Date.now() - (ui.dashLastFetchedAt || 0) > 15000) {
+          loadDashboardStats(Boolean(ui.dashStats));
+        }
       }
-    }
-    try { panel.onActivate?.(ui.snap); } catch (err) { console.error(err); }
-    renderAll(false);
+      try { panel.onActivate?.(ui.snap); } catch (err) { console.error(err); }
+      renderAll(false, restored ? { restoredFromCache: true } : null);
+    });
   }
 
   window.starhelmPanels = {
@@ -5746,8 +5900,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
   }
 
-  function renderAll(isIncrementalRefresh) {
+  function renderAll(isIncrementalRefresh, renderOpts = null) {
     if (!ui.snap) return;
+    const restoredFromCache = Boolean(renderOpts?.restoredFromCache);
     const { stations, sources, settings, inDnd, retentionDue } = ui.snap;
     renderTopBarStatus();
     const curPanel = getActivePanel();
@@ -5755,6 +5910,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (curPanel.id !== ui.activePanel) {
       const prevActivePanel = ui.activePanel;
       panelFallbackChanged = true;
+      invalidatePanelDomCache();
       if (prevActivePanel === 'matrix') {
         clearMatrixConnectors();
         window.StarHelmPTY?.unmountAll();
@@ -5890,9 +6046,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       clearMatrixConnectors();
       const cur = (ui.snap.tasks || []).find(x => x.id === ui.selectedId);
       const view = cur ? getTaskStreamView(cur) : '';
-      const nextFocusSig = `${ui.canvasMode}|${ui.rawView}|${view}|${computeSelectedTaskSig(cur)}`;
+      const nextFocusSig = `${getRoleProfile()}|${ui.canvasMode}|${ui.rawView}|${view}|${computeSelectedTaskSig(cur)}`;
       const focusStatusChanged = Boolean(cur && ui.lastFocusTaskId === cur.id && ui.lastFocusTaskSt && ui.lastFocusTaskSt !== cur.st);
-      if (!effIncremental || nextFocusSig !== ui.lastFocusSig) {
+      const canReuseRestoredFocus = Boolean(restoredFromCache && cur && nextFocusSig === ui.lastFocusSig && $('#mainStage')?.firstChild);
+      if (!canReuseRestoredFocus && (!effIncremental || nextFocusSig !== ui.lastFocusSig)) {
         const canPatchLiveSmooth = Boolean(
           effIncremental
           && cur
@@ -5929,6 +6086,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (cur) {
           syncFocusStatusChromeInPlace(cur);
           refreshQueueTraysForTask(cur.id, false);
+          if (restoredFromCache) {
+            notifyBackendFocusTask(getActiveFocusSyncTaskId(), false);
+            if ($('#xtermMount')) window.StarHelmPTY?.reattachActive?.();
+          }
         }
         if (cur && view === 'term' && $('#termScreenBody')) {
           syncFocusTerminalInPlace(cur, false);
@@ -5938,8 +6099,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
     } else if (curPanel.id === 'dashboard') {
       clearMatrixConnectors();
-      ui.lastFocusSig = '';
-      if (!effIncremental || !$('#dashWrap')) {
+      if (!effIncremental || !$('#mainStage #dashWrap')) {
         renderDashboard();
       }
       if (isIncrementalRefresh) {
@@ -5957,15 +6117,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
     } else if (curPanel.id === 'automations') {
       clearMatrixConnectors();
-      ui.lastFocusSig = '';
       window.StarHelmPTY?.unmountAll();
       const stage = $('#mainStage');
-      if (stage && (!isIncrementalRefresh || !$('#autoStudio'))) {
+      if (stage && ((!isIncrementalRefresh && !restoredFromCache) || !stage.querySelector('#autoStudio'))) {
         renderAutomationsPanel(stage);
       }
     } else {
       clearMatrixConnectors();
-      ui.lastFocusSig = '';
       window.StarHelmPTY?.unmountAll();
       const stage = $('#mainStage');
       if (stage) {
@@ -6928,19 +7086,28 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (clrBtn) clrBtn.style.display = ui.searchQuery ? 'inline-flex' : 'none';
   }
 
+  const ZH_COLLATOR = (typeof Intl !== 'undefined' && typeof Intl.Collator === 'function') ? new Intl.Collator('zh-CN') : null;
+
   function syncSidebarFilterOptions(allTasks) {
-    const nonArchived = allTasks.filter(t => t.st !== 'archived');
-    const scopeTasks = (ui.srcFilter === 'all' || ui.srcFilter === 'smart') ? nonArchived : nonArchived.filter(t => t.source === ui.srcFilter);
+    const filterOptsKey = `${ui.snapSeq}|${ui.srcFilter}|${ui.timeFilter}|${ui.prioFilter}|${ui.reqFilter}|${ui.catFilter}|${ui.splitFilter || 'all'}|${ui.showArchived ? 1 : 0}|${ui.filterPanelOpen ? 1 : 0}|${ui.sortBy}|${ui.sortDir}|${ui.sortPanelOpen ? 1 : 0}|${ui.searchQuery}|${ui.pinFilterNamingOpen ? 1 : 0}`;
+    if (filterOptsKey === ui._lastSyncFilterOptsKey) return;
+    ui._lastSyncFilterOptsKey = filterOptsKey;
+
+    const scopeAll = ui.srcFilter === 'all' || ui.srcFilter === 'smart';
     const reqCounts = new Map();
     const catCounts = new Map();
-    scopeTasks.forEach(t => {
+    for (let i = 0; i < allTasks.length; i++) {
+      const t = allTasks[i];
+      if (t.st === 'archived') continue;
+      if (!scopeAll && t.source !== ui.srcFilter) continue;
       const r = String(t.sourceRequester || '').trim();
       if (r) reqCounts.set(r, (reqCounts.get(r) || 0) + 1);
       const c = taskCategoryText(t);
       if (c) catCounts.set(c, (catCounts.get(c) || 0) + 1);
-    });
-    const reqs = [...reqCounts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh-CN'));
-    const cats = [...catCounts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh-CN'));
+    }
+    const cmpZh = (a, b) => (b[1] - a[1]) || (ZH_COLLATOR ? ZH_COLLATOR.compare(a[0], b[0]) : a[0].localeCompare(b[0], 'zh-CN'));
+    const reqs = [...reqCounts.entries()].sort(cmpZh);
+    const cats = [...catCounts.entries()].sort(cmpZh);
     if (ui.reqFilter !== 'all' && !reqCounts.has(ui.reqFilter)) ui.reqFilter = 'all';
     if (ui.catFilter !== 'all' && !catCounts.has(ui.catFilter)) ui.catFilter = 'all';
 
@@ -7922,28 +8089,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           break;
       }
     }
-    const starred = sortSidebarTasks(starredRaw);
-    const autoTasks = [...sortActiveSidebarTasks(autoRunningRaw), ...sortSidebarTasks(autoAttentionRaw), ...sortSidebarTasks(autoDoneRaw)];
-    const attn = sortSidebarTasks(attnRaw);
-    const active = sortActiveSidebarTasks(activeRaw);
-    const inboxAll = sortSidebarTasks(inboxAllRaw);
-    const inbox = [];
-    const splitTrack = [];
-    for (let i = 0; i < inboxAll.length; i++) {
-      if (getTaskSplitChildCount(inboxAll[i]) > 0) splitTrack.push(inboxAll[i]);
-      else inbox.push(inboxAll[i]);
+    const inboxRaw = [];
+    const splitTrackRaw = [];
+    for (let i = 0; i < inboxAllRaw.length; i++) {
+      if (getTaskSplitChildCount(inboxAllRaw[i]) > 0) splitTrackRaw.push(inboxAllRaw[i]);
+      else inboxRaw.push(inboxAllRaw[i]);
     }
-    const shelved = sortSidebarTasks(shelvedRaw);
-    const history = sortSidebarTasks(historyRaw);
-    const handedOff = sortSidebarTasks(handedOffRaw);
-    const archived = showArchSection ? sortSidebarTasks(archivedRaw) : [];
     _sbFilterFrameCache = null;
 
     const hasAnyFilter = Boolean(sbSearchTrim || ui.timeFilter !== 'all' || ui.prioFilter !== 'all' || ui.reqFilter !== 'all' || ui.catFilter !== 'all' || (ui.splitFilter && ui.splitFilter !== 'all') || ui.srcFilter !== 'all' || ui.showArchived || ui.quickDueOnly || ui.quickPinnedOnly);
-    const histAutoSig = (history.length > 0 && hasAnyFilter && starred.length + attn.length + active.length + inbox.length + splitTrack.length + shelved.length === 0)
+    const histAutoSig = (historyRaw.length > 0 && hasAnyFilter && starredRaw.length + attnRaw.length + activeRaw.length + inboxRaw.length + splitTrackRaw.length + shelvedRaw.length === 0)
       ? filterObjSig(currentSidebarFilterObj())
       : '';
-    const archivableHistCnt = history.filter(t => !(t.st === 'done' && (t.writebackStatus === 'pending' || t.writebackStatus === 'failed'))).length;
     const expStarred = !ui._sbForceCollapsed?.has('starred') && (ui.showStarred || Boolean(sbSearchTrim));
     const expShelved = Boolean(ui.showShelved);
     const expAttn = Boolean(ui.showAttn);
@@ -7954,6 +8111,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const expHistory = !ui._sbForceCollapsed?.has('history') && (ui.showHistory || (Boolean(histAutoSig) && ui.histAutoCollapsedSig !== histAutoSig));
     const expHandedOff = !ui._sbForceCollapsed?.has('handedOff') && (ui.showHandedOff || Boolean(sbSearchTrim));
     const expArchived = Boolean(ui.showArchivedGrp);
+
+    // Defer sorting collapsed buckets (e.g. 500+ history / archived tasks) to avoid wasted O(N log N) work!
+    const starred = expStarred ? sortSidebarTasks(starredRaw) : starredRaw;
+    const autoTasks = expAutoTasks
+      ? [...sortActiveSidebarTasks(autoRunningRaw), ...sortSidebarTasks(autoAttentionRaw), ...sortSidebarTasks(autoDoneRaw)]
+      : [...autoRunningRaw, ...autoAttentionRaw, ...autoDoneRaw];
+    const attn = expAttn ? sortSidebarTasks(attnRaw) : attnRaw;
+    const active = expActive ? sortActiveSidebarTasks(activeRaw) : activeRaw;
+    const inbox = expInbox ? sortSidebarTasks(inboxRaw) : inboxRaw;
+    const splitTrack = expSplitTrack ? sortSidebarTasks(splitTrackRaw) : splitTrackRaw;
+    const shelved = expShelved ? sortSidebarTasks(shelvedRaw) : shelvedRaw;
+    const history = expHistory ? sortSidebarTasks(historyRaw) : historyRaw;
+    const handedOff = expHandedOff ? sortSidebarTasks(handedOffRaw) : handedOffRaw;
+    const archived = (showArchSection && expArchived) ? sortSidebarTasks(archivedRaw) : (showArchSection ? archivedRaw : []);
+    const archivableHistCnt = history.filter(t => !(t.st === 'done' && (t.writebackStatus === 'pending' || t.writebackStatus === 'failed'))).length;
     const overdueIdsSig = list => list.filter(x => isTaskOverdue(x, startOfTodayFrame)).map(x => x.id).join(',');
 
     // Fingerprint guard: if periodic sync returned identical visible sidebar data & UI state, skip ALL DOM mutations!
@@ -19570,6 +19742,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   // Ultra-fast <0.05ms dock-only updater: parses ONLY the ~3-6 line live footer/spinner/pills fragment
   // without scanning, hashing, touching #termScreenBody, or triggering forced synchronous layout!
   function syncFocusTerminalDockOnly(t, dockScreen) {
+    if (ui.activePanel !== 'tasks') return;
     const termBody = $('#termScreenBody');
     const shell = $('#termShell');
     if (!termBody || !t || (shell && shell.dataset.termTask && shell.dataset.termTask !== t.id)) return;
@@ -19665,6 +19838,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }
 
   function syncFocusTerminalInPlace(t, isPrepend) {
+    if (ui.activePanel !== 'tasks') return;
     const termBody = $('#termScreenBody');
     const shell = $('#termShell');
     if (!termBody || !t || (shell && shell.dataset.termTask && shell.dataset.termTask !== t.id)) return;
@@ -20273,8 +20447,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const dashPeerSig = (ui.snap?.syncStatus?.peers || []).map(p => `${p.hostId}:${p.online ? 1 : 0}:${p.hostName || ''}`).join(',')
       + '|' + JSON.stringify(ui.snap?.syncStatus?.memberAliases || {});
     const nextDashSig = `${ui.dashDays}|${ui.dashLoading ? 1 : 0}|${ui.dashError}|${dashPeerSig}|${JSON.stringify(stats)}`;
-    if (nextDashSig === ui.lastDashSig && $('#dashWrap')) return;
-    const prevScroll = $('#dashWrap')?.scrollTop || 0;
+    if (nextDashSig === ui.lastDashSig && stage.querySelector('#dashWrap')) return;
+    const prevScroll = stage.querySelector('#dashWrap')?.scrollTop || 0;
     ui.lastDashSig = nextDashSig;
 
     const delta = (stats.todayCompleted || 0) - (stats.yesterdayCompleted || 0);
@@ -25860,6 +26034,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         fastSel.classList.add('selected');
         ui.lastSidebarSig = '';
         renderFocus();
+        const curFast = (ui.snap?.tasks || []).find(x => x.id === ui.selectedId);
+        const viewFast = curFast ? getTaskStreamView(curFast) : '';
+        ui.lastFocusSig = `${getRoleProfile()}|${ui.canvasMode}|${ui.rawView}|${viewFast}|${computeSelectedTaskSig(curFast)}`;
+        ui.lastFocusTaskId = curFast?.id || '';
+        ui.lastFocusTaskSt = curFast?.st || '';
         notifyBackendFocusTask(getActiveFocusSyncTaskId(), false);
         return;
       }
@@ -30139,6 +30318,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           cloudAiSystemPrompt: ui.settingsDraft.cloudAiSystemPrompt || '',
         });
         if (snap) {
+          invalidatePanelDomCache();
           const nextStreamView = String(snap?.settings?.defaultStreamView || 'auto').trim().toLowerCase() || 'auto';
           const nextEffectiveStreamView = resolveDefaultStreamView(snap?.settings);
           if (nextStreamView !== prevStreamView || nextEffectiveStreamView !== prevEffectiveStreamView) {
@@ -43886,6 +44066,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     } catch { return '—'; }
   }
 
+  function onAutomationsPanelActivate() {
+    if (ui.autoLoaded && !ui.autoDirty && Date.now() - (ui.autoLastLoadedAt || 0) < 15000) {
+      return;
+    }
+    ui.autoDirty = false;
+    loadAutomationsData(false);
+  }
+
   async function loadAutomationsData(renderNow = false) {
     try {
       const selId = ui.autoSelectedId || '';
@@ -43903,6 +44091,19 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (selId && Array.isArray(selectedRuns)) {
         ui.automationSelectedRunsById[selId] = selectedRuns;
       }
+      ui.autoLoaded = true;
+      ui.autoDirty = false;
+      ui.autoLastLoadedAt = Date.now();
+      const nextAutoDataSig = [
+        ui.automations.map(r => `${r.id}:${r.name}:${r.enabled ? 1 : 0}:${r.updatedAt || ''}:${r.lastRunAt || ''}:${r.lastStatus || ''}:${r.nextRunAt || ''}`).join(','),
+        ui.automationRuns.slice(0, 20).map(r => `${r.id}:${r.status}:${r.finishedAt || r.startedAt || ''}`).join(','),
+        selId && Array.isArray(selectedRuns) ? selectedRuns.slice(0, 20).map(r => `${r.id}:${r.status}:${r.finishedAt || r.startedAt || ''}`).join(',') : '',
+      ].join('|');
+      const dataChanged = nextAutoDataSig !== ui.lastAutoDataSig;
+      ui.lastAutoDataSig = nextAutoDataSig;
+      if (dataChanged && ui.activePanel !== 'automations') {
+        invalidatePanelDomCache('automations');
+      }
       const hadDraft = Boolean(ui.autoDraft);
       if (!ui.autoDraft) {
         if (ui.autoSelectedId) {
@@ -43918,11 +44119,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (ui.activePanel === 'automations') {
         const stage = $('#mainStage');
         const editingRight = Boolean(document.activeElement && document.activeElement.closest('#autoStudio .auto-detail-col'));
-        if (stage && (renderNow || !editingRight || ui.autoTab === 'runs')) {
+        if (stage && (!stage.querySelector('#autoStudio') || ((renderNow || dataChanged) && (renderNow || !editingRight || ui.autoTab === 'runs')))) {
           const activeAI = document.activeElement?.id === 'autoAIPrompt' ? document.activeElement : null;
           const aiSelStart = activeAI?.selectionStart;
           const aiSelEnd = activeAI?.selectionEnd;
-          if (hadDraft && ui.autoTab === 'editor' && $('#autoStudio')) syncAutomationDraftFromDOM();
+          if (hadDraft && ui.autoTab === 'editor' && stage.querySelector('#autoStudio')) syncAutomationDraftFromDOM();
           renderAutomationsPanel(stage);
           if (activeAI) {
             const nextAI = $('#autoAIPrompt');

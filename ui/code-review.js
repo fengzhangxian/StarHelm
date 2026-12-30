@@ -3965,7 +3965,7 @@
     onActivate() {
       const wasDirty = Boolean(S.dirty);
       S.dirty = false;
-      if (!S.loaded || wasDirty || Date.now() - (S.lastLoadedAt || 0) > 2500) {
+      if (!S.loaded || wasDirty || Date.now() - (S.lastLoadedAt || 0) > 30000) {
         loadReviews(!S.loaded);
       }
       const lastPollMs = S.stats?.lastPollAt ? Date.parse(S.stats.lastPollAt) : 0;

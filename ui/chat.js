@@ -91,6 +91,7 @@
 
   const S = {
     loaded: false,
+    dirty: false,
     loadPromise: null,
     lastLoadedAt: 0,
     sessions: [],
@@ -1310,7 +1311,8 @@
     return parts.join('');
   }
 
-  function buildThreadShellHTML(mode) {
+  function buildThreadShellHTML(mode, prebuiltMsgsHtml) {
+    const msgsHtml = typeof prebuiltMsgsHtml === 'string' ? prebuiltMsgsHtml : buildMessagesInnerHTML();
     return `
       <div class="chat-main-col" data-chat-surface="${mode}">
         <div class="chat-main-hd" data-chat-hd-slot="1">
@@ -1318,7 +1320,7 @@
         </div>
         <div class="chat-messages-wrap">
           <div class="chat-messages" data-chat-scroll="${mode}">
-            ${buildMessagesInnerHTML()}
+            ${msgsHtml}
           </div>
           <button type="button" class="chat-scroll-bottom-btn" data-chat-scroll-bottom="${mode}" title="回到底部" aria-label="回到底部">${ICONS.down}</button>
         </div>
@@ -1364,7 +1366,7 @@
   }
 
   function updateSessionListInPlace() {
-    const studio = document.getElementById('chatStudio');
+    const studio = C()?.ui?.activePanel === 'chat' ? document.getElementById('chatStudio') : null;
     if (studio) {
       const h3 = studio.querySelector('.chat-list-hd h3');
       if (h3) h3.textContent = `对话 (${S.sessions.length})`;
@@ -1372,15 +1374,25 @@
       if (clr) clr.style.display = S.search ? '' : 'none';
       const ls = studio.querySelector('.chat-session-list');
       if (ls) {
-        const prevScroll = ls.scrollTop;
-        ls.innerHTML = buildSessionListInnerHTML();
-        if (prevScroll > 0) ls.scrollTop = prevScroll;
+        const html = buildSessionListInnerHTML();
+        const sig = `${html.length}|${html}`;
+        if (ls.dataset.chatListSig !== sig) {
+          const prevScroll = ls.scrollTop;
+          ls.innerHTML = html;
+          ls.dataset.chatListSig = sig;
+          if (prevScroll > 0) ls.scrollTop = prevScroll;
+        }
       }
     }
     if (S.drawerOpen) {
       const sel = document.querySelector('#chatDrawerLayer [data-chat-drawer-sess]');
       if (sel && document.activeElement !== sel) {
-        sel.innerHTML = `<option value="">✦ 新对话</option>${S.sessions.map(s => `<option value="${esc(s.id)}"${s.id === S.activeId ? ' selected' : ''}>${s.pinned ? '★ ' : ''}${esc(s.title || '新对话')}</option>`).join('')}`;
+        const optHtml = `<option value="">✦ 新对话</option>${S.sessions.map(s => `<option value="${esc(s.id)}"${s.id === S.activeId ? ' selected' : ''}>${s.pinned ? '★ ' : ''}${esc(s.title || '新对话')}</option>`).join('')}`;
+        const optSig = `${S.activeId}|${optHtml.length}|${optHtml}`;
+        if (sel.dataset.chatSelSig !== optSig) {
+          sel.innerHTML = optHtml;
+          sel.dataset.chatSelSig = optSig;
+        }
       }
     }
   }
@@ -1388,17 +1400,28 @@
   function updateHeaderInPlace() {
     const sess = currentSessionMeta();
     const ctxHtml = buildCapsulesHTML(sess);
+    const ctxSig = `${ctxHtml.length}|${ctxHtml}`;
     for (const { root, mode } of getVisibleSurfaces()) {
       const hd = root.querySelector('[data-chat-hd-slot]');
       if (hd) {
         const keepHd = document.activeElement && hd.contains(document.activeElement)
           && ((S.renamingId && document.activeElement.matches('[data-chat-rename-input]')) || document.activeElement.tagName === 'SELECT');
-        if (!keepHd) hd.innerHTML = buildHeaderInnerHTML(mode);
+        if (!keepHd) {
+          const hdHtml = buildHeaderInnerHTML(mode);
+          const hdSig = `${hdHtml.length}|${hdHtml}`;
+          if (hd.dataset.chatHdSig !== hdSig) {
+            hd.innerHTML = hdHtml;
+            hd.dataset.chatHdSig = hdSig;
+          }
+        }
       }
       const ctxSlot = root.querySelector('[data-chat-ctx-slot]');
       if (ctxSlot) {
         const keepCtx = document.activeElement && ctxSlot.contains(document.activeElement) && document.activeElement.tagName === 'SELECT';
-        if (!keepCtx) ctxSlot.innerHTML = ctxHtml;
+        if (!keepCtx && ctxSlot.dataset.chatCtxSig !== ctxSig) {
+          ctxSlot.innerHTML = ctxHtml;
+          ctxSlot.dataset.chatCtxSig = ctxSig;
+        }
       }
     }
   }
@@ -1495,13 +1518,23 @@
   function updateMessagesInPlace() {
     cancelPendingStreamPaint();
     const html = buildMessagesInnerHTML();
+    const msgSig = `${html.length}|${html}`;
     let consumedScroll = false;
     for (const { root, mode } of getVisibleSurfaces()) {
       const ms = root.querySelector(`[data-chat-scroll="${mode}"]`);
       if (!ms) continue;
+      if (ms.dataset.chatMsgsSig === msgSig) {
+        if (S.pendingScrollBottom) {
+          ms.scrollTop = ms.scrollHeight;
+          syncScrollBottomBtn(ms);
+          consumedScroll = true;
+        }
+        continue;
+      }
       const prevScroll = ms.scrollTop;
       const wasNearBottom = (ms.scrollHeight - ms.scrollTop - ms.clientHeight) < 72;
       ms.innerHTML = html;
+      ms.dataset.chatMsgsSig = msgSig;
       if (S.pendingScrollBottom || wasNearBottom) {
         ms.scrollTop = ms.scrollHeight;
         consumedScroll = true;
@@ -1669,6 +1702,8 @@
       void loadSessions(true);
     }
     if (!stage.querySelector('#chatStudio')) {
+      const listHtml = buildSessionListInnerHTML();
+      const msgHtml = buildMessagesInnerHTML();
       stage.innerHTML = `
         <div class="chat-studio" id="chatStudio">
           <aside class="chat-list-col">
@@ -1681,13 +1716,16 @@
               <button type="button" class="chat-search-clear" data-chat-clear-search="1" title="清空搜索" style="${S.search ? '' : 'display:none'}">×</button>
             </div>
             <div class="chat-session-list">
-              ${buildSessionListInnerHTML()}
+              ${listHtml}
             </div>
           </aside>
-          ${buildThreadShellHTML('page')}
+          ${buildThreadShellHTML('page', msgHtml)}
         </div>`;
+      const ls = stage.querySelector('.chat-session-list');
+      if (ls) ls.dataset.chatListSig = `${listHtml.length}|${listHtml}`;
       const ms = stage.querySelector('[data-chat-scroll="page"]');
       if (ms) {
+        ms.dataset.chatMsgsSig = `${msgHtml.length}|${msgHtml}`;
         bindScrollListener(ms);
         ms.scrollTop = ms.scrollHeight;
         syncScrollBottomBtn(ms);
@@ -2546,7 +2584,10 @@
 
   function onBackendEvent(payload) {
     const sid = payload?.sessionId || '';
-    if (!S.loaded && C()?.ui?.activePanel !== 'chat' && !S.drawerOpen) return;
+    if (C()?.ui?.activePanel !== 'chat' && !S.drawerOpen) {
+      S.dirty = true;
+      return;
+    }
     if (sid && sid === S.activeId) {
       S.pendingEventSid = sid;
       const isQueueOnly = payload?.kind === 'queued' || payload?.kind === 'queue_updated';
@@ -3534,7 +3575,9 @@
     renderPanel,
     onActivate: () => {
       closeDrawer();
-      if (!S.loaded || Date.now() - (S.lastLoadedAt || 0) > 2500) {
+      const wasDirty = Boolean(S.dirty);
+      S.dirty = false;
+      if (!S.loaded || wasDirty || Date.now() - (S.lastLoadedAt || 0) > 15000) {
         void loadSessions(true);
       } else {
         updateHeaderInPlace();

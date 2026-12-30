@@ -813,17 +813,36 @@
 
   function updateActivityBellBadge() {
     const badge = $('#activityBellBadge');
-    const data = collectActivityData();
-    const count = data.checkpoints.length + data.activeSources.length;
-    if (badge) {
+    const pop = $('#activityPop');
+    const popOpen = Boolean(pop && (S.actOpen || pop.classList.contains('open')));
+    if (popOpen) {
+      const data = collectActivityData();
+      const count = data.checkpoints.length + data.activeSources.length;
+      if (badge) {
+        badge.textContent = count > 99 ? '99+' : String(count);
+        badge.style.display = count > 0 ? '' : 'none';
+        badge.classList.toggle('is-empty', count === 0);
+        badge.classList.toggle('has-badge', count > 0);
+      }
+      renderActivityPopover();
+      return;
+    }
+    const snapSeq = C()?.ui?.snapSeq;
+    if (snapSeq !== undefined && snapSeq === S._lastActBadgeSnapSeq) return;
+    S._lastActBadgeSnapSeq = snapSeq;
+    const tasks = getTasks();
+    let count = 0;
+    for (let i = 0; i < tasks.length; i++) {
+      const t = tasks[i];
+      if ((t.st === 'needs_me' || t.st === 'paused') && t.activeCheckpoint) count++;
+      if (t.sourceChanged && t.st !== 'archived') count++;
+    }
+    if (badge && badge.dataset.cnt !== String(count)) {
+      badge.dataset.cnt = String(count);
       badge.textContent = count > 99 ? '99+' : String(count);
       badge.style.display = count > 0 ? '' : 'none';
       badge.classList.toggle('is-empty', count === 0);
       badge.classList.toggle('has-badge', count > 0);
-    }
-    const pop = $('#activityPop');
-    if (pop && (S.actOpen || pop.classList.contains('open'))) {
-      renderActivityPopover();
     }
   }
 
@@ -2569,7 +2588,7 @@
   }
 
   function getSplitRoot() {
-    return $('#smSplitWbRoot') || $('#taskSplitModal');
+    return $('#mainStage #smSplitWbRoot') || $('#taskSplitModal');
   }
 
   function syncSplitDepOptionLabels() {
@@ -4960,6 +4979,8 @@
   async function loadSplitJobsFromBackend() {
     try {
       const res = await callBackend('listSplitJobs', {});
+      S.splitJobsLoaded = true;
+      S.splitJobsLastLoadedAt = Date.now();
       const fullList = Array.isArray(res?.fullJobs) ? res.fullJobs : [];
       applySplitJobsSummaryList(res?.jobs);
       for (const fj of fullList) {
@@ -5183,7 +5204,10 @@
   }
 
   function onSplitPanelActivate() {
-    loadSplitJobsFromBackend();
+    const hasActiveJob = getSplitJobList().some(j => isSplitJobActiveStatus(j.status));
+    if (!S.splitJobsLoaded || hasActiveJob || Date.now() - (S.splitJobsLastLoadedAt || 0) > 10000) {
+      loadSplitJobsFromBackend();
+    }
     if (!S.splitTaskId || !getTaskById(S.splitTaskId)) {
       const next = findNextSplitCandidate('');
       if (next?.id) {
@@ -5917,11 +5941,16 @@
     if (panes === 'mid' && existingRoot) {
       const midSec = existingRoot.querySelector('.sm-swb-mid');
       if (midSec) {
-        midSec.innerHTML = renderSplitOriginalPaneHtml(getTaskById(S.splitTaskId));
-        const midEl = midSec.querySelector('.sm-swb-mid-body');
-        if (midEl) hydrateSplitMedia(midEl);
-        C()?.hydrateInlineImages?.(stage);
-        if (midEl && prevMidScroll > 0) midEl.scrollTop = prevMidScroll;
+        const midHtml = renderSplitOriginalPaneHtml(getTaskById(S.splitTaskId));
+        const nextMidSig = `${midHtml.length}|${midHtml}`;
+        if (midSec.dataset.swbMidSig !== nextMidSig) {
+          midSec.innerHTML = midHtml;
+          midSec.dataset.swbMidSig = nextMidSig;
+          const midEl = midSec.querySelector('.sm-swb-mid-body');
+          if (midEl) hydrateSplitMedia(midEl);
+          C()?.hydrateInlineImages?.(midSec);
+          if (midEl && prevMidScroll > 0) midEl.scrollTop = prevMidScroll;
+        }
       }
       return;
     }
@@ -6480,6 +6509,34 @@
       return;
     }
 
+    // Fast signature-verified reuse when #smSplitWbRoot is already mounted (e.g. restored from panel DOM cache)
+    if (existingRoot && Boolean(existingRoot.querySelector('.sm-swb-mid')) === Boolean(S.splitWbShowOriginal)) {
+      if (S.splitWbLeftW > 0) existingRoot.style.setProperty('--swb-left-w', `${S.splitWbLeftW}px`);
+      else existingRoot.style.removeProperty('--swb-left-w');
+      if (S.splitWbMidW > 0) existingRoot.style.setProperty('--swb-mid-w', `${S.splitWbMidW}px`);
+      else existingRoot.style.removeProperty('--swb-mid-w');
+      syncLeftPane(existingRoot.querySelector('.sm-swb-left'));
+      if (S.splitWbShowOriginal) {
+        const midSec = existingRoot.querySelector('.sm-swb-mid');
+        if (midSec) {
+          const midHtml = renderSplitOriginalPaneHtml(curTask);
+          const nextMidSig = `${midHtml.length}|${midHtml}`;
+          if (midSec.dataset.swbMidSig !== nextMidSig) {
+            midSec.innerHTML = midHtml;
+            midSec.dataset.swbMidSig = nextMidSig;
+            const midEl = midSec.querySelector('.sm-swb-mid-body');
+            if (midEl) hydrateSplitMedia(midEl);
+            C()?.hydrateInlineImages?.(midSec);
+            if (midEl && prevMidScroll > 0) midEl.scrollTop = prevMidScroll;
+          }
+        }
+      }
+      syncRightPane(existingRoot.querySelector('.sm-swb-right'), rightPaneHtml, nextRightSig, false);
+      ensureSplitTickTimer();
+      return;
+    }
+
+    const midHtmlFull = S.splitWbShowOriginal ? renderSplitOriginalPaneHtml(curTask) : '';
     const rootStyleParts = [];
     if (S.splitWbLeftW > 0) rootStyleParts.push(`--swb-left-w:${S.splitWbLeftW}px`);
     if (S.splitWbMidW > 0) rootStyleParts.push(`--swb-mid-w:${S.splitWbMidW}px`);
@@ -6487,7 +6544,7 @@
       <div class="sm-swb-root${S.splitWbShowOriginal ? '' : ' is-orig-collapsed'}" id="smSplitWbRoot"${rootStyleParts.length ? ` style="${rootStyleParts.join(';')}"` : ''}>
         <aside class="sm-swb-left">${getLeftPaneInnerHtml()}</aside>
         <div class="sm-swb-resizer" data-sm-swb-resize="left" title="拖拽调整列表宽度（双击恢复默认）" role="separator" aria-orientation="vertical"></div>
-        ${S.splitWbShowOriginal ? `<section class="sm-swb-mid">${renderSplitOriginalPaneHtml(curTask)}</section><div class="sm-swb-resizer" data-sm-swb-resize="mid" title="拖拽调整原需求与拆单区宽度（双击恢复默认）" role="separator" aria-orientation="vertical"></div>` : ''}
+        ${S.splitWbShowOriginal ? `<section class="sm-swb-mid">${midHtmlFull}</section><div class="sm-swb-resizer" data-sm-swb-resize="mid" title="拖拽调整原需求与拆单区宽度（双击恢复默认）" role="separator" aria-orientation="vertical"></div>` : ''}
         <section class="sm-swb-right">${rightPaneHtml}</section>
       </div>`;
 
@@ -6495,6 +6552,8 @@
     if (leftAsideFull) leftAsideFull.dataset.swbLeftSig = nextLeftSig;
     const leftEl = stage.querySelector('.sm-swb-left-list');
     if (leftEl) leftEl.dataset.swbRowsSig = nextRowsSig;
+    const midSecFull = stage.querySelector('.sm-swb-mid');
+    if (midSecFull) midSecFull.dataset.swbMidSig = `${midHtmlFull.length}|${midHtmlFull}`;
     const rightSecFull = stage.querySelector('.sm-swb-right');
     if (rightSecFull) rightSecFull.dataset.swbRightSig = nextRightSig;
     const selAllCbFull = stage.querySelector('[data-sm-swb-select-all]');
@@ -13440,6 +13499,14 @@
     if (stage) renderReleaseCenterPanel(stage);
   }
 
+  function onReleasePanelActivate() {
+    if (S.relData && !S.relDirty && !S.relRefreshingGit && Date.now() - (S.relLastLoadedAt || 0) < 15000) {
+      return;
+    }
+    S.relDirty = false;
+    void loadReleaseCenter(false);
+  }
+
   async function loadReleaseCenter(refreshGit = false) {
     clearTimeout(S.relReloadTimer);
     S.relReloadTimer = 0;
@@ -13462,6 +13529,8 @@
         if (seq !== S.relSeq || startedGitSeq !== S.relGitSeq) return data;
       }
       S.relData = data || relBuildFallbackView();
+      S.relLastLoadedAt = Date.now();
+      S.relDirty = false;
       const pool = S.relTab === 'released'
         ? (S.relData.released || [])
         : (S.relData.pending || []).filter(it => !it.release?.blocked);
@@ -17314,6 +17383,7 @@
     renderReleasePipelineTaskBar,
     patchReleasePipelineTaskBarInPlace,
     loadReleaseCenter,
+    onReleasePanelActivate,
     closeReleaseExtractPopover,
     handleReleaseManifestFiles,
     handleReleaseManifestFilePaths,
