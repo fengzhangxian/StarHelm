@@ -827,9 +827,6 @@
       renderActivityPopover();
       return;
     }
-    const snapSeq = C()?.ui?.snapSeq;
-    if (snapSeq !== undefined && snapSeq === S._lastActBadgeSnapSeq) return;
-    S._lastActBadgeSnapSeq = snapSeq;
     const tasks = getTasks();
     let count = 0;
     for (let i = 0; i < tasks.length; i++) {

@@ -1734,6 +1734,7 @@
       }
       return;
     }
+    syncTextareaValue(S.input);
     updateAllRegions();
   }
 

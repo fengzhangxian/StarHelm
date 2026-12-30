@@ -3981,22 +3981,23 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
   }
 
   function saveDrafts() {
-    const steer = $('#steerInput');
+    const stage = $('#mainStage');
+    const steer = stage?.querySelector('#steerInput');
     if (steer && ui.selectedId) ui.drafts['steer:' + ui.selectedId] = steer.value;
-    const inboxQ = $('#inboxQuickInput');
+    const inboxQ = stage?.querySelector('#inboxQuickInput');
     if (inboxQ && ui.selectedId) ui.drafts['inq:' + ui.selectedId] = inboxQ.value;
-    const termInp = $('#termCmdInput');
-    const termTid = $('#termShell')?.dataset?.termTask || ui.selectedId;
+    const termInp = stage?.querySelector('#termCmdInput');
+    const termTid = stage?.querySelector('#termShell')?.dataset?.termTask || ui.selectedId;
     if (termInp && termTid) ui.drafts['term:' + termTid] = termInp.value;
-    const cpInp = $('#cpAnswerInput');
+    const cpInp = stage?.querySelector('#cpAnswerInput');
     if (cpInp && ui.selectedId) ui.drafts['cp:' + ui.selectedId] = cpInp.value;
-    const wbInp = $('#wbEditInput');
+    const wbInp = stage?.querySelector('#wbEditInput');
     if (wbInp && ui.selectedId) {
       if (wbInp.value !== wbInp.defaultValue || ('wb:' + ui.selectedId) in ui.drafts) {
         ui.drafts['wb:' + ui.selectedId] = wbInp.value;
       }
     }
-    const rwInp = $('#rwFeedbackInput');
+    const rwInp = stage?.querySelector('#rwFeedbackInput');
     if (rwInp && ui.selectedId) ui.drafts['rw:' + ui.selectedId] = rwInp.value;
     const cmtRoot = getActiveCommentRoot();
     const cmtTid = getActiveCommentTaskId();
@@ -5507,18 +5508,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     return PANEL_REGISTRY[0];
   }
 
-  function renderNavRail() {
+  function renderNavRail(activeOnly = false) {
     const coreHost = $('#navRailCore');
     const sepEl = $('#navRailPluginSep');
     const pluginHost = $('#navRailPlugins');
     if (!coreHost || !pluginHost) return;
 
-    if (
-      ui.snapSeq !== undefined
-      && ui.snapSeq === ui._lastNavRailSnapSeq
-      && PANEL_REGISTRY.length === ui._lastNavRailRegLen
-      && ui.lastNavRailSig
-    ) {
+    if (activeOnly && ui.lastNavRailSig) {
       if (ui.activePanel !== ui.lastNavRailActivePanel) {
         ui.lastNavRailActivePanel = ui.activePanel;
         const syncBtns = host => {
@@ -5556,8 +5552,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       items.map(x => `${x.p.id}:${x.p.group}:${x.p.label}:${x.cnt}:${x.tone}`).join(','),
     ].join('|');
     if (structSig === ui.lastNavRailSig) {
-      ui._lastNavRailSnapSeq = ui.snapSeq;
-      ui._lastNavRailRegLen = PANEL_REGISTRY.length;
       if (ui.activePanel !== ui.lastNavRailActivePanel) {
         ui.lastNavRailActivePanel = ui.activePanel;
         const syncBtns = host => {
@@ -5574,8 +5568,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     ui.lastNavRailSig = structSig;
     ui.lastNavRailActivePanel = ui.activePanel;
-    ui._lastNavRailSnapSeq = ui.snapSeq;
-    ui._lastNavRailRegLen = PANEL_REGISTRY.length;
 
     const btnHTML = ({ p, cnt, tone }) => {
       const active = p.id === ui.activePanel;
@@ -5717,7 +5709,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (panel.id === 'tasks') {
         const cur = (ui.snap?.tasks || []).find(x => x.id === ui.selectedId);
         const view = cur ? getTaskStreamView(cur) : '';
-        const nextFocusSig = `${getRoleProfile()}|${ui.canvasMode}|${ui.rawView}|${view}|${computeSelectedTaskSig(cur)}`;
+        const nextFocusSig = `${ui.canvasMode}|${ui.rawView}|${view}|${computeSelectedTaskSig(cur)}`;
         if (nextFocusSig !== ui.lastFocusSig) renderAll(false);
       }
       return;
@@ -5740,7 +5732,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     // Frame 0 (<1ms): swap parked/active in-DOM <main> (preserving Blink style & layout cache!),
     // highlight clicked nav button, and toggle task sidebar via content-visibility:hidden (zero LayoutObject destruction).
     const restored = prevPanel !== panel.id ? restorePanelStage(panel.id) : Boolean($('#mainStage')?.firstChild);
-    renderNavRail();
+    renderNavRail(true);
     const wsEl = $('#workspace');
     if (wsEl) wsEl.classList.toggle('no-task-sidebar', !panel.hasTaskSidebar || Boolean(ui.taskSidebarCollapsed));
 
@@ -5911,6 +5903,14 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const prevActivePanel = ui.activePanel;
       panelFallbackChanged = true;
       invalidatePanelDomCache();
+      const stg = $('#mainStage');
+      if (stg) {
+        panelStageMap.delete(prevActivePanel);
+        stg.dataset.stagePanel = curPanel.id;
+        stg.dataset.hasSb = (curPanel.hasTaskSidebar && !ui.taskSidebarCollapsed) ? '1' : '0';
+        if (CACHEABLE_PANELS.has(curPanel.id)) panelStageMap.set(curPanel.id, stg);
+      }
+      ui.lastFocusSig = '';
       if (prevActivePanel === 'matrix') {
         clearMatrixConnectors();
         window.StarHelmPTY?.unmountAll();
@@ -6046,7 +6046,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       clearMatrixConnectors();
       const cur = (ui.snap.tasks || []).find(x => x.id === ui.selectedId);
       const view = cur ? getTaskStreamView(cur) : '';
-      const nextFocusSig = `${getRoleProfile()}|${ui.canvasMode}|${ui.rawView}|${view}|${computeSelectedTaskSig(cur)}`;
+      const nextFocusSig = `${ui.canvasMode}|${ui.rawView}|${view}|${computeSelectedTaskSig(cur)}`;
       const focusStatusChanged = Boolean(cur && ui.lastFocusTaskId === cur.id && ui.lastFocusTaskSt && ui.lastFocusTaskSt !== cur.st);
       const canReuseRestoredFocus = Boolean(restoredFromCache && cur && nextFocusSig === ui.lastFocusSig && $('#mainStage')?.firstChild);
       if (!canReuseRestoredFocus && (!effIncremental || nextFocusSig !== ui.lastFocusSig)) {
@@ -26036,7 +26036,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         renderFocus();
         const curFast = (ui.snap?.tasks || []).find(x => x.id === ui.selectedId);
         const viewFast = curFast ? getTaskStreamView(curFast) : '';
-        ui.lastFocusSig = `${getRoleProfile()}|${ui.canvasMode}|${ui.rawView}|${viewFast}|${computeSelectedTaskSig(curFast)}`;
+        ui.lastFocusSig = `${ui.canvasMode}|${ui.rawView}|${viewFast}|${computeSelectedTaskSig(curFast)}`;
         ui.lastFocusTaskId = curFast?.id || '';
         ui.lastFocusTaskSt = curFast?.st || '';
         notifyBackendFocusTask(getActiveFocusSyncTaskId(), false);
@@ -34445,8 +34445,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (document.getElementById('chatDrawerLayer')?.classList.contains('open') || e.target?.closest?.('#chatStudio, #chatDrawerLayer')) return;
     if (ui.activePanel !== 'tasks' && ui.activePanel !== 'matrix') return;
     const activeEl = document.activeElement;
+    const activeStage = $('#mainStage');
     const termShellEl = e.target?.closest?.('#termShell') || activeEl?.closest?.('#termShell');
-    const focusTermInp = $('#termCmdInput');
+    const focusTermInp = activeStage?.querySelector('#termCmdInput');
     if (termShellEl && termShellEl.dataset.termTask && focusTermInp) {
       e.preventDefault();
       await attachFilesToTerminalPrompt(files, termShellEl.dataset.termTask, focusTermInp);
@@ -34473,12 +34474,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       await attachFilesToTaskSilent(files, selTask.id);
       return;
     }
-    if (!inOtherField && ui.selectedId && $('#steerInput')) {
+    if (!inOtherField && ui.selectedId && activeStage?.querySelector('#steerInput')) {
       e.preventDefault();
       await addFilesToStaged(files, 'composer');
-    } else if (!inOtherField && ui.selectedId && $('#termShell')?.dataset?.termTask && focusTermInp) {
+    } else if (!inOtherField && ui.selectedId && activeStage?.querySelector('#termShell')?.dataset?.termTask && focusTermInp) {
       e.preventDefault();
-      await attachFilesToTerminalPrompt(files, $('#termShell').dataset.termTask, focusTermInp);
+      await attachFilesToTerminalPrompt(files, activeStage.querySelector('#termShell').dataset.termTask, focusTermInp);
     }
   }, true);
 
