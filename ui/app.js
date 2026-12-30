@@ -16871,11 +16871,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                   <div class="lc-detail-img-cap">${esc(m.name || '钉钉图片')}</div>
                 </div>`;
             }
-            const canOpenFile = Boolean(m.localPath && !m.error);
+            const canOpenFile = Boolean((m.localPath || m.id) && !m.error);
+            const fileSub = m.error
+              ? ('加载失败：' + m.error)
+              : (canOpenFile ? '点击用本机应用打开 ↗' : '附件暂不可用');
             return `
-              <div class="lc-detail-img-card${canOpenFile ? '' : ' is-static'}" style="padding:10px"${canOpenFile ? ` data-lc-open-file="${idx}" title="点击用本机应用打开"` : ''}>
-                <div style="font-size:12px;font-weight:600;color:var(--text-1);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(m.name || '附件')}</div>
-                <div style="font-size:11px;color:${m.error ? 'var(--danger)' : 'var(--accent-text,var(--accent))'};margin-top:4px">${esc(m.error ? ('加载失败：' + m.error) : (canOpenFile ? '点击打开本地文件 ↗' : '非图片附件'))}</div>
+              <div class="lc-detail-img-card lc-detail-file-card${canOpenFile ? '' : ' is-static'}"${canOpenFile ? ` data-lc-open-file="${idx}" title="点击用本机默认应用打开"` : ''}>
+                <div class="lc-detail-file-ico" aria-hidden="true">${ICONS.doc}</div>
+                <div class="lc-detail-file-info">
+                  <div class="lc-detail-file-name" title="${esc(m.name || '附件')}">${esc(m.name || '附件')}</div>
+                  <div class="lc-detail-file-sub${m.error ? ' is-err' : ''}">${esc(fileSub)}</div>
+                </div>
               </div>`;
           }).join('')}
         </div>` : '';
@@ -16950,8 +16956,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       wrap.querySelectorAll('[data-lc-open-file]').forEach(card => {
         card.addEventListener('click', () => {
           const item = mediaList[Number(card.dataset.lcOpenFile)];
-          if (item?.localPath) {
+          if (!item) return;
+          if (item.localPath) {
             void callBackend('openLocalFile', { path: item.localPath, taskId }).catch(e => {
+              toast('打开文件失败：' + (e?.message || e));
+            });
+          } else if (item.id) {
+            void callBackend('openSourceMedia', buildSourceMediaPayload(taskId, item.id, item)).catch(e => {
               toast('打开文件失败：' + (e?.message || e));
             });
           }
@@ -17164,90 +17175,519 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     setTimeout(() => { inputEl?.focus(); void doSearch(); }, 20);
   }
 
-  function resolveSourceBannerDetail(t, rawMsg) {
+  function extractMediaRefsFromText(raw) {
+    const s = String(raw || '');
+    const refs = new Set();
+    const reParen = /\[[^\]]{0,48}\]\(\s*(?:mediaId|fileId)\s*=\s*([^)\s\n]+)\s*\)?/gi;
+    let m;
+    while ((m = reParen.exec(s)) !== null) {
+      const id = String(m[1] || '').replace(/(?:\.\.\.|…)+$/, '').trim();
+      if (id.length >= 6) refs.add(id);
+    }
+    const rePlain = /\b(?:mediaId|fileId)\s*[:=]\s*([A-Za-z0-9@$_=+/\-.]{6,})/gi;
+    while ((m = rePlain.exec(s)) !== null) {
+      const id = String(m[1] || '').replace(/[.,;。，；)\]]+$/, '').replace(/(?:\.\.\.|…)+$/, '').trim();
+      if (id.length >= 6) refs.add(id);
+    }
+    const reYx = /fileIdentifier=([A-Za-z0-9_-]{8,})/gi;
+    while ((m = reYx.exec(s)) !== null) {
+      if (m[1]) refs.add(m[1]);
+    }
+    return [...refs];
+  }
+
+  function resolveSourceBannerDetail(t, rawMsg, evtObj = null) {
     const msg = String(rawMsg || '').trim();
     const lcs = Array.isArray(t?.linkedContexts) ? t.linkedContexts.filter(x => x && x.state !== 'dismissed') : [];
-    const mHead = msg.match(/^([^:：\n]{2,64})[：:]\s*([\s\S]*)$/);
+    const mHead = msg.match(/^([^:：\n]{2,72})[：:]\s*([\s\S]*)$/);
     const prefix = mHead ? mHead[1].trim() : '';
     const bodyPart = mHead ? mHead[2].trim() : msg;
     const isLinkedNotice = /关联新内容|关联更新|关联上下文/.test(prefix);
+    const isDingTalkProgress = /钉钉/.test(prefix) || t?.source === 'dingtalk_dida';
+
+    // Extract author/channel hints inside parentheses, e.g. "钉钉有新进展 (高亮亮)" or "钉钉关联新内容 (精灵bug沟通群 · 高亮亮)"
+    const parenMatch = prefix.match(/[（(]([^()（）]+)[）)]/);
+    const hintTokens = parenMatch
+      ? parenMatch[1].split(/[·•,/，]/).map(x => x.trim()).filter(Boolean)
+      : [];
+
+    const cleanBodyProbe = cleanLinkedPreviewText(bodyPart)
+      .replace(/(?:\.\.\.|…)+$/, '')
+      .replace(/\s*\[(图片|文件|视频|语音|附件)\]\s*$/g, '')
+      .trim();
+    const probe = cleanBodyProbe.slice(0, 32);
 
     let matchedLC = null;
-    if (lcs.length > 0 && (isLinkedNotice || /(?:\.\.\.|…)$/.test(msg))) {
-      const cleanBody = bodyPart.replace(/(?:\.\.\.|…)+$/, '').trim();
-      const probe = cleanBody.slice(0, 36);
-      // 1. Prefer matching both channel/author in prefix and body snippet
+    if (lcs.length > 0) {
+      // 1. Prefer matching author/channel hint AND cleaned body snippet
       for (let i = lcs.length - 1; i >= 0; i--) {
         const lc = lcs[i];
-        const fullTxt = String(lc.detail || lc.summary || lc.title || '').trim();
-        if (!fullTxt) continue;
+        const cleanFull = cleanLinkedPreviewText(lc.detail || lc.summary || lc.title || '');
+        if (!cleanFull) continue;
         const ch = String(lc.channel || '').trim();
         const au = String(lc.author || '').trim();
-        const headHit = (!ch || prefix.includes(ch)) && (!au || prefix.includes(au));
-        if (headHit && (!probe || fullTxt.includes(probe))) {
+        const hintHit = hintTokens.length > 0
+          ? hintTokens.some(tok => (au && (au === tok || au.includes(tok) || tok.includes(au))) || (ch && (ch === tok || ch.includes(tok) || tok.includes(ch))))
+          : ((!ch || prefix.includes(ch)) && (!au || prefix.includes(au)));
+        if (hintHit && (!probe || cleanFull.includes(probe) || (cleanFull.length >= 6 && cleanBodyProbe.includes(cleanFull.slice(0, 24))))) {
           matchedLC = lc;
           break;
         }
       }
-      // 2. Fallback: match by body snippet across linked contexts
-      if (!matchedLC && probe.length >= 8) {
+      // 2. Fallback: match by cleaned body snippet across linked contexts
+      if (!matchedLC && probe.length >= 6) {
         for (let i = lcs.length - 1; i >= 0; i--) {
           const lc = lcs[i];
-          const fullTxt = String(lc.detail || lc.summary || lc.title || '').trim();
-          if (fullTxt.includes(probe)) {
+          const cleanFull = cleanLinkedPreviewText(lc.detail || lc.summary || lc.title || '');
+          if (cleanFull && (cleanFull.includes(probe) || (cleanFull.length >= 8 && cleanBodyProbe.includes(cleanFull.slice(0, 24))))) {
             matchedLC = lc;
             break;
           }
         }
       }
-      // 3. Fallback for linked-context notices: pick latest un-fed / latest confirmed linked context
-      if (!matchedLC && isLinkedNotice) {
-        matchedLC = [...lcs].reverse().find(x => !x.fedToAgent && (x.detail || x.summary)) || [...lcs].reverse().find(x => x.detail || x.summary) || null;
+      // 3. Fallback for linked-context or DingTalk progress notices: pick latest matching author or latest un-fed LC
+      if (!matchedLC && (isLinkedNotice || isDingTalkProgress)) {
+        if (hintTokens.length > 0) {
+          matchedLC = [...lcs].reverse().find(x => {
+            const au = String(x.author || '').trim();
+            return au && hintTokens.some(tok => au === tok || au.includes(tok) || tok.includes(au));
+          }) || null;
+        }
+        if (!matchedLC && isLinkedNotice) {
+          matchedLC = [...lcs].reverse().find(x => !x.fedToAgentAt && (x.detail || x.summary)) || [...lcs].reverse().find(x => x.detail || x.summary) || null;
+        }
       }
     }
 
-    const lcDetail = String(matchedLC?.detail || matchedLC?.summary || '').trim();
-    const fullContent = (lcDetail && lcDetail.length > bodyPart.replace(/(?:\.\.\.|…)+$/, '').length)
-      ? lcDetail
-      : (bodyPart || msg);
+    // Recover full untruncated content from matchedLC, comments, or latestProgress (so truncated mediaId=... gets restored!)
+    const lcRaw = String(matchedLC?.detail || matchedLC?.summary || '').trim();
+    let recoveredRaw = '';
+    if (lcRaw && lcRaw.length >= cleanBodyProbe.length) {
+      recoveredRaw = lcRaw;
+    }
+    if (!recoveredRaw || /mediaId=[^)\s]*\.{2,}|fileId=[^)\s]*\.{2,}/.test(recoveredRaw)) {
+      const comments = Array.isArray(t?.comments) ? t.comments : [];
+      for (const c of comments) {
+        const cTxt = String(c?.content || '').trim();
+        if (!cTxt) continue;
+        const cClean = cleanLinkedPreviewText(cTxt);
+        if ((probe.length >= 6 && cClean.includes(probe)) || (evtObj?.author && c.author === evtObj.author && (!probe || cClean.includes(probe.slice(0, 14))))) {
+          if (cTxt.length > recoveredRaw.length) recoveredRaw = cTxt;
+          break;
+        }
+      }
+      const lp = String(t?.latestProgress || '').trim();
+      if (lp && (!probe || cleanLinkedPreviewText(lp).includes(probe)) && lp.length > recoveredRaw.length) {
+        recoveredRaw = lp;
+      }
+    }
+    const rawContent = recoveredRaw || bodyPart || msg;
+    const fullContent = rawContent;
+
+    // Collect matching task.sourceMedia items referenced by this update (or all sourceMedia when banner indicates media)
+    const allSM = Array.isArray(t?.sourceMedia) ? t.sourceMedia : [];
+    const refIds = extractMediaRefsFromText(`${msg}\n${rawContent}`);
+    const matchedMedia = [];
+    const seenSM = new Set();
+    const pushSM = (m) => {
+      if (!m) return;
+      const key = String(m.id || m.remoteId || m.remoteUrl || m.localPath || '');
+      if (!key || seenSM.has(key)) return;
+      seenSM.add(key);
+      matchedMedia.push(m);
+    };
+    if (refIds.length > 0 && allSM.length > 0) {
+      for (const m of allSM) {
+        const rid = String(m.remoteId || '').trim();
+        const rurl = String(m.remoteUrl || '').trim();
+        const hit = refIds.some(ref => (rid && (rid === ref || rid.startsWith(ref) || ref.startsWith(rid))) || (rurl && rurl.includes(ref)));
+        if (hit) pushSM(m);
+      }
+    }
+    if (!matchedLC && matchedMedia.length === 0 && allSM.length > 0 && /图片|截图|附件|文件|视频|语音|mediaId|fileId|fileIdentifier/i.test(`${msg}\n${rawContent}`)) {
+      for (const m of allSM) pushSM(m);
+    }
+
+    const badgeKind = matchedLC
+      ? (matchedLC.kind === 'yunxiao' ? 'is-yx' : 'is-dt')
+      : (/云效/.test(prefix) || t?.source === 'yunxiao' ? 'is-yx' : (/钉钉/.test(prefix) || t?.source === 'dingtalk_dida' ? 'is-dt' : (/滴答/.test(prefix) || t?.source === 'dida365' ? 'is-dida' : 'is-src')));
+    const badgeLabel = badgeKind === 'is-yx' ? '云效' : badgeKind === 'is-dt' ? '钉钉' : badgeKind === 'is-dida' ? '滴答' : '动态';
+
     const title = prefix || (matchedLC ? [matchedLC.channel, matchedLC.author].filter(Boolean).join(' · ') : '来源动态详情');
     const metaBits = [];
-    if (matchedLC?.occurredAt) metaBits.push(matchedLC.occurredAt);
-    const remoteUrl = /^https?:\/\//i.test(String(matchedLC?.remoteUrl || '').trim()) ? String(matchedLC.remoteUrl).trim() : '';
-    return { title, fullContent, metaText: metaBits.join(' · '), remoteUrl };
+    if (matchedLC?.channel) metaBits.push(`来源：${matchedLC.channel}`);
+    if (matchedLC?.author) metaBits.push(`发送人：${matchedLC.author}`);
+    else if (evtObj?.author) metaBits.push(`更新人：${evtObj.author}`);
+    if (matchedLC?.occurredAt) metaBits.push(`时间：${matchedLC.occurredAt}`);
+    else if (evtObj?.createdAt) metaBits.push(`时间：${formatSourceNoticeTime(evtObj.createdAt)}`);
+    if (matchedLC?.remoteStatus) metaBits.push(`状态：${matchedLC.remoteStatus}`);
+    else if (evtObj?.statusName) metaBits.push(`状态：${evtObj.statusName}`);
+    if (matchedLC?.commentCount > 0) metaBits.push(`${matchedLC.commentCount} 条评论`);
+    const remoteUrl = /^https?:\/\//i.test(String(matchedLC?.remoteUrl || '').trim())
+      ? String(matchedLC.remoteUrl).trim()
+      : resolveTaskSourceUrl(t);
+    return {
+      title,
+      fullContent,
+      rawContent,
+      metaParts: metaBits,
+      metaText: metaBits.join(' · '),
+      remoteUrl,
+      matchedLC,
+      matchedMedia,
+      badgeKind,
+      badgeLabel,
+    };
   }
 
   function renderExpandableSourceBanner(t, { tone, dot, msg, actsHtml }) {
     const rawMsg = String(msg || '来源侧有新进展');
-    const expanded = Boolean(ui.sourceBannerExpandedByTask?.[t.id]);
-    if (!expanded) {
-      return `
-        <div class="banner-strip is-${tone}">
-          <button type="button" class="banner-msg is-clickable" data-toggle-banner-expand="${esc(t.id)}" title="${esc(stripMdPlain(rawMsg))}（点击展开详细内容）" aria-expanded="false">
-            <i class="s-dot ${dot}" style="margin-right:6px;flex-shrink:0"></i>
-            <span class="banner-msg-text">${renderMdInline(rawMsg, t.id, { plain: true })}</span>
-            <span class="banner-expand-cue" aria-hidden="true">展开 ▾</span>
-          </button>
-          <div class="banner-acts">${actsHtml}</div>
-        </div>`;
-    }
-    const detail = resolveSourceBannerDetail(t, rawMsg);
+    const cleanOneLine = cleanLinkedPreviewText(rawMsg) || rawMsg;
     return `
-      <div class="banner-strip is-${tone} is-expanded">
-        <div class="banner-strip-top">
-          <button type="button" class="banner-msg is-clickable is-expanded-hd" data-toggle-banner-expand="${esc(t.id)}" aria-expanded="true" title="点击收起详细内容">
-            <i class="s-dot ${dot}" style="margin-right:6px;flex-shrink:0"></i>
-            <span class="banner-msg-title">${esc(detail.title)}</span>
-            ${detail.metaText ? `<span class="banner-msg-meta">${esc(detail.metaText)}</span>` : ''}
-            <span class="banner-expand-cue" aria-hidden="true">收起 ▴</span>
-          </button>
-          <div class="banner-acts">
-            ${detail.remoteUrl ? `<button type="button" class="btn" data-open-url="${esc(detail.remoteUrl)}" style="height:23px;font-size:11px;padding:0 8px" title="在浏览器打开原链接">原链接 ↗</button>` : ''}
-            ${actsHtml}
-          </div>
-        </div>
-        <div class="banner-detail md-prose">${renderMarkdown(detail.fullContent, t.id)}</div>
+      <div class="banner-strip is-${tone}">
+        <button type="button" class="banner-msg is-clickable" data-toggle-banner-expand="${esc(t.id)}" title="${esc(stripMdPlain(cleanOneLine))}（点击弹窗查看完整内容、图片与文件）">
+          <i class="s-dot ${dot}" style="margin-right:6px;flex-shrink:0"></i>
+          <span class="banner-msg-text">${renderMdInline(cleanOneLine, t.id, { plain: true })}</span>
+          <span class="banner-expand-cue" aria-hidden="true">展开 ↗</span>
+        </button>
+        <div class="banner-acts">${actsHtml}</div>
       </div>`;
+  }
+
+  function openSourceBannerDetailModal(taskId, opts = {}) {
+    if (!taskId) return;
+    const tObj = getTaskById(taskId);
+    if (!tObj) return;
+    const rawMsg = String(opts.message || tObj.sourceUpdateMsg || '来源侧有新进展');
+    const evtObj = opts.event || (Array.isArray(tObj.sourceEvents) && tObj.sourceEvents.length
+      ? [...tObj.sourceEvents].reverse().find(ev => ev && String(ev.message || '') === rawMsg) || null
+      : null);
+    const detail = resolveSourceBannerDetail(tObj, rawMsg, evtObj);
+    const lcInit = detail.matchedLC || null;
+
+    document.getElementById('srcBannerDetailModal')?.remove();
+    const wrap = document.createElement('div');
+    wrap.id = 'srcBannerDetailModal';
+    wrap.className = 'lc-modal-backdrop';
+    document.body.appendChild(wrap);
+
+    let alive = true;
+    let fetchSeq = 0;
+    const onEsc = ev => {
+      if (ev.key === 'Escape' && !$('#imageLightboxModal')?.classList.contains('open')) close();
+    };
+    const close = () => {
+      alive = false;
+      fetchSeq++;
+      document.removeEventListener('keydown', onEsc);
+      wrap.remove();
+    };
+    document.addEventListener('keydown', onEsc);
+    wrap.addEventListener('click', ev => { if (ev.target === wrap) close(); });
+
+    // Maintain unified media list: each item { id, name, kind, mimeType, localPath, dataUrl, remoteId, remoteUrl, blobSha256, loading, error }
+    const isImageMedia = (m) => {
+      if (!m) return false;
+      if (m.kind === 'image') return true;
+      if (String(m.mimeType || '').toLowerCase().startsWith('image/')) return true;
+      return /\.(png|jpe?g|gif|webp|bmp|svg|heic|heif|avif)$/i.test(String(m.name || m.localPath || ''));
+    };
+
+    const mergeUniqueMediaItems = (primaryList, extraSMList) => {
+      const out = [];
+      const seenKeys = new Set();
+      const itemKeys = (item) => {
+        const ks = [];
+        if (item.id) ks.push('id:' + String(item.id).trim().toLowerCase());
+        if (item.remoteId) ks.push('rid:' + String(item.remoteId).trim().toLowerCase());
+        if (item.localPath) ks.push('lp:' + String(item.localPath).trim().replace(/\\/g, '/').toLowerCase());
+        return ks;
+      };
+      const add = (item) => {
+        if (!item) return;
+        const ks = itemKeys(item);
+        if (ks.some(k => seenKeys.has(k))) return;
+        ks.forEach(k => seenKeys.add(k));
+        out.push(item);
+      };
+      for (const p of (primaryList || [])) add(p);
+      for (const sm of (extraSMList || [])) {
+        const key = `${taskId}:${sm.id}`;
+        const cached = ui.mediaPreviewCache?.[key];
+        add({
+          id: sm.id || '',
+          name: sm.name || (isImageMedia(sm) ? '图片' : '附件'),
+          kind: isImageMedia(sm) ? 'image' : (sm.kind || 'file'),
+          mimeType: sm.mimeType || '',
+          localPath: sm.localPath || cached?.localPath || '',
+          dataUrl: safeImgSrc(cached?.dataUrl || ''),
+          remoteId: sm.remoteId || '',
+          remoteUrl: sm.remoteUrl || '',
+          blobSha256: sm.blobSha256 || '',
+          fromSourceMedia: true,
+        });
+      }
+      return out;
+    };
+
+    let currentLC = lcInit;
+    let mediaList = mergeUniqueMediaItems([], detail.matchedMedia);
+
+    const buildFooterActionsHtml = (liveTask) => {
+      if (!liveTask) return '';
+      const isHistOnly = Boolean(opts.event && String(liveTask.sourceUpdateMsg || '') !== String(opts.event.message || ''));
+      const updMsg = String(opts.message || liveTask.sourceUpdateMsg || '');
+      const evtKind = evtObj?.kind || '';
+      const tone = classifyBannerTone(updMsg, evtKind);
+      const isAgentTask = ['running', 'needs_me', 'paused', 'review', 'queued'].includes(liveTask.st);
+      const isTerminal = ['done', 'cancelled', 'archived'].includes(liveTask.st);
+      const smartAct = renderSourceNoticeActionBtn(liveTask, updMsg, evtKind);
+      const btns = [];
+      if (smartAct) btns.push(smartAct);
+      if (!isTerminal && tone !== 'danger') {
+        if (liveTask.st === 'inbox') {
+          btns.push(`<button type="button" class="btn primary" data-sbm-feed-all="${esc(liveTask.id)}" style="height:26px;font-size:12px;padding:0 12px">写入补充说明</button>`);
+        } else if (isAgentTask) {
+          btns.push(`<button type="button" class="btn primary" data-sbm-feed-all="${esc(liveTask.id)}" style="height:26px;font-size:12px;padding:0 12px">发给智能体</button>`);
+        }
+      }
+      if (!isHistOnly && liveTask.sourceChanged) {
+        btns.push(`<button type="button" class="btn" data-dismiss-upd="${esc(liveTask.id)}" data-sbm-close-after="1" style="height:26px;font-size:12px;padding:0 10px">忽略</button>`);
+      }
+      return btns.join('');
+    };
+
+    const renderModal = (loading, errMsg) => {
+      const prevBody = wrap.querySelector('.lc-detail-body');
+      const savedScrollTop = prevBody ? prevBody.scrollTop : 0;
+      const liveTask = getTaskById(taskId) || tObj;
+      const bodySource = currentLC
+        ? String(currentLC.detail || currentLC.summary || detail.fullContent || '')
+        : String(detail.fullContent || '');
+      // When rich media cards are shown (or loading from LinkedContext), clean raw DingTalk mediaId/fileId tokens
+      // so the text stays crisp while actual images & clickable file cards appear in the media grid below.
+      const hasRichGrid = mediaList.length > 0 || Boolean(currentLC);
+      const displayBody = hasRichGrid
+        ? cleanLinkedPreviewText(bodySource)
+        : bodySource.replace(/\[([^\]]{0,32})\]\((?:mediaId|fileId)=[^)\s\n]*\.{2,}/gi, (_, lbl) => `[${String(lbl || '附件').replace(/消息$/, '')}]`);
+
+      const metaParts = currentLC ? [
+        currentLC.channel ? `来源：${currentLC.channel}` : '',
+        currentLC.author ? `发送人：${currentLC.author}` : '',
+        currentLC.occurredAt ? `时间：${currentLC.occurredAt}` : '',
+        currentLC.remoteStatus ? `状态：${currentLC.remoteStatus}` : '',
+        currentLC.commentCount > 0 ? `${currentLC.commentCount} 条评论` : '',
+      ].filter(Boolean) : detail.metaParts;
+
+      const remoteUrl = /^https?:\/\//i.test(String(currentLC?.remoteUrl || '').trim())
+        ? String(currentLC.remoteUrl).trim()
+        : detail.remoteUrl;
+
+      const mediaHtml = mediaList.length ? `
+        <div class="lc-detail-media-grid">
+          ${mediaList.map((m, idx) => {
+            const imgMode = isImageMedia(m);
+            if (imgMode && m.dataUrl) {
+              return `
+                <div class="lc-detail-img-card" data-sbm-preview-img="${idx}" title="点击放大查看原图">
+                  <img src="${esc(m.dataUrl)}" alt="${esc(m.name || '图片')}" />
+                  <div class="lc-detail-img-cap">${esc(m.name || '图片')}</div>
+                </div>`;
+            }
+            if (imgMode && m.loading) {
+              return `
+                <div class="lc-detail-img-card is-static" style="padding:14px 10px;align-items:center;justify-content:center;min-height:110px;gap:6px">
+                  <div style="opacity:0.65">${ICONS.image}</div>
+                  <div style="font-size:11px;color:var(--text-3)">正在加载图片…</div>
+                </div>`;
+            }
+            const canOpenFile = Boolean((m.localPath || m.id || m.remoteId) && !m.error);
+            const fileSub = m.error
+              ? ('加载失败：' + m.error)
+              : (imgMode ? '点击用本机应用打开 ↗' : (canOpenFile ? '点击用本机应用打开 ↗' : '附件暂不可用'));
+            return `
+              <div class="lc-detail-img-card lc-detail-file-card${canOpenFile ? '' : ' is-static'}"${canOpenFile ? ` data-sbm-open-file="${idx}" title="点击用本机默认应用打开"` : ''}>
+                <div class="lc-detail-file-ico" aria-hidden="true">${imgMode ? ICONS.image : ICONS.doc}</div>
+                <div class="lc-detail-file-info">
+                  <div class="lc-detail-file-name" title="${esc(m.name || '附件')}">${esc(m.name || '附件')}</div>
+                  <div class="lc-detail-file-sub${m.error ? ' is-err' : ''}">${esc(fileSub)}</div>
+                </div>
+              </div>`;
+          }).join('')}
+        </div>` : '';
+
+      const errHtml = errMsg ? `
+        <div class="lc-detail-err">
+          <span>拉取完整内容失败：${esc(errMsg)}</span>
+          <button type="button" class="btn" id="sbmDetailRetry" style="height:22px;font-size:11px;padding:0 8px;flex-shrink:0">重试</button>
+        </div>` : '';
+
+      const footActsHtml = buildFooterActionsHtml(liveTask);
+
+      wrap.innerHTML = `
+        <div class="lc-modal-box" style="width:min(680px,94vw);max-height:84vh" role="dialog" aria-modal="true" aria-label="来源动态详情">
+          <div class="lc-modal-hd">
+            <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1">
+              <span class="lc-badge ${esc(detail.badgeKind)}">${esc(detail.badgeLabel)}</span>
+              <h3 style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(detail.title)}</h3>
+            </div>
+            <button type="button" class="btn" id="sbmDetailClose" style="height:24px;padding:0 8px;flex-shrink:0">关闭</button>
+          </div>
+          ${metaParts.length ? `<div class="lc-detail-meta">${metaParts.map(p => `<span>${esc(p)}</span>`).join('')}</div>` : ''}
+          <div class="lc-detail-body md-prose">
+            ${displayBody ? renderMarkdown(displayBody, taskId) : '<div style="color:var(--text-3)">暂无详细内容</div>'}
+            ${loading ? '<div style="font-size:12px;color:var(--text-3);margin-top:10px">正在拉取图片、文件与完整内容…</div>' : ''}
+            ${errHtml}
+            ${mediaHtml}
+          </div>
+          <div class="lc-detail-foot">
+            <div>
+              ${remoteUrl ? `<button type="button" class="btn" data-open-url="${esc(remoteUrl)}" style="height:26px;font-size:11.5px;padding:0 10px">打开原链接 ↗</button>` : ''}
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end">
+              ${footActsHtml}
+            </div>
+          </div>
+        </div>`;
+
+      const nextBody = wrap.querySelector('.lc-detail-body');
+      if (nextBody && savedScrollTop > 0) nextBody.scrollTop = savedScrollTop;
+
+      wrap.querySelector('#sbmDetailClose')?.addEventListener('click', close);
+      wrap.querySelector('#sbmDetailRetry')?.addEventListener('click', () => startHydrate());
+      wrap.querySelector('[data-sbm-feed-all]')?.addEventListener('click', () => {
+        close();
+        void runFeedLinkedContextAction(taskId, currentLC ? currentLC.id : '', null);
+      });
+      wrap.querySelectorAll('[data-sync-upd], [data-dismiss-upd], [data-sbm-close-after], [data-banner-local-close], [data-banner-archive], [data-banner-withdraw-archive], [data-banner-stop-archive], [data-reset-inbox], [data-unarchive]').forEach(btn => {
+        btn.addEventListener('click', () => { setTimeout(close, 30); });
+      });
+
+      wrap.querySelectorAll('[data-sbm-preview-img]').forEach(card => {
+        card.addEventListener('click', () => {
+          const item = mediaList[Number(card.dataset.sbmPreviewImg)];
+          if (!item?.dataUrl) return;
+          const imgs = mediaList
+            .filter(x => x && x.dataUrl)
+            .map((x, i) => ({
+              key: `sbm:${taskId}:${i}:${x.id || x.name || ''}`,
+              kind: 'src',
+              title: x.name || '图片',
+              src: x.dataUrl,
+              localPath: x.localPath || '',
+              thumbSrc: x.dataUrl,
+            }));
+          const startIdx = Math.max(0, imgs.findIndex(x => x.src === item.dataUrl));
+          if (imgs.length > 1 && typeof showLightboxGalleryIndex === 'function') {
+            lbGallery.items = imgs;
+            lbGallery.index = startIdx;
+            lbGallery.thumbsSig = '';
+            void showLightboxGalleryIndex(startIdx);
+          } else if (typeof openLightbox === 'function') {
+            openLightbox(item.name || '图片', item.dataUrl, item.localPath || '', taskId, item.id || '', false, false);
+          }
+        });
+      });
+
+      wrap.querySelectorAll('[data-sbm-open-file]').forEach(card => {
+        card.addEventListener('click', () => {
+          const item = mediaList[Number(card.dataset.sbmOpenFile)];
+          if (!item) return;
+          if (item.localPath) {
+            void callBackend('openLocalFile', { path: item.localPath, taskId }).catch(e => {
+              toast('打开文件失败：' + (e?.message || e));
+            });
+          } else {
+            const payload = buildSourceMediaPayload(taskId, item.id || item.remoteId || '', {
+              remoteId: item.remoteId || '',
+              remoteUrl: item.remoteUrl || '',
+              name: item.name || '',
+              blobSha256: item.blobSha256 || '',
+            });
+            void callBackend('openSourceMedia', payload).then(res => {
+              if (res?.localPath) item.localPath = res.localPath;
+            }).catch(e => {
+              toast('打开文件失败：' + (e?.message || e));
+            });
+          }
+        });
+      });
+
+      hydrateInlineImages(wrap);
+    };
+
+    const hydrateSourceMediaImages = (seq) => {
+      const pendingImgs = mediaList.filter(m => m && isImageMedia(m) && !m.dataUrl && !m.error && (m.id || m.remoteId));
+      if (!pendingImgs.length) return;
+      for (const m of pendingImgs) m.loading = true;
+      renderModal(false, '');
+      Promise.all(pendingImgs.map(async (m) => {
+        try {
+          const payload = buildSourceMediaPayload(taskId, m.id || m.remoteId, {
+            remoteId: m.remoteId || '',
+            remoteUrl: m.remoteUrl || '',
+            name: m.name || '',
+            blobSha256: m.blobSha256 || '',
+            thumb: true,
+          });
+          const res = await callBackend('previewSourceMedia', payload);
+          const s = safeImgSrc(res?.dataUrl || '');
+          m.loading = false;
+          if (s) {
+            m.dataUrl = s;
+            if (res?.localPath) m.localPath = res.localPath;
+            if (m.id) cacheMediaPreview(`${taskId}:${m.id}`, res);
+          } else if (res?.localPath) {
+            m.localPath = res.localPath;
+          } else {
+            m.error = '图片预览暂不可用';
+          }
+        } catch (err) {
+          m.loading = false;
+          m.error = String(err?.message || err || '加载失败');
+        }
+      })).then(() => {
+        if (!alive || seq !== fetchSeq) return;
+        renderModal(false, '');
+      });
+    };
+
+    const startHydrate = () => {
+      const seq = ++fetchSeq;
+      if (currentLC) {
+        renderModal(true, '');
+        void callBackend('getLinkedContextDetail', { taskId, contextId: currentLC.id })
+          .then(res => {
+            if (!alive || seq !== fetchSeq) return;
+            const freshLc = res?.context || currentLC;
+            const previews = Array.isArray(res?.mediaPreviews) ? res.mediaPreviews : [];
+            currentLC = freshLc;
+            mediaList = mergeUniqueMediaItems(previews, detail.matchedMedia);
+            const curT = getTaskById(taskId);
+            const curIdx = curT ? (ui.snap?.tasks || []).indexOf(curT) : -1;
+            if (curT && curIdx >= 0 && Array.isArray(curT.linkedContexts)) {
+              const nextLinked = curT.linkedContexts.map(x => (x && x.id === freshLc.id ? { ...x, ...freshLc } : x));
+              const updated = { ...curT, linkedContexts: nextLinked };
+              setTaskAt(curIdx, updated);
+              if (ui.canvasMode === 'focus' && ui.selectedId === taskId) {
+                syncFocusLinkedContextsInPlace(updated);
+              }
+            }
+            renderModal(false, '');
+            hydrateSourceMediaImages(seq);
+          })
+          .catch(err => {
+            if (!alive || seq !== fetchSeq) return;
+            renderModal(false, String(err?.message || err || '网络或服务异常'));
+            hydrateSourceMediaImages(seq);
+          });
+      } else {
+        renderModal(false, '');
+        hydrateSourceMediaImages(seq);
+      }
+    };
+
+    startHydrate();
   }
 
   function renderSourceNoticeHistoryDrawer(t) {
@@ -17277,7 +17717,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
                   ${ev.statusName ? `<span class="notice-hist-tag status">${esc(ev.statusName)}</span>` : ''}
                   ${ev.createdAt ? `<span class="notice-hist-time">${esc(formatSourceNoticeTime(ev.createdAt))}</span>` : ''}
                 </div>
-                <div class="notice-hist-msg">${renderMdInline(ev.message, t.id)}</div>
+                <div class="notice-hist-msg is-clickable" data-open-notice-modal="${esc(t.id)}" data-notice-id="${esc(ev.id)}" title="点击弹窗查看完整内容、图片与文件">${renderMdInline(cleanLinkedPreviewText(ev.message) || ev.message, t.id, { plain: true })}</div>
               </div>
               <div class="notice-hist-acts">
                 ${!isCurrentActive ? `<button type="button" class="btn" data-restore-notice="${esc(t.id)}" data-notice-id="${esc(ev.id)}" style="height:23px;font-size:11px" title="恢复此条通知到顶部提醒栏以便继续处理">恢复提醒</button>` : ''}
@@ -28698,8 +29138,18 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (tbe) {
       const tid = tbe.dataset.toggleBannerExpand;
       if (tid) {
-        ui.sourceBannerExpandedByTask[tid] = !ui.sourceBannerExpandedByTask[tid];
-        renderFocus();
+        openSourceBannerDetailModal(tid);
+      }
+      return;
+    }
+    const onm = e.target.closest('[data-open-notice-modal]');
+    if (onm) {
+      const tid = onm.dataset.openNoticeModal;
+      const eid = onm.dataset.noticeId || '';
+      if (tid) {
+        const tObj = getTaskById(tid);
+        const evObj = (tObj?.sourceEvents || []).find(ev => ev && ev.id === eid) || null;
+        openSourceBannerDetailModal(tid, evObj ? { message: evObj.message, event: evObj } : {});
       }
       return;
     }
