@@ -42,6 +42,10 @@
     selectedId: '',
     filter: 'all', // all | pending | active | issues | passed
     repoFilter: '',
+    authorFilter: '',
+    timeFilter: '', // '' | today | yesterday | 3d | 7d | 30d | this_week | this_month | custom
+    dateFrom: '',   // YYYY-MM-DD (local)
+    dateTo: '',     // YYYY-MM-DD (local)
     hideClosed: false,
     search: '',
     searchComposing: false,
@@ -276,13 +280,87 @@
     }
   }
 
-  function listUniqueRepos() {
-    const set = new Set();
+  function listUniqueReposWithCounts() {
+    const map = new Map();
     S.items.forEach(it => {
       const r = String(it.repoName || it.repoId || '').trim();
-      if (r) set.add(r);
+      if (r) map.set(r, (map.get(r) || 0) + 1);
     });
-    return [...set].sort((a, b) => a.localeCompare(b));
+    return [...map.entries()]
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .map(([name, count]) => ({ name, count }));
+  }
+
+  function listUniqueAuthorsWithCounts() {
+    const map = new Map();
+    S.items.forEach(it => {
+      const name = String(it.authorName || '').trim();
+      if (name) map.set(name, (map.get(name) || 0) + 1);
+    });
+    return [...map.entries()]
+      .sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0], 'zh-CN'))
+      .map(([name, count]) => ({ name, count }));
+  }
+
+  function getItemTimestampMs(it) {
+    const raw = it?.updatedAt || it?.mrUpdatedAt || it?.lastReviewedAt || it?.createdAt || '';
+    if (!raw) return 0;
+    const ms = Date.parse(raw);
+    return Number.isFinite(ms) ? ms : 0;
+  }
+
+  function formatLocalDateYMD(ms) {
+    if (!ms) return '';
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) return '';
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  }
+
+  function parseLocalDateStartMs(ymd) {
+    const m = String(ymd || '').trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!m) return 0;
+    return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])).getTime();
+  }
+
+  function getTimeFilterBounds(mode, dateFrom, dateTo) {
+    if (!mode) return null;
+    const now = new Date();
+    const nowMs = now.getTime();
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const DAY = 86400000;
+    if (mode === 'today') return { startMs: startOfToday, endMs: Infinity };
+    if (mode === 'yesterday') return { startMs: startOfToday - DAY, endMs: startOfToday };
+    if (mode === '3d') return { startMs: nowMs - 3 * DAY, endMs: Infinity };
+    if (mode === '7d') return { startMs: nowMs - 7 * DAY, endMs: Infinity };
+    if (mode === '30d') return { startMs: nowMs - 30 * DAY, endMs: Infinity };
+    if (mode === 'this_week') {
+      const dow = (now.getDay() + 6) % 7;
+      return { startMs: startOfToday - dow * DAY, endMs: Infinity };
+    }
+    if (mode === 'this_month') {
+      return { startMs: new Date(now.getFullYear(), now.getMonth(), 1).getTime(), endMs: Infinity };
+    }
+    if (mode === 'custom') {
+      const fromMs = parseLocalDateStartMs(dateFrom);
+      const toStartMs = parseLocalDateStartMs(dateTo);
+      if (!fromMs && !toStartMs) return null;
+      return {
+        startMs: fromMs || -Infinity,
+        endMs: toStartMs ? (toStartMs + DAY) : Infinity,
+      };
+    }
+    return null;
+  }
+
+  function hasActiveFacetFilters() {
+    return Boolean(String(S.search || '').trim() || S.authorFilter || S.timeFilter || S.repoFilter);
+  }
+
+  function hasActiveListFilters() {
+    return Boolean(hasActiveFacetFilters() || S.filter !== 'all' || S.hideClosed);
   }
 
   function getOrderedFindings(item) {
@@ -328,19 +406,37 @@
     return filteredItems()[0] || S.items[0] || null;
   }
 
-  function filteredItems() {
-    const q = String(S.search || '').trim().toLowerCase();
+  function baseFilteredItems() {
+    const tokens = String(S.search || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const bounds = getTimeFilterBounds(S.timeFilter, S.dateFrom, S.dateTo);
     return S.items.filter(it => {
+      if (S.repoFilter && String(it.repoName || it.repoId || '') !== S.repoFilter) return false;
+      if (S.authorFilter && String(it.authorName || '').trim() !== S.authorFilter) return false;
+      let tsMs = 0;
+      if (bounds || tokens.length) {
+        tsMs = getItemTimestampMs(it);
+      }
+      if (bounds) {
+        if (!tsMs || tsMs < bounds.startMs || tsMs >= bounds.endMs) return false;
+      }
+      if (tokens.length) {
+        const ymd = formatLocalDateYMD(tsMs);
+        const hay = `${it.repoName || ''} #${it.localId || ''} ${it.localId || ''} ${it.title || ''} ${it.displayTitle || ''} ${it.authorName || ''} ${it.sourceBranch || ''} ${it.targetBranch || ''} ${it.linkedWorkitemSerial || ''} ${it.linkedWorkitemTitle || ''} ${ymd}`.toLowerCase();
+        for (const tok of tokens) {
+          if (!hay.includes(tok)) return false;
+        }
+      }
+      return true;
+    });
+  }
+
+  function filteredItems() {
+    return baseFilteredItems().filter(it => {
       if (S.filter === 'pending' && !['awaiting_confirm', 'draft_saved', 'failed'].includes(it.status)) return false;
       if (S.filter === 'active' && !['queued', 'reviewing'].includes(it.status)) return false;
       if (S.filter === 'issues' && !(it.verdict === 'issues' || ['commented', 'rejected'].includes(it.status))) return false;
       if (S.filter === 'passed' && it.status !== 'passed') return false;
       if (S.filter === 'all' && S.hideClosed && (it.status === 'closed' || it.status === 'skipped')) return false;
-      if (S.repoFilter && String(it.repoName || it.repoId || '') !== S.repoFilter) return false;
-      if (q) {
-        const hay = `${it.repoName || ''} #${it.localId || ''} ${it.title || ''} ${it.authorName || ''} ${it.sourceBranch || ''} ${it.targetBranch || ''} ${it.linkedWorkitemSerial || ''}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
       return true;
     });
   }
@@ -1761,6 +1857,38 @@
       </div>`;
   }
 
+  const CR_SUBMIT_LABELS = {
+    PASS: '已通过',
+    NOT_PASS: '不通过',
+    COMMENT_ONLY: '仅评论',
+    DRAFT: '草稿',
+  };
+
+  function renderRoundVerdictPillsHTML(h, opts = {}) {
+    const hFindings = Array.isArray(h?.findings) ? h.findings : [];
+    const subCode = String(h?.submittedAs || '').trim();
+    const subLabel = CR_SUBMIT_LABELS[subCode] || subCode;
+    if (hFindings.length > 0) {
+      const blockerCntH = hFindings.filter(f => f.severity === 'blocker').length;
+      const sugCntH = hFindings.length - blockerCntH;
+      const mainPill = opts.interactive
+        ? `<button type="button" class="cr-pill cr-hist-toggle-pill ${h.verdict === 'pass' ? 'is-ok' : 'is-warn'}" data-cr-toggle-hist="${esc(opts.hKey || '')}" title="${opts.isCollapsed ? '点击展开该轮问题明细' : '点击收起该轮问题明细'}">
+            <span>${hFindings.length} 处问题${blockerCntH > 0 && sugCntH > 0 ? `（${blockerCntH} 需修改 · ${sugCntH} 建议）` : ''}</span>
+            <span class="cr-hist-chev" aria-hidden="true">${opts.isCollapsed ? '▸' : '▾'}</span>
+          </button>`
+        : `<span class="cr-pill ${h.verdict === 'pass' ? 'is-ok' : 'is-warn'}">${hFindings.length} 处问题</span>`;
+      const subPill = subCode ? `<span class="cr-pill is-muted" title="${esc(subCode)}">${esc(subLabel)}</span>` : '';
+      return `${mainPill}${subPill}`;
+    }
+    if (h?.verdict === 'pass') {
+      if (subCode === 'PASS') {
+        return `<span class="cr-pill is-ok" title="评审通过并已提交通过 (PASS)">✓ 已通过</span>`;
+      }
+      return `<span class="cr-pill is-ok">通过</span>${subCode ? `<span class="cr-pill is-muted" title="${esc(subCode)}">${esc(subLabel)}</span>` : ''}`;
+    }
+    return `<span class="cr-pill is-warn">0 处问题</span>${subCode ? `<span class="cr-pill is-muted" title="${esc(subCode)}">${esc(subLabel)}</span>` : ''}`;
+  }
+
   function renderChangeBriefHTML(item, isWorking, mrDescHtml) {
     const linkedHtml = renderLinkedTaskCardHTML(item);
     const briefRaw = String(item.changeBrief || '').trim();
@@ -1810,7 +1938,6 @@
       .filter(h => String(h?.changeBrief || '').trim() && !(curRoundNum > 0 && Number(h.round) === curRoundNum && briefRaw));
     let histBriefsHtml = '';
     if (pastBriefs.length) {
-      const submitLabels = { PASS: '通过', NOT_PASS: '不通过', COMMENT_ONLY: '仅评论', DRAFT: '草稿' };
       const isBriefRoundOpen = (h, idx) => {
         const k = `${item.id}:${h.round}`;
         return Object.prototype.hasOwnProperty.call(S.briefHistOpen, k) ? Boolean(S.briefHistOpen[k]) : idx === 0;
@@ -1826,15 +1953,13 @@
             ${pastBriefs.map((h, idx) => {
               const hKey = `${item.id}:${h.round}`;
               const open = isBriefRoundOpen(h, idx);
-              const hFindingsCnt = Array.isArray(h.findings) ? h.findings.length : 0;
               const previewTxt = stripMdPreview(h.summary || h.changeBrief || '');
               return `
                 <div class="cr-brief-hist-card${open ? ' is-open' : ''}">
                   <div class="cr-brief-hist-hd">
                     <strong>第 ${h.round} 轮</strong>
                     ${h.commitSha ? `<span class="cr-mono-chip">${esc(String(h.commitSha).slice(0, 7))}</span>` : ''}
-                    <span class="cr-pill ${h.verdict === 'pass' ? 'is-ok' : 'is-warn'}">${hFindingsCnt > 0 ? `${hFindingsCnt} 处问题` : (h.verdict === 'pass' ? '通过' : '0 处问题')}</span>
-                    ${h.submittedAs ? `<span class="cr-pill is-muted">${esc(submitLabels[h.submittedAs] || h.submittedAs)}</span>` : ''}
+                    ${renderRoundVerdictPillsHTML(h, { interactive: false })}
                     <span class="cr-muted" style="margin-left:auto">${esc(relTime(h.reviewedAt))}</span>
                     <button type="button" class="cr-link-btn" data-cr-copy-hist-brief="${esc(String(h.round))}">复制</button>
                     <button type="button" class="cr-link-btn" data-cr-toggle-brief-hist="${esc(hKey)}">${open ? '收起 ▴' : '展开 ▾'}</button>
@@ -1950,20 +2075,12 @@
       tabBodyHtml = renderDiffWorkbenchHTML(item, isWorking);
     } else if (S.detailTab === 'history') {
       const hist = allRounds;
-      const submitLabels = {
-        PASS: '通过',
-        NOT_PASS: '不通过',
-        COMMENT_ONLY: '仅评论',
-        DRAFT: '草稿',
-      };
       tabBodyHtml = hist.length
         ? `<div class="cr-hist-list">
             ${hist.map(h => {
               const hFindings = Array.isArray(h.findings) ? h.findings : [];
               const hKey = `${item.id}:${h.round}`;
               const isCollapsed = Boolean(S.histCollapsed[hKey]);
-              const blockerCntH = hFindings.filter(f => f.severity === 'blocker').length;
-              const sugCntH = hFindings.length - blockerCntH;
               const hFindingsHtml = hFindings.length && !isCollapsed ? `
                 <div class="cr-hist-findings">
                   ${hFindings.map((f, fIdx) => {
@@ -2001,13 +2118,7 @@
                   <strong>第 ${h.round} 轮</strong>
                   ${h.isCurrent ? '<span class="cr-pill is-accent">当前轮</span>' : ''}
                   ${h.commitSha ? `<span class="cr-mono-chip">${esc(String(h.commitSha).slice(0, 7))}</span>` : ''}
-                  ${hFindings.length
-                    ? `<button type="button" class="cr-pill cr-hist-toggle-pill ${h.verdict === 'pass' ? 'is-ok' : 'is-warn'}" data-cr-toggle-hist="${esc(hKey)}" title="${isCollapsed ? '点击展开该轮问题明细' : '点击收起该轮问题明细'}">
-                        <span>${hFindings.length} 处问题${blockerCntH > 0 && sugCntH > 0 ? `（${blockerCntH} 需修改 · ${sugCntH} 建议）` : ''}</span>
-                        <span class="cr-hist-chev" aria-hidden="true">${isCollapsed ? '▸' : '▾'}</span>
-                      </button>`
-                    : `<span class="cr-pill ${h.verdict === 'pass' ? 'is-ok' : 'is-warn'}">${h.verdict === 'pass' ? '通过' : '0 处问题'}</span>`}
-                  ${h.submittedAs ? `<span class="cr-pill is-muted" title="${esc(h.submittedAs)}">${esc(submitLabels[h.submittedAs] || h.submittedAs)}</span>` : ''}
+                  ${renderRoundVerdictPillsHTML(h, { interactive: true, hKey, isCollapsed })}
                   ${h.engine ? `<span class="cr-muted">${esc(h.engine)}</span>` : ''}
                   <span class="cr-muted" style="margin-left:auto">${esc(relTime(h.reviewedAt))}</span>
                 </div>
@@ -2278,7 +2389,16 @@
 
   function renderListCardsHTML(list, sel) {
     if (!list.length) {
-      return `<div class="cr-list-empty">${(!S.loaded || S.loading) ? '正在加载评审记录…' : '当前筛选下没有 MR'}</div>`;
+      if (!S.loaded || S.loading) {
+        return `<div class="cr-list-empty">正在加载评审记录…</div>`;
+      }
+      if (S.items.length && hasActiveListFilters()) {
+        return `<div class="cr-list-empty">
+          <div>当前筛选下没有匹配的 MR</div>
+          <button type="button" class="btn sm-mini-btn cr-empty-reset-btn" data-cr-reset-filters="1">清除筛选</button>
+        </div>`;
+      }
+      return `<div class="cr-list-empty">当前筛选下没有 MR</div>`;
     }
     return list.map(it => {
       const sm = STATUS_META[it.status] || { label: it.status, tone: 'muted' };
@@ -2319,13 +2439,30 @@
   }
 
   function computeCounts() {
+    const base = baseFilteredItems();
     return {
-      all: S.items.length,
-      pending: S.items.filter(x => ['awaiting_confirm', 'draft_saved', 'failed'].includes(x.status)).length,
-      active: S.items.filter(x => ['queued', 'reviewing'].includes(x.status)).length,
-      issues: S.items.filter(x => x.verdict === 'issues' || ['commented', 'rejected'].includes(x.status)).length,
-      passed: S.items.filter(x => x.status === 'passed').length,
+      all: S.hideClosed ? base.filter(x => x.status !== 'closed' && x.status !== 'skipped').length : base.length,
+      pending: base.filter(x => ['awaiting_confirm', 'draft_saved', 'failed'].includes(x.status)).length,
+      active: base.filter(x => ['queued', 'reviewing'].includes(x.status)).length,
+      issues: base.filter(x => x.verdict === 'issues' || ['commented', 'rejected'].includes(x.status)).length,
+      passed: base.filter(x => x.status === 'passed').length,
     };
+  }
+
+  function renderListSyncRightHTML(list, hasClosed) {
+    const parts = [];
+    if (hasActiveFacetFilters()) {
+      parts.push(`<span class="cr-sync-ts" data-cr-list-count="1">${list.length}/${S.items.length}</span>`);
+    } else if (!(hasClosed && S.filter === 'all')) {
+      parts.push(`<span class="cr-sync-ts" data-cr-list-count="1">${list.length} 项</span>`);
+    }
+    if (hasClosed && S.filter === 'all') {
+      parts.push(`<button type="button" class="cr-mini-flt${S.hideClosed ? ' active' : ''}" data-cr-toggle-hide-closed="1" title="隐藏已关闭与已忽略的 MR">${S.hideClosed ? '已隐藏关闭' : '隐藏关闭'}</button>`);
+    }
+    if (hasActiveListFilters()) {
+      parts.push(`<button type="button" class="cr-mini-flt cr-reset-flt-btn" data-cr-reset-filters="1" title="清空所有搜索与筛选条件">重置</button>`);
+    }
+    return parts.join('');
   }
 
   function renderFilterRowHTML(counts) {
@@ -2358,8 +2495,17 @@
         if (preserveScroll && prevScroll > 0) listScroll.scrollTop = prevScroll;
       }
     }
-    const cntEl = stage.querySelector('[data-cr-list-count]');
-    if (cntEl) cntEl.textContent = `${list.length} 项`;
+    const hasClosed = S.items.some(x => x.status === 'closed' || x.status === 'skipped');
+    const syncR = stage.querySelector('.cr-list-sync-r');
+    if (syncR) syncR.innerHTML = renderListSyncRightHTML(list, hasClosed);
+    const clearBtn = stage.querySelector('#crSearchClear');
+    if (clearBtn) clearBtn.classList.toggle('is-hidden', !S.search);
+    const authorSel = stage.querySelector('#crAuthorFilter');
+    if (authorSel) authorSel.classList.toggle('is-active', Boolean(S.authorFilter));
+    const timeSel = stage.querySelector('#crTimeFilter');
+    if (timeSel) timeSel.classList.toggle('is-active', Boolean(S.timeFilter));
+    const repoSel = stage.querySelector('#crRepoFilter');
+    if (repoSel) repoSel.classList.toggle('is-active', Boolean(S.repoFilter));
   }
 
   function patchInlineComposerInDOM() {
@@ -2568,7 +2714,7 @@
     const concInnerHtml = `${(runCnt > 0 || remoteRunCnt > 0) ? '<span class="cr-spin-dot"></span>' : ''}${runCnt}/${maxConc}${qCnt > 0 ? ` · 排队 ${qCnt}` : ''}${remoteRunCnt > 0 ? ` · 远端 ${remoteRunCnt}` : ''}`;
 
     // Skip redundant full DOM rebuilds triggered by unrelated background task `state:changed` events.
-    const panelSig = `${S.itemsVersion}|${S.loaded ? 1 : 0}|${(!S.loaded && S.loading) ? 1 : 0}|${S.syncing ? 1 : 0}|${S.selectedId}|${S.filter}|${S.repoFilter}|${S.search}|${S.hideClosed ? 1 : 0}|${S.detailTab}|${S.triggerOpen ? 1 : 0}|${S.rerunOpen ? 1 : 0}|${S.editingFindingId}|${S.addingFinding ? 1 : 0}|${runCnt}|${qCnt}|${remoteRunCnt}|${maxConc}`;
+    const panelSig = `${S.itemsVersion}|${S.loaded ? 1 : 0}|${(!S.loaded && S.loading) ? 1 : 0}|${S.syncing ? 1 : 0}|${S.selectedId}|${S.filter}|${S.repoFilter}|${S.authorFilter}|${S.timeFilter}|${S.dateFrom}|${S.dateTo}|${S.search}|${S.hideClosed ? 1 : 0}|${S.detailTab}|${S.triggerOpen ? 1 : 0}|${S.rerunOpen ? 1 : 0}|${S.editingFindingId}|${S.addingFinding ? 1 : 0}|${runCnt}|${qCnt}|${remoteRunCnt}|${maxConc}`;
     if (!forceFull && stage.querySelector('.cr-shell') && S.lastPanelSig === panelSig) {
       const syncEl = stage.querySelector('.cr-list-sync-l');
       if (syncEl) {
@@ -2615,8 +2761,34 @@
     const sel = getSelectedItem();
     if (sel && sel.id !== S.selectedId) S.selectedId = sel.id;
     const counts = computeCounts();
-    const repos = listUniqueRepos();
+    const repos = listUniqueReposWithCounts();
+    const authors = listUniqueAuthorsWithCounts();
     const hasClosed = S.items.some(x => x.status === 'closed' || x.status === 'skipped');
+    const authorOptionsHtml = [
+      `<option value="">全部人${authors.length ? ` (${authors.length})` : ''}</option>`,
+      ...(S.authorFilter && !authors.some(a => a.name === S.authorFilter)
+        ? [`<option value="${esc(S.authorFilter)}" selected>${esc(S.authorFilter)}</option>`]
+        : []),
+      ...authors.map(a => `<option value="${esc(a.name)}"${S.authorFilter === a.name ? ' selected' : ''}>${esc(a.name)} (${a.count})</option>`),
+    ].join('');
+    const timeOptionsHtml = [
+      ['', '全部时间'],
+      ['today', '今天'],
+      ['yesterday', '昨天'],
+      ['3d', '近 3 天'],
+      ['7d', '近 7 天'],
+      ['30d', '近 30 天'],
+      ['this_week', '本周'],
+      ['this_month', '本月'],
+      ['custom', '自定义日期…'],
+    ].map(([val, lbl]) => `<option value="${val}"${S.timeFilter === val ? ' selected' : ''}>${lbl}</option>`).join('');
+    const repoOptionsHtml = [
+      `<option value="">全部仓库${repos.length ? ` (${repos.length})` : ''}</option>`,
+      ...(S.repoFilter && !repos.some(r => r.name === S.repoFilter)
+        ? [`<option value="${esc(S.repoFilter)}" selected>${esc(S.repoFilter)}</option>`]
+        : []),
+      ...repos.map(r => `<option value="${esc(r.name)}"${S.repoFilter === r.name ? ' selected' : ''}>${esc(r.name)} (${r.count})</option>`),
+    ].join('');
 
     const localRepos = (snap?.settings?.repos || []).slice(0, 6);
     const triggerDrawerHtml = S.triggerOpen ? `
@@ -2672,18 +2844,24 @@
               </div>
               <div class="cr-list-sync-row">
                 <div class="cr-list-sync-l">${statusBadgeHtml || '<span class="cr-sync-ts">自动同步已就绪</span>'}</div>
-                ${hasClosed && S.filter === 'all'
-                  ? `<button type="button" class="cr-mini-flt${S.hideClosed ? ' active' : ''}" data-cr-toggle-hide-closed="1" title="隐藏已关闭与已忽略的 MR">${S.hideClosed ? '已隐藏关闭' : '隐藏关闭'}</button>`
-                  : `<span class="cr-sync-ts" data-cr-list-count="1">${list.length} 项</span>`}
+                <div class="cr-list-sync-r">${renderListSyncRightHTML(list, hasClosed)}</div>
               </div>
-              <div class="cr-search-row">
-                <input type="text" class="native-input cr-search-inp" id="crSearchInput" value="${esc(S.search)}" placeholder="搜索仓库 / #编号" />
-                ${repos.length >= 2 ? `
-                  <select class="native-sel cr-repo-sel" id="crRepoFilter" title="按仓库筛选">
-                    <option value="">全部仓库 (${repos.length})</option>
-                    ${repos.map(r => `<option value="${esc(r)}"${S.repoFilter === r ? ' selected' : ''}>${esc(r)}</option>`).join('')}
-                  </select>` : ''}
+              <div class="cr-search-wrap">
+                <svg class="cr-search-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                <input type="text" class="native-input cr-search-inp" id="crSearchInput" value="${esc(S.search)}" placeholder="搜索人 / 仓库 / #编号 / 标题" />
+                <button type="button" class="cr-search-clear${S.search ? '' : ' is-hidden'}" id="crSearchClear" data-cr-clear-search="1" title="清空搜索" aria-label="清空搜索">×</button>
               </div>
+              <div class="cr-facet-row">
+                <select class="native-sel cr-facet-sel${S.authorFilter ? ' is-active' : ''}" id="crAuthorFilter" title="按提交人筛选">${authorOptionsHtml}</select>
+                <select class="native-sel cr-facet-sel${S.timeFilter ? ' is-active' : ''}" id="crTimeFilter" title="按更新时间筛选">${timeOptionsHtml}</select>
+                ${repos.length >= 2 || S.repoFilter ? `<select class="native-sel cr-facet-sel${S.repoFilter ? ' is-active' : ''}" id="crRepoFilter" title="按仓库筛选">${repoOptionsHtml}</select>` : ''}
+              </div>
+              ${S.timeFilter === 'custom' ? `
+                <div class="cr-date-range-row">
+                  <input type="date" class="native-input cr-date-inp" id="crDateFrom" value="${esc(S.dateFrom)}" title="开始日期" aria-label="开始日期" />
+                  <span class="cr-date-sep">至</span>
+                  <input type="date" class="native-input cr-date-inp" id="crDateTo" value="${esc(S.dateTo)}" title="截止日期" aria-label="截止日期" />
+                </div>` : ''}
               <div class="cr-filter-row">${renderFilterRowHTML(counts)}</div>
             </div>
             <div class="cr-list-scroll">${renderListCardsHTML(list, sel)}</div>
@@ -3093,6 +3271,32 @@
       }
       if (t.closest('[data-cr-toggle-hide-closed]')) {
         S.hideClosed = !S.hideClosed;
+        rerenderIfActive(true);
+        return;
+      }
+      if (t.closest('[data-cr-clear-search]')) {
+        S.search = '';
+        clearTimeout(S.searchDebounceTimer);
+        S.searchDebounceTimer = 0;
+        const inp = document.getElementById('crSearchInput');
+        if (inp) {
+          inp.value = '';
+          inp.focus();
+        }
+        updateListDOM();
+        return;
+      }
+      if (t.closest('[data-cr-reset-filters]')) {
+        S.search = '';
+        S.authorFilter = '';
+        S.timeFilter = '';
+        S.dateFrom = '';
+        S.dateTo = '';
+        S.repoFilter = '';
+        S.filter = 'all';
+        S.hideClosed = false;
+        clearTimeout(S.searchDebounceTimer);
+        S.searchDebounceTimer = 0;
         rerenderIfActive(true);
         return;
       }
@@ -3888,6 +4092,8 @@
       if (!t || !isPanelActive()) return;
       if (t.id === 'crSearchInput') {
         S.search = t.value;
+        const clearBtn = document.getElementById('crSearchClear');
+        if (clearBtn) clearBtn.classList.toggle('is-hidden', !S.search);
         if (!S.searchComposing) {
           clearTimeout(S.searchDebounceTimer);
           S.searchDebounceTimer = setTimeout(() => {
@@ -3964,6 +4170,51 @@
       }
       if (t.id === 'crRepoFilter' && isPanelActive()) {
         S.repoFilter = t.value || '';
+        const nextList = filteredItems();
+        if (nextList.length && !nextList.some(x => x.id === S.selectedId)) {
+          S.selectedId = nextList[0].id;
+        }
+        updateListDOM();
+        updateDetailDOM();
+        return;
+      }
+      if (t.id === 'crAuthorFilter' && isPanelActive()) {
+        S.authorFilter = t.value || '';
+        const nextList = filteredItems();
+        if (nextList.length && !nextList.some(x => x.id === S.selectedId)) {
+          S.selectedId = nextList[0].id;
+        }
+        updateListDOM();
+        updateDetailDOM();
+        return;
+      }
+      if (t.id === 'crTimeFilter' && isPanelActive()) {
+        const prev = S.timeFilter;
+        S.timeFilter = t.value || '';
+        if (S.timeFilter === 'custom' && !S.dateFrom && !S.dateTo) {
+          const todayYmd = formatLocalDateYMD(Date.now());
+          S.dateFrom = todayYmd;
+          S.dateTo = todayYmd;
+        }
+        const nextList = filteredItems();
+        if (nextList.length && !nextList.some(x => x.id === S.selectedId)) {
+          S.selectedId = nextList[0].id;
+        }
+        if (prev === 'custom' || S.timeFilter === 'custom') {
+          rerenderIfActive(true);
+        } else {
+          updateListDOM();
+          updateDetailDOM();
+        }
+        return;
+      }
+      if ((t.id === 'crDateFrom' || t.id === 'crDateTo') && isPanelActive()) {
+        if (t.id === 'crDateFrom') S.dateFrom = t.value || '';
+        else S.dateTo = t.value || '';
+        const nextList = filteredItems();
+        if (nextList.length && !nextList.some(x => x.id === S.selectedId)) {
+          S.selectedId = nextList[0].id;
+        }
         updateListDOM();
         updateDetailDOM();
         return;

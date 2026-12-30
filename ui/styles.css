@@ -12607,12 +12607,45 @@ body.is-cr-resizing, body.is-cr-resizing * {
   min-height: 18px;
 }
 .cr-list-sync-l { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.cr-search-row { display: flex; align-items: center; gap: 6px; }
-.cr-search-inp { flex: 1; min-width: 0; height: 31px !important; font-size: calc(12.5px * var(--font-scale, 1)) !important; border-radius: 7px !important; }
-.cr-repo-sel {
-  width: 114px; flex-shrink: 0; height: 31px !important; font-size: calc(12px * var(--font-scale, 1)) !important;
-  padding: 0 22px 0 8px !important; border-radius: 7px !important;
+.cr-list-sync-r { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.cr-reset-flt-btn { color: var(--accent-text, var(--accent)) !important; }
+.cr-search-wrap { position: relative; display: flex; align-items: center; }
+.cr-search-ico {
+  position: absolute; left: 9px; pointer-events: none; color: var(--text-3); opacity: 0.75;
 }
+.cr-search-inp {
+  flex: 1; min-width: 0; width: 100%; height: 31px !important;
+  padding: 0 26px 0 27px !important;
+  font-size: calc(12.5px * var(--font-scale, 1)) !important; border-radius: 7px !important;
+}
+.cr-search-clear {
+  position: absolute; right: 5px; width: 20px; height: 20px; border-radius: 5px;
+  border: none; background: transparent; color: var(--text-3); cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: 14px; line-height: 1; padding: 0;
+}
+.cr-search-clear:hover { background: var(--row-bg-hover); color: var(--text-1); }
+.cr-search-clear.is-hidden { display: none; }
+.cr-facet-row { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.cr-facet-sel {
+  flex: 1 1 0; min-width: 0; height: 28px !important;
+  font-size: calc(11.6px * var(--font-scale, 1)) !important;
+  padding: 0 18px 0 7px !important; border-radius: 7px !important;
+  text-overflow: ellipsis;
+}
+.cr-facet-sel.is-active {
+  border-color: var(--accent-border) !important;
+  background-color: var(--accent-soft) !important;
+  color: var(--accent-text, var(--text-1)) !important;
+}
+.cr-date-range-row { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.cr-date-inp {
+  flex: 1 1 0; min-width: 0; height: 28px !important;
+  padding: 0 6px !important; font-size: calc(11.3px * var(--font-scale, 1)) !important;
+  border-radius: 7px !important; font-variant-numeric: tabular-nums;
+}
+.cr-date-sep { font-size: 11px; color: var(--text-3); flex-shrink: 0; }
+.cr-empty-reset-btn { margin-top: 10px; }
 .cr-filter-row {
   display: flex; gap: 2px; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none;
 }
