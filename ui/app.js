@@ -1319,6 +1319,7 @@
     if (ae?.closest?.('#matrixWrap') && (ae.tagName === 'TEXTAREA' || ae.tagName === 'INPUT' || ae.isContentEditable)) {
       return true;
     }
+    if (ae?.classList?.contains('umd-wysiwyg') || ae?.dataset?.umdMounted === '1') return true;
     return aid === 'liveModel' || aid === 'liveEffort' || aid === 'liveMode' || aid === 'liveSandbox' ||
       aid === 'rwStationSel' || aid === 'rwFeedbackInput' || aid === 'taskCommentWysiwyg' || aid === 'cmtEditWysiwyg' ||
       aid === 'etDescWysiwyg' || aid === 'etNotesWysiwyg' || aid === 'dtReplyWysiwyg' || aid === 'splitHandoffWysiwyg' ||
@@ -4252,7 +4253,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
   function isEditingControlStaleForTask(t) {
     if (!t) return false;
-    const aid = document.activeElement?.id || '';
+    const ae = document.activeElement;
+    const aid = ae?.id || ae?._umdTa?.id || '';
     if (!aid) return false;
     if (t.st !== 'review' && (aid === 'rwFeedbackInput' || aid === 'rwStationSel' || aid === 'rvTargetStatus' || aid === 'wbEditInput')) {
       return true;
@@ -15547,42 +15549,70 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (target) target.focus();
   }
 
+  let _tbStateRaf = 0;
   function refreshToolbarActiveStates() {
-    const activeEl = document.activeElement;
-    if (!activeEl || !activeEl.classList?.contains('md-wysiwyg')) return;
-    let scope = 'main';
-    let root = getActiveCommentRoot();
-    if (activeEl.id === 'cmtEditWysiwyg') {
-      scope = 'edit';
-    } else if (activeEl.id === 'etDescWysiwyg') {
-      scope = 'et-desc';
-      root = $('#editTaskModal') || document;
-    } else if (activeEl.id === 'etNotesWysiwyg') {
-      scope = 'et-notes';
-      root = $('#editTaskModal') || document;
-    } else if (activeEl.id === 'dtReplyWysiwyg') {
-      scope = 'dt-reply';
-      root = $('#dingTalkReplyModal') || document;
-    } else if (activeEl.id === 'splitHandoffWysiwyg') {
-      scope = 'split-handoff';
-      root = $('#splitHandoffModal') || document;
-    }
-    const tb = root.querySelector(`.md-toolbar[data-md-scope="${scope}"]`);
-    if (!tb) return;
-    const check = (act, cmd) => {
-      let on = false;
-      try { on = document.queryCommandState(cmd); } catch {}
-      tb.querySelector(`[data-md-act="${act}"]`)?.classList.toggle('active', Boolean(on));
-    };
-    check('bold', 'bold');
-    check('italic', 'italic');
-    check('strike', 'strikeThrough');
-    check('ul', 'insertUnorderedList');
-    check('ol', 'insertOrderedList');
+    if (_tbStateRaf) return;
+    _tbStateRaf = requestAnimationFrame(() => {
+      _tbStateRaf = 0;
+      const activeEl = document.activeElement;
+      if (!activeEl || !activeEl.classList?.contains('md-wysiwyg')) return;
+      if (activeEl.classList.contains('umd-wysiwyg') && activeEl._umdShell) {
+        const tb = activeEl._umdShell.querySelector('[data-umd-toolbar="1"]');
+        if (!tb) return;
+        const checkUmd = (act, cmd) => {
+          let on = false;
+          try { on = document.queryCommandState(cmd); } catch {}
+          tb.querySelector(`[data-umd-act="${act}"]`)?.classList.toggle('active', Boolean(on));
+        };
+        checkUmd('bold', 'bold');
+        checkUmd('italic', 'italic');
+        checkUmd('strike', 'strikeThrough');
+        checkUmd('ul', 'insertUnorderedList');
+        checkUmd('ol', 'insertOrderedList');
+        return;
+      }
+      let scope = 'main';
+      let root = getActiveCommentRoot();
+      if (activeEl.id === 'cmtEditWysiwyg') {
+        scope = 'edit';
+      } else if (activeEl.id === 'etDescWysiwyg') {
+        scope = 'et-desc';
+        root = $('#editTaskModal') || document;
+      } else if (activeEl.id === 'etNotesWysiwyg') {
+        scope = 'et-notes';
+        root = $('#editTaskModal') || document;
+      } else if (activeEl.id === 'dtReplyWysiwyg') {
+        scope = 'dt-reply';
+        root = $('#dingTalkReplyModal') || document;
+      } else if (activeEl.id === 'splitHandoffWysiwyg') {
+        scope = 'split-handoff';
+        root = $('#splitHandoffModal') || document;
+      } else if (activeEl.id === 'ikvDescWysiwyg') {
+        scope = 'ikv-desc';
+        root = activeEl.closest('.inline-kv-md-shell') || document;
+      } else if (activeEl.id === 'ikvNotesWysiwyg') {
+        scope = 'ikv-notes';
+        root = activeEl.closest('.inline-kv-md-shell') || document;
+      }
+      const tb = root.querySelector(`.md-toolbar[data-md-scope="${scope}"]`);
+      if (!tb) return;
+      const check = (act, cmd) => {
+        let on = false;
+        try { on = document.queryCommandState(cmd); } catch {}
+        tb.querySelector(`[data-md-act="${act}"]`)?.classList.toggle('active', Boolean(on));
+      };
+      check('bold', 'bold');
+      check('italic', 'italic');
+      check('strike', 'strikeThrough');
+      check('ul', 'insertUnorderedList');
+      check('ol', 'insertOrderedList');
+    });
   }
 
   function renderMdToolbar(scope, isYX, taskId) {
-    const isSrc = scope === 'edit' ? ui.cmtSourceEdit : ui.cmtSourceMain;
+    const isSrc = (scope === 'ikv-desc' || scope === 'ikv-notes')
+      ? Boolean(ui.ikvSourceMode?.[scope])
+      : (scope === 'edit' ? ui.cmtSourceEdit : ui.cmtSourceMain);
     return `
       <div class="md-toolbar" data-md-scope="${scope}">
         <div class="md-tb-grp">
@@ -15604,17 +15634,428 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       </div>`;
   }
 
+  function getIkvEditorEls(scope) {
+    const isDesc = scope === 'ikv-desc';
+    const wysiwyg = $(isDesc ? '#ikvDescWysiwyg' : '#ikvNotesWysiwyg');
+    const textarea = $(isDesc ? '#ikvDescSrc' : '#ikvNotesSrc');
+    const shell = wysiwyg?.closest('.inline-kv-md-shell') || textarea?.closest('.inline-kv-md-shell') || null;
+    const modeBtn = shell?.querySelector(`[data-md-mode-toggle="${scope}"]`) || null;
+    const isSrc = Boolean(ui.ikvSourceMode?.[scope]);
+    return { wysiwyg, textarea, shell, modeBtn, isSrc };
+  }
+
+  function toggleIkvEditorMode(scope) {
+    if (!ui.ikvSourceMode) ui.ikvSourceMode = Object.create(null);
+    const { wysiwyg, textarea, modeBtn, isSrc } = getIkvEditorEls(scope);
+    if (!wysiwyg || !textarea) return;
+    const taskId = String(wysiwyg.dataset.ikvTask || textarea.dataset.ikvTask || ui.selectedId || '');
+    const curMd = isSrc ? String(textarea.value || '') : htmlToMarkdown(wysiwyg);
+    const nextSrc = !isSrc;
+    ui.ikvSourceMode[scope] = nextSrc;
+    if (nextSrc) {
+      textarea.value = curMd;
+      wysiwyg.style.display = 'none';
+      textarea.style.display = '';
+      if (typeof textarea._ikvFit === 'function') textarea._ikvFit();
+      else autoSizeMdTextarea(textarea);
+      textarea.focus();
+      textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+    } else {
+      wysiwyg.innerHTML = curMd.trim() ? renderMarkdown(curMd, taskId, { plain: true, keepLinks: true }) : '';
+      hydrateInlineImages(wysiwyg);
+      syncWysiwygEmptyClass(wysiwyg);
+      textarea.style.display = 'none';
+      wysiwyg.style.display = '';
+      wysiwyg.focus();
+    }
+    if (modeBtn) {
+      modeBtn.classList.toggle('active', nextSrc);
+      modeBtn.textContent = nextSrc ? '预览模式' : '源码';
+      modeBtn.title = nextSrc ? '切换回所见即所得预览编辑模式' : '切换到 Markdown 源码模式';
+    }
+  }
+
+  function mountUniversalMdEditor(ta, opts = {}) {
+    if (!ta || ta.tagName !== 'TEXTAREA') return null;
+    if (ta._umdApi) {
+      ta._umdApi.updateOpts(opts);
+      ta._umdApi.syncFromValue();
+      return ta._umdApi;
+    }
+    const parent = ta.parentNode;
+    if (!parent) return null;
+
+    const cfg = {
+      taskId: opts.taskId || '',
+      minHeight: Number(opts.minHeight) || 140,
+      maxHeight: Number(opts.maxHeight) || 360,
+      compact: Boolean(opts.compact),
+      allowImagePaste: Boolean(opts.allowImagePaste),
+      forwardCtrlEnter: Boolean(opts.forwardCtrlEnter),
+      placeholder: opts.placeholder ?? ta.getAttribute('placeholder') ?? '',
+    };
+
+    const shell = document.createElement('div');
+    shell.className = `md-editor-shell umd-shell${cfg.compact ? ' is-compact' : ''}`;
+    shell.style.setProperty('--umd-min-h', `${cfg.minHeight}px`);
+    shell.style.setProperty('--umd-max-h', `${cfg.maxHeight}px`);
+    shell.innerHTML = `
+      <div class="md-toolbar umd-toolbar" data-umd-toolbar="1">
+        <div class="md-tb-grp">
+          <button class="md-tb-btn" type="button" data-umd-act="bold" title="加粗 (Ctrl+B)">B</button>
+          <button class="md-tb-btn is-italic" type="button" data-umd-act="italic" title="斜体 (Ctrl+I)">I</button>
+          <button class="md-tb-btn is-strike" type="button" data-umd-act="strike" title="删除线">S</button>
+          <span class="md-tb-sep"></span>
+          <button class="md-tb-btn" type="button" data-umd-act="h3" title="标题">H</button>
+          <button class="md-tb-btn" type="button" data-umd-act="ul" title="无序列表">• 列表</button>
+          <button class="md-tb-btn" type="button" data-umd-act="ol" title="有序列表">1. 序号</button>
+          <button class="md-tb-btn" type="button" data-umd-act="quote" title="引用块">&gt; 引用</button>
+          <span class="md-tb-sep"></span>
+          <button class="md-tb-btn is-mono" type="button" data-umd-act="code" title="行内代码">&lt;/&gt;</button>
+          <button class="md-tb-btn is-mono" type="button" data-umd-act="codeblock" title="代码块">{ }</button>
+          <button class="md-tb-btn" type="button" data-umd-act="link" title="插入超链接">链接</button>
+        </div>
+        <button class="md-tb-btn" type="button" data-umd-mode="1" title="切换到 Markdown 源码模式">源码</button>
+      </div>
+      <div class="md-wysiwyg umd-wysiwyg" contenteditable="true" spellcheck="false"></div>`;
+
+    const toolbar = shell.querySelector('[data-umd-toolbar="1"]');
+    const modeBtn = shell.querySelector('[data-umd-mode="1"]');
+    const wys = shell.querySelector('.umd-wysiwyg');
+    wys.setAttribute('data-placeholder', cfg.placeholder);
+    wys.dataset.umdAllowImagePaste = cfg.allowImagePaste ? '1' : '0';
+    wys._umdShell = shell;
+    wys._umdTa = ta;
+
+    parent.insertBefore(shell, ta);
+    shell.appendChild(ta);
+
+    ta.classList.add('umd-src-ta');
+    ta.dataset.umdMounted = '1';
+    ta.style.display = 'none';
+    ta.style.minHeight = '';
+    ta.style.height = '';
+    ta._umdShell = shell;
+    ta._umdWysiwyg = wys;
+
+    const nativeValDesc = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
+    const getRawVal = () => String(nativeValDesc.get.call(ta) || '');
+    const setRawVal = v => nativeValDesc.set.call(ta, v == null ? '' : String(v));
+
+    let isSource = false;
+    let internalSync = false;
+    let wysDirty = false;
+    let syncTimer = 0;
+    let lastEmittedVal = getRawVal();
+
+    const renderWysFromMd = (mdStr) => {
+      if (syncTimer) { clearTimeout(syncTimer); syncTimer = 0; }
+      wysDirty = false;
+      const raw = String(mdStr || '');
+      lastEmittedVal = raw;
+      const html = raw.trim() ? renderMarkdown(raw, cfg.taskId || ui.selectedId || '', { plain: true, keepLinks: true }) : '';
+      wys.innerHTML = html;
+      if (html.includes('<img')) hydrateInlineImages(wys);
+      syncWysiwygEmptyClass(wys);
+    };
+
+    const flushWysSync = (emitInput = true) => {
+      syncWysiwygEmptyClass(wys);
+      const md = htmlToMarkdown(wys);
+      internalSync = true;
+      setRawVal(md);
+      internalSync = false;
+      if (emitInput) {
+        if (syncTimer) { clearTimeout(syncTimer); syncTimer = 0; }
+        wysDirty = false;
+        if (md !== lastEmittedVal) {
+          lastEmittedVal = md;
+          ta.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        refreshToolbarActiveStates();
+      }
+    };
+
+    const syncFromWys = (immediate = true) => {
+      syncWysiwygEmptyClass(wys);
+      if (immediate) {
+        flushWysSync(true);
+        return;
+      }
+      wysDirty = true;
+      if (syncTimer) clearTimeout(syncTimer);
+      syncTimer = setTimeout(() => {
+        if (!ta.isConnected) {
+          syncTimer = 0;
+          wysDirty = false;
+          return;
+        }
+        flushWysSync(true);
+      }, 60);
+      refreshToolbarActiveStates();
+    };
+    wys._umdSync = () => syncFromWys(true);
+
+    const applyMode = (nextSrc, shouldFocus = false) => {
+      if (!isSource && wysDirty) flushWysSync(true);
+      const curMd = isSource ? getRawVal() : htmlToMarkdown(wys);
+      isSource = Boolean(nextSrc);
+      if (isSource) {
+        internalSync = true;
+        setRawVal(curMd);
+        internalSync = false;
+        lastEmittedVal = curMd;
+        wysDirty = false;
+        wys.style.display = 'none';
+        ta.style.display = '';
+        if (shouldFocus) {
+          HTMLElement.prototype.focus.call(ta);
+          try { ta.setSelectionRange(ta.value.length, ta.value.length); } catch {}
+        }
+      } else {
+        renderWysFromMd(curMd);
+        ta.style.display = 'none';
+        wys.style.display = '';
+        if (shouldFocus) wys.focus();
+      }
+      if (modeBtn) {
+        modeBtn.classList.toggle('active', isSource);
+        modeBtn.textContent = isSource ? '预览模式' : '源码';
+        modeBtn.title = isSource ? '切换回所见即所得预览编辑模式' : '切换到 Markdown 源码模式';
+      }
+    };
+
+    const applyAction = (act) => {
+      if (isSource) {
+        HTMLElement.prototype.focus.call(ta);
+        const val = getRawVal();
+        const start = ta.selectionStart ?? val.length;
+        const end = ta.selectionEnd ?? start;
+        const sel = val.slice(start, end);
+        let ins = '', curStart = start, curEnd = end;
+        const wrap = (l, r, ph) => {
+          const inner = sel || ph;
+          ins = l + inner + r;
+          curStart = start + l.length;
+          curEnd = curStart + inner.length;
+        };
+        const linePrefix = (prefix, ph) => {
+          if (sel) {
+            ins = sel.split('\n').map((ln, idx) => (prefix === '1. ' ? `${idx + 1}. ` : prefix) + ln).join('\n');
+            curStart = start; curEnd = start + ins.length;
+          } else {
+            const needNL = start > 0 && val[start - 1] !== '\n';
+            ins = (needNL ? '\n' : '') + prefix + ph;
+            curStart = start + (needNL ? 1 : 0) + prefix.length;
+            curEnd = curStart + ph.length;
+          }
+        };
+        if (act === 'bold') wrap('**', '**', '加粗文本');
+        else if (act === 'italic') wrap('*', '*', '斜体文本');
+        else if (act === 'strike') wrap('~~', '~~', '删除文本');
+        else if (act === 'code') wrap('`', '`', 'code');
+        else if (act === 'h3') linePrefix('### ', '小标题');
+        else if (act === 'ul') linePrefix('- ', '列表项');
+        else if (act === 'ol') linePrefix('1. ', '步骤说明');
+        else if (act === 'quote') linePrefix('> ', '引用内容');
+        else if (act === 'codeblock') {
+          const needNL = start > 0 && val[start - 1] !== '\n';
+          const inner = sel || '代码内容';
+          const pre = (needNL ? '\n' : '') + '```\n';
+          ins = pre + inner + '\n```';
+          curStart = start + pre.length; curEnd = curStart + inner.length;
+        } else if (act === 'link') {
+          const lbl = sel || '链接说明';
+          ins = `[${lbl}](https://)`;
+          curStart = start + lbl.length + 3; curEnd = start + ins.length - 1;
+        }
+        internalSync = true;
+        setRawVal(val.slice(0, start) + ins + val.slice(end));
+        internalSync = false;
+        try { ta.setSelectionRange(curStart, curEnd); } catch {}
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+        return;
+      }
+
+      wys.focus();
+      const sel = window.getSelection();
+      if (!sel || sel.rangeCount === 0 || !wys.contains(sel.anchorNode)) {
+        const r = document.createRange();
+        r.selectNodeContents(wys);
+        r.collapse(false);
+        sel?.removeAllRanges();
+        sel?.addRange(r);
+      }
+      const curSel = window.getSelection();
+      const selText = curSel ? curSel.toString() : '';
+
+      if (act === 'bold') document.execCommand('bold', false, null);
+      else if (act === 'italic') document.execCommand('italic', false, null);
+      else if (act === 'strike') document.execCommand('strikeThrough', false, null);
+      else if (act === 'ul') document.execCommand('insertUnorderedList', false, null);
+      else if (act === 'ol') document.execCommand('insertOrderedList', false, null);
+      else if (act === 'h3') {
+        const inH = curSel?.anchorNode?.parentElement?.closest('h1,h2,h3,h4');
+        document.execCommand('formatBlock', false, inH ? 'P' : 'H3');
+      } else if (act === 'quote') {
+        const inQ = curSel?.anchorNode?.parentElement?.closest('blockquote');
+        document.execCommand('formatBlock', false, inQ ? 'P' : 'BLOCKQUOTE');
+      } else if (act === 'code') {
+        const txt = selText || 'code';
+        document.execCommand('insertHTML', false, `<code class="md-code">${esc(txt)}</code>&nbsp;`);
+      } else if (act === 'codeblock') {
+        const txt = selText || '代码内容';
+        document.execCommand('insertHTML', false, `<pre class="md-pre"><code>${esc(txt)}</code></pre><p><br></p>`);
+      } else if (act === 'link') {
+        const lbl = selText || '链接说明';
+        document.execCommand('insertHTML', false, `<a class="md-link" href="https://">${esc(lbl)}</a>&nbsp;`);
+      }
+      syncFromWys();
+    };
+
+    toolbar.addEventListener('mousedown', e => {
+      if (e.target.closest('button')) e.preventDefault();
+    });
+    toolbar.addEventListener('click', e => {
+      const mBtn = e.target.closest('[data-umd-mode]');
+      if (mBtn) {
+        e.preventDefault();
+        applyMode(!isSource, true);
+        return;
+      }
+      const aBtn = e.target.closest('[data-umd-act]');
+      if (aBtn) {
+        e.preventDefault();
+        applyAction(aBtn.dataset.umdAct);
+      }
+    });
+
+    wys.addEventListener('input', e => {
+      e.stopPropagation();
+      syncFromWys(false);
+    });
+    wys.addEventListener('blur', () => {
+      if (!isSource && wysDirty) flushWysSync(true);
+    });
+    wys.addEventListener('keydown', e => {
+      if (isImeGuardBlocked(e)) return;
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        const k = String(e.key || '').toLowerCase();
+        if (k === 'b') { e.preventDefault(); applyAction('bold'); return; }
+        if (k === 'i') { e.preventDefault(); applyAction('italic'); return; }
+        if (k === 'k') { e.preventDefault(); applyAction('link'); return; }
+        if (e.key === 'Enter') {
+          if (!isSource && wysDirty) flushWysSync(true);
+          if (cfg.forwardCtrlEnter) {
+            e.preventDefault();
+            e.stopPropagation();
+            ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: e.ctrlKey, metaKey: e.metaKey, bubbles: true, cancelable: true }));
+          }
+        }
+      }
+    });
+
+    // Transparent value getter/setter so any external `ta.value` read flushes pending WYSIWYG edits
+    // and any external `ta.value = ...` automatically refreshes WYSIWYG!
+    Object.defineProperty(ta, 'value', {
+      configurable: true,
+      get() {
+        if (!isSource && wysDirty) flushWysSync(false);
+        return getRawVal();
+      },
+      set(v) {
+        const str = v == null ? '' : String(v);
+        setRawVal(str);
+        if (!internalSync) {
+          lastEmittedVal = str;
+          if (!isSource) renderWysFromMd(str);
+        }
+      },
+    });
+
+    ta.focus = (focusOpts) => {
+      if (isSource) HTMLElement.prototype.focus.call(ta, focusOpts);
+      else wys.focus(focusOpts);
+    };
+
+    ta._umdInsertText = (text, { newlineJoin = false } = {}) => {
+      if (!text) return false;
+      if (isSource) return false;
+      if (wysDirty) flushWysSync(false);
+      wys.focus();
+      const sel = window.getSelection();
+      if (!sel || sel.rangeCount === 0 || !wys.contains(sel.anchorNode)) {
+        const cur = getRawVal();
+        const insert = (newlineJoin && cur.trim() && !cur.endsWith('\n')) ? ('\n' + text) : text;
+        const next = cur + insert;
+        internalSync = true;
+        setRawVal(next);
+        internalSync = false;
+        renderWysFromMd(next);
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+        return true;
+      }
+      const curText = wys.textContent || '';
+      const insert = (newlineJoin && curText.trim()) ? ('\n' + text) : text;
+      document.execCommand('insertText', false, insert);
+      syncFromWys();
+      return true;
+    };
+
+    renderWysFromMd(getRawVal());
+
+    const api = {
+      shell,
+      wys,
+      ta,
+      isSource: () => isSource,
+      setMode: (src, focus = false) => applyMode(src, focus),
+      syncFromValue: () => { if (!isSource) renderWysFromMd(getRawVal()); },
+      updateOpts: (nextOpts = {}) => {
+        if (nextOpts.taskId !== undefined) cfg.taskId = nextOpts.taskId || '';
+        if (nextOpts.minHeight) {
+          cfg.minHeight = Number(nextOpts.minHeight);
+          shell.style.setProperty('--umd-min-h', `${cfg.minHeight}px`);
+        }
+        if (nextOpts.maxHeight) {
+          cfg.maxHeight = Number(nextOpts.maxHeight);
+          shell.style.setProperty('--umd-max-h', `${cfg.maxHeight}px`);
+        }
+        if (typeof nextOpts.compact === 'boolean') {
+          cfg.compact = nextOpts.compact;
+          shell.classList.toggle('is-compact', cfg.compact);
+        }
+        if (typeof nextOpts.allowImagePaste === 'boolean') {
+          cfg.allowImagePaste = nextOpts.allowImagePaste;
+          wys.dataset.umdAllowImagePaste = cfg.allowImagePaste ? '1' : '0';
+        }
+        if (typeof nextOpts.forwardCtrlEnter === 'boolean') {
+          cfg.forwardCtrlEnter = nextOpts.forwardCtrlEnter;
+        }
+        if (typeof nextOpts.placeholder === 'string') {
+          cfg.placeholder = nextOpts.placeholder;
+          wys.setAttribute('data-placeholder', cfg.placeholder);
+        }
+      },
+    };
+    ta._umdApi = api;
+    return api;
+  }
+
   function applyMdFormat(scope, act) {
     const isEtScope = scope === 'et-desc' || scope === 'et-notes';
     const isDtScope = scope === 'dt-reply';
     const isHandoffScope = scope === 'split-handoff';
+    const isIkvScope = scope === 'ikv-desc' || scope === 'ikv-notes';
     const root = isEtScope
       ? ($('#editTaskModal') || document)
       : isDtScope
         ? ($('#dingTalkReplyModal') || document)
         : isHandoffScope
           ? ($('#splitHandoffModal') || document)
-          : getActiveCommentRoot();
+          : isIkvScope
+            ? (getIkvEditorEls(scope).shell || document)
+            : getActiveCommentRoot();
     const cmtTid = getActiveCommentTaskId();
     const isSrc = scope === 'et-desc'
       ? Boolean(ui.etSourceDesc)
@@ -15624,7 +16065,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           ? Boolean(ui.dtReplySourceMode)
           : isHandoffScope
             ? Boolean(window.StarHelmSmart?.isSplitHandoffSourceMode?.())
-            : (scope === 'edit' ? ui.cmtSourceEdit : ui.cmtSourceMain);
+            : isIkvScope
+              ? Boolean(ui.ikvSourceMode?.[scope])
+              : (scope === 'edit' ? ui.cmtSourceEdit : ui.cmtSourceMain);
     if (isSrc) {
       const targetId = scope === 'et-desc'
         ? 'etDesc'
@@ -15634,7 +16077,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             ? 'dtReplyText'
             : isHandoffScope
               ? 'splitHandoffNoteSrc'
-              : (scope === 'edit' ? 'cmtEditInput' : 'taskCommentInput');
+              : scope === 'ikv-desc'
+                ? 'ikvDescSrc'
+                : scope === 'ikv-notes'
+                  ? 'ikvNotesSrc'
+                  : (scope === 'edit' ? 'cmtEditInput' : 'taskCommentInput');
       const el = root.querySelector('#' + targetId);
       if (!el) return;
       el.focus();
@@ -15687,6 +16134,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         syncDtSendBtnState();
       } else if (isHandoffScope) {
         window.StarHelmSmart?.onSplitHandoffMdChanged?.(el.value);
+      } else if (isIkvScope) {
+        if (typeof el._ikvFit === 'function') el._ikvFit();
       } else if (!isEtScope) {
         autoSizeMdTextarea(el);
         if (scope === 'main' && cmtTid) ui.drafts['cmt:' + cmtTid] = el.value;
@@ -15705,7 +16154,11 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           ? 'dtReplyWysiwyg'
           : isHandoffScope
             ? 'splitHandoffWysiwyg'
-            : (scope === 'edit' ? 'cmtEditWysiwyg' : 'taskCommentWysiwyg');
+            : scope === 'ikv-desc'
+              ? 'ikvDescWysiwyg'
+              : scope === 'ikv-notes'
+                ? 'ikvNotesWysiwyg'
+                : (scope === 'edit' ? 'cmtEditWysiwyg' : 'taskCommentWysiwyg');
     const ed = root.querySelector('#' + wId);
     if (!ed) return;
     ed.focus();
@@ -15763,6 +16216,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       syncDtSendBtnState();
     } else if (isHandoffScope) {
       window.StarHelmSmart?.onSplitHandoffMdChanged?.(md);
+    } else if (isIkvScope) {
+      const ta = root.querySelector(scope === 'ikv-desc' ? '#ikvDescSrc' : '#ikvNotesSrc');
+      if (ta) ta.value = md;
     } else {
       if (scope === 'main' && ui.selectedId) ui.drafts['cmt:' + ui.selectedId] = md;
       if (scope === 'main') syncCommentSubmitBtn(ed);
@@ -18353,7 +18809,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
               })() : ''}
               <div style="display:flex;flex-direction:column;gap:4px">
                 <label style="font-size:11px;color:var(--text-3)">回写备注 / 评论（提交前可自由编辑）</label>
-                <textarea id="wbEditInput" class="native-ta" style="min-height:48px">${esc(wbDraft)}</textarea>
+                <textarea id="wbEditInput" class="native-ta" placeholder="输入回写备注或评论（支持 Markdown）…">${esc(wbDraft)}</textarea>
               </div>` : ''}
             <div style="display:flex;gap:6px;flex-wrap:wrap">
               <input id="rwFeedbackInput" type="text" class="native-input" style="flex:1;min-width:180px" value="${esc(rwDraft)}" placeholder="如需退回重做，填写修改意见..." />
@@ -18372,7 +18828,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         <div class="action-card err">
           <h4><i class="s-dot err"></i>${t.writebackStatus === 'pending' ? '回写未完成 · 可立即重试（已做幂等保护）' : '部分远端同步未完成 · 查看原因后可重试（已做幂等保护）'}</h4>
           <p>${esc(humanizeErrorText(t.writebackError) || '来源回写未完成或失败，请点击重试')}</p>
-          <textarea id="wbEditInput" class="native-ta" style="min-height:48px">${esc(wbDraft)}</textarea>
+          <textarea id="wbEditInput" class="native-ta" placeholder="输入回写备注或评论（支持 Markdown）…">${esc(wbDraft)}</textarea>
           <div><button class="btn primary" data-retry-wb="${esc(t.id)}">重试回写</button></div>
         </div>`;
     } else if (t.st === 'shelved') {
@@ -18718,6 +19174,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     if ($('#termCmdInput')) autoGrowTextarea($('#termCmdInput'));
     if ($('#steerInput')) autoGrowTextarea($('#steerInput'));
+    if ($('#wbEditInput')) {
+      mountUniversalMdEditor($('#wbEditInput'), { minHeight: 120, maxHeight: 280, compact: true, taskId: t.id });
+    }
     hydrateInlineImages($('#mainStage') || document);
   }
 
@@ -26295,6 +26754,12 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if (id === 'btnNewLocal' || id === 'btnEmptyNew') {
       ui._newLocalOpenSeq = (ui._newLocalOpenSeq || 0) + 1;
       $('#nlTitle').value = '';
+      mountUniversalMdEditor($('#nlDesc'), {
+        minHeight: 150,
+        maxHeight: 320,
+        allowImagePaste: true,
+        placeholder: '输入背景、验收口径（支持 Markdown；切到源码模式可按 / 选择模板与技能）…',
+      });
       $('#nlDesc').value = '';
       ui.newLocalStaged = [];
       updateNewLocalStagedInPlace();
@@ -26885,6 +27350,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
       if (sc === 'split-handoff') {
         window.StarHelmSmart?.toggleSplitHandoffSourceMode?.();
+        return;
+      }
+      if (sc === 'ikv-desc' || sc === 'ikv-notes') {
+        toggleIkvEditorMode(sc);
         return;
       }
       const cmtTid = getActiveCommentTaskId();
@@ -30535,6 +31004,10 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       window.StarHelmSmart?.onSplitHandoffMdChanged?.(htmlToMarkdown(e.target));
       refreshToolbarActiveStates();
     }
+    if (e.target.id === 'ikvDescWysiwyg' || e.target.id === 'ikvNotesWysiwyg') {
+      syncWysiwygEmptyClass(e.target);
+      refreshToolbarActiveStates();
+    }
     if (e.target.id === 'sbSearch') {
       if (e.isComposing || ui.imeComposing) return;
       const val = e.target.value;
@@ -30568,7 +31041,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     if ((e.target.id === 'taskCommentInput' || e.target.id === 'taskCommentWysiwyg') && ['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) {
       syncMentionMenuFromCaret(e.target);
     }
-    if (e.target.id === 'taskCommentWysiwyg' || e.target.id === 'cmtEditWysiwyg' || e.target.id === 'etDescWysiwyg' || e.target.id === 'etNotesWysiwyg' || e.target.id === 'dtReplyWysiwyg' || e.target.id === 'splitHandoffWysiwyg') refreshToolbarActiveStates();
+    if (e.target.id === 'taskCommentWysiwyg' || e.target.id === 'cmtEditWysiwyg' || e.target.id === 'etDescWysiwyg' || e.target.id === 'etNotesWysiwyg' || e.target.id === 'dtReplyWysiwyg' || e.target.id === 'splitHandoffWysiwyg' || e.target.id === 'ikvDescWysiwyg' || e.target.id === 'ikvNotesWysiwyg' || e.target.classList?.contains('umd-wysiwyg')) refreshToolbarActiveStates();
   });
   document.addEventListener('click', e => {
     if (e.target.id === 'taskCommentInput' || e.target.id === 'taskCommentWysiwyg') syncMentionMenuFromCaret(e.target);
@@ -33652,16 +34125,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const isEtWys = inWysiwyg.id === 'etDescWysiwyg' || inWysiwyg.id === 'etNotesWysiwyg';
       const isDtWys = inWysiwyg.id === 'dtReplyWysiwyg';
       const isHandoffWys = inWysiwyg.id === 'splitHandoffWysiwyg';
+      const isUmdWys = inWysiwyg.classList.contains('umd-wysiwyg');
       if (imgItems.length && !plain) {
-        if (isEtWys || isDtWys) {
-          // Let #editTaskModal or #dingTalkReplyModal's file/screenshot paste handler below attach the image cleanly!
+        if (isEtWys || isDtWys || (isUmdWys && inWysiwyg.dataset.umdAllowImagePaste === '1')) {
+          // Let modal or split attachment paste handler below attach the image cleanly!
         } else if (isHandoffWys) {
           e.preventDefault();
           toast('云效评论框不支持直接粘贴图片，请先上传到任务附件区');
           return;
         } else {
           e.preventDefault();
-          toast('评论框请使用任务附件区添加图片或文件');
+          toast('当前输入框不支持直接粘贴图片，请通过附件区添加');
           return;
         }
       } else {
@@ -33669,7 +34143,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         if (typeof plain === 'string' && plain.length) {
           document.execCommand('insertText', false, plain);
           syncWysiwygEmptyClass(inWysiwyg);
-          if (inWysiwyg.id === 'taskCommentWysiwyg' && ui.selectedId) {
+          if (isUmdWys) {
+            inWysiwyg._umdSync?.();
+          } else if (inWysiwyg.id === 'taskCommentWysiwyg' && ui.selectedId) {
             ui.drafts['cmt:' + ui.selectedId] = htmlToMarkdown(inWysiwyg);
             syncCommentSubmitBtn(inWysiwyg);
           } else if (inWysiwyg.id === 'cmtEditWysiwyg' && ui.editingComment) {
@@ -33686,6 +34162,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             saveDtReplyDraftState({ editedText: true, debounce: true });
           } else if (isHandoffWys) {
             window.StarHelmSmart?.onSplitHandoffMdChanged?.(htmlToMarkdown(inWysiwyg));
+          } else if (inWysiwyg.id === 'ikvDescWysiwyg' || inWysiwyg.id === 'ikvNotesWysiwyg') {
+            const ta = $(inWysiwyg.id === 'ikvDescWysiwyg' ? '#ikvDescSrc' : '#ikvNotesSrc');
+            if (ta) ta.value = htmlToMarkdown(inWysiwyg);
           }
         }
         return;
@@ -33839,6 +34318,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
         }
         if (dropWysiwyg.id === 'splitHandoffWysiwyg') {
           window.StarHelmSmart?.onSplitHandoffMdChanged?.(htmlToMarkdown(dropWysiwyg));
+        }
+        if (dropWysiwyg.classList.contains('umd-wysiwyg')) {
+          dropWysiwyg._umdSync?.();
+        }
+        if (dropWysiwyg.id === 'ikvDescWysiwyg' || dropWysiwyg.id === 'ikvNotesWysiwyg') {
+          const ta = $(dropWysiwyg.id === 'ikvDescWysiwyg' ? '#ikvDescSrc' : '#ikvNotesSrc');
+          if (ta) ta.value = htmlToMarkdown(dropWysiwyg);
         }
       }
       return;
@@ -37812,13 +38298,28 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
 
     if (field === 'description' || field === 'extraNotes') {
+      const isDescField = field === 'description';
+      const scope = isDescField ? 'ikv-desc' : 'ikv-notes';
+      const wysId = isDescField ? 'ikvDescWysiwyg' : 'ikvNotesWysiwyg';
+      const srcId = isDescField ? 'ikvDescSrc' : 'ikvNotesSrc';
+      const ph = isDescField ? '输入任务描述（支持 Markdown 预览编辑）…' : '输入本地补充说明或备注（支持 Markdown）…';
       const descFieldVal = (t.fields || []).find(f => f.k === '描述' || f.k === '说明')?.v || '';
-      const origRaw = field === 'description' ? (t.description || descFieldVal) : (t.extraNotes || '');
-      const hiddenAnchors = field === 'description' ? extractInternalDingTalkAnchors(origRaw) : '';
-      const origVal = field === 'description' ? stripInternalDingTalkAnchors(origRaw) : origRaw;
+      const origRaw = isDescField ? (t.description || descFieldVal) : (t.extraNotes || '');
+      const hiddenAnchors = isDescField ? extractInternalDingTalkAnchors(origRaw) : '';
+      const origVal = isDescField ? stripInternalDingTalkAnchors(origRaw) : origRaw;
+      const prevHeight = Math.round(el.getBoundingClientRect().height || 0);
+      const origTitleAttr = el.getAttribute('title');
+      el.removeAttribute('title');
+      if (!ui.ikvSourceMode) ui.ikvSourceMode = Object.create(null);
+      ui.ikvSourceMode[scope] = false;
       const wrap = document.createElement('div');
       wrap.className = 'inline-kv-editor';
-      wrap.innerHTML = `<textarea class="inline-kv-ta">${esc(origVal)}</textarea>
+      wrap.innerHTML = `
+        <div class="inline-kv-md-shell">
+          ${renderMdToolbar(scope, false, taskId)}
+          <div class="md-wysiwyg is-inline-kv${origVal.trim() ? '' : ' is-empty'}" id="${wysId}" data-ikv-task="${esc(taskId)}" contenteditable="true" data-placeholder="${esc(ph)}">${origVal.trim() ? renderMarkdown(origVal, taskId, { plain: true, keepLinks: true }) : ''}</div>
+          <textarea class="inline-kv-ta is-md-src" id="${srcId}" data-ikv-task="${esc(taskId)}" placeholder="${esc(ph)}" style="display:none">${esc(origVal)}</textarea>
+        </div>
         <div class="inline-kv-bar">
           <span>Ctrl + Enter 保存 · Esc 取消</span>
           <div style="display:flex;gap:5px">
@@ -37829,37 +38330,85 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       el.innerHTML = '';
       el.classList.remove('is-empty-hint');
       el.appendChild(wrap);
-      const ta = wrap.querySelector('textarea');
-      ta.focus();
-      ta.setSelectionRange(ta.value.length, ta.value.length);
-      const cancel = () => { el.dataset.editing = '0'; renderFocus(); };
+      const wys = wrap.querySelector('#' + wysId);
+      const ta = wrap.querySelector('#' + srcId);
+      if (wys.innerHTML.includes('<img')) hydrateInlineImages(wys);
+      syncWysiwygEmptyClass(wys);
+
+      const minH = isDescField ? Math.max(180, Math.min(prevHeight, 520)) : Math.max(120, Math.min(prevHeight, 340));
+      const maxAutoH = Math.max(380, Math.round(window.innerHeight * 0.62));
+      wys.style.minHeight = `${minH}px`;
+      let userDraggedHeight = false;
+      const fitTaHeight = () => {
+        if (!ta || !ta.isConnected) return;
+        ta.style.height = 'auto';
+        const nextH = Math.min(Math.max(minH, ta.scrollHeight + 14), maxAutoH);
+        ta.style.height = `${nextH}px`;
+      };
+      ta._ikvFit = fitTaHeight;
+      ta.addEventListener('pointerup', () => {
+        const curH = Math.round(ta.getBoundingClientRect().height || 0);
+        if (curH > 0 && Math.abs(curH - parseInt(ta.style.height || '0', 10)) > 6) {
+          userDraggedHeight = true;
+        }
+      });
+      ta.addEventListener('input', () => {
+        if (!userDraggedHeight) fitTaHeight();
+      });
+
+      // Place caret at end of WYSIWYG editor cleanly
+      wys.focus();
+      try {
+        const sel = window.getSelection();
+        const r = document.createRange();
+        r.selectNodeContents(wys);
+        r.collapse(false);
+        sel?.removeAllRanges();
+        sel?.addRange(r);
+      } catch {}
+
+      const restoreTitle = () => {
+        if (origTitleAttr != null) el.setAttribute('title', origTitleAttr);
+      };
+      const readCurrentMd = () => (ui.ikvSourceMode?.[scope] ? String(ta.value || '') : htmlToMarkdown(wys));
+      const setBusy = (busy) => {
+        ta.dataset.saving = busy ? '1' : '0';
+        ta.disabled = busy;
+        wys.setAttribute('contenteditable', busy ? 'false' : 'true');
+        wrap.querySelectorAll('button').forEach(b => { b.disabled = busy; });
+      };
+      const cancel = () => { el.dataset.editing = '0'; restoreTitle(); renderFocus(); };
       const save = async () => {
         if (ta.dataset.saving === '1') return;
-        const nextVal = ta.value;
+        const nextVal = readCurrentMd();
         el.dataset.editing = '0';
+        restoreTitle();
         if (nextVal === origVal) { renderFocus(); return; }
-        const finalVal = (field === 'description' && hiddenAnchors)
+        const finalVal = (isDescField && hiddenAnchors)
           ? (nextVal.trim() ? `${nextVal.trim()}\n\n${hiddenAnchors}` : hiddenAnchors)
           : nextVal;
-        ta.dataset.saving = '1';
-        ta.disabled = true;
-        const ok = await saveInlineTaskPatch(taskId, field === 'description' ? { description: finalVal } : { extraNotes: finalVal });
+        setBusy(true);
+        const ok = await saveInlineTaskPatch(taskId, isDescField ? { description: finalVal } : { extraNotes: finalVal });
         if (!ok) {
           el.dataset.editing = '1';
-          ta.dataset.saving = '0';
-          ta.disabled = false;
-          ta.focus();
+          el.removeAttribute('title');
+          setBusy(false);
+          (ui.ikvSourceMode?.[scope] ? ta : wys).focus();
           return;
         }
-        if (ta.isConnected) renderFocus();
+        if (wrap.isConnected) renderFocus();
       };
       wrap.querySelector('[data-ikv-cancel]').onclick = cancel;
       wrap.querySelector('[data-ikv-save]').onclick = save;
-      ta.onkeydown = ev => {
+      const handleKeydown = ev => {
         if (isImeGuardBlocked(ev)) return;
-        if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') { ev.preventDefault(); save(); }
-        else if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); cancel(); }
+        if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'b') { ev.preventDefault(); applyMdFormat(scope, 'bold'); return; }
+        if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'i') { ev.preventDefault(); applyMdFormat(scope, 'italic'); return; }
+        if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') { ev.preventDefault(); save(); return; }
+        if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); cancel(); }
       };
+      wys.addEventListener('keydown', handleKeydown);
+      ta.addEventListener('keydown', handleKeydown);
     }
   });
 
@@ -38460,6 +39009,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (stWrapEl) stWrapEl.style.display = 'none';
     }
     syncCloseModalConfirmLabel(t);
+    mountUniversalMdEditor($('#ctNote'), { minHeight: 150, maxHeight: 340, taskId: t?.id || '' });
     openModalLayer($('#closeTaskModal'));
     setTimeout(() => $('#ctNote')?.focus(), 40);
   }
@@ -38474,13 +39024,13 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     ui.ctxMenuBatchIds = [];
   }
 
-  let globalCtxState = { editEl: null, selText: '', linkUrl: '', taskId: '' };
+  let globalCtxState = { editEl: null, selText: '', selRange: null, linkUrl: '', taskId: '' };
   function closeGlobalCtxMenu() {
     const m = $('#globalCtxMenu');
     if (!m) return;
     m.classList.remove('open');
     m.setAttribute('aria-hidden', 'true');
-    globalCtxState = { editEl: null, selText: '', linkUrl: '', taskId: '' };
+    globalCtxState = { editEl: null, selText: '', selRange: null, linkUrl: '', taskId: '' };
   }
 
   function openGlobalCtxMenu(e) {
@@ -38490,15 +39040,21 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     closeGlobalCtxMenu();
 
     const target = e.target;
-    const editEl = target?.closest?.('textarea, input:not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]):not([type="range"]):not([type="file"])');
-    const isEditable = Boolean(editEl && !editEl.disabled);
-    const isReadOnly = Boolean(editEl?.readOnly);
+    const ceEl = target?.closest?.('.md-wysiwyg[contenteditable="true"]');
+    const editEl = ceEl || target?.closest?.('textarea, input:not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]):not([type="range"]):not([type="file"])');
+    const isContentEd = Boolean(ceEl);
+    const isEditable = Boolean(editEl && (isContentEd || !editEl.disabled));
+    const isReadOnly = Boolean(!isContentEd && editEl?.readOnly);
 
     let selText = '';
-    if (isEditable && typeof editEl.selectionStart === 'number' && typeof editEl.selectionEnd === 'number' && editEl.selectionEnd > editEl.selectionStart) {
+    let selRange = null;
+    if (isEditable && !isContentEd && typeof editEl.selectionStart === 'number' && typeof editEl.selectionEnd === 'number' && editEl.selectionEnd > editEl.selectionStart) {
       selText = String(editEl.value || '').slice(editEl.selectionStart, editEl.selectionEnd);
     } else {
       const domSel = window.getSelection?.();
+      if (isContentEd && domSel && domSel.rangeCount > 0 && editEl.contains(domSel.anchorNode)) {
+        try { selRange = domSel.getRangeAt(0).cloneRange(); } catch {}
+      }
       const richSel = domSel ? extractCleanSelectedText(domSel) : null;
       selText = richSel != null ? richSel : String(domSel?.toString() || '').trim();
     }
@@ -38515,7 +39071,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       if (selText && !isReadOnly) items.push(`<button type="button" class="ctx-item" data-gctx="cut"><span>剪切</span><span class="ctx-item-kbd">Ctrl+X</span></button>`);
       if (selText) items.push(`<button type="button" class="ctx-item" data-gctx="copy"><span>复制</span><span class="ctx-item-kbd">Ctrl+C</span></button>`);
       if (!isReadOnly) items.push(`<button type="button" class="ctx-item" data-gctx="paste"><span>粘贴</span><span class="ctx-item-kbd">Ctrl+V</span></button>`);
-      if (String(editEl.value || '').length > 0) items.push(`<button type="button" class="ctx-item" data-gctx="select_all"><span>全选</span><span class="ctx-item-kbd">Ctrl+A</span></button>`);
+      const hasContent = isContentEd ? Boolean((editEl.textContent || '').trim().length > 0) : Boolean(String(editEl.value || '').length > 0);
+      if (hasContent) items.push(`<button type="button" class="ctx-item" data-gctx="select_all"><span>全选</span><span class="ctx-item-kbd">Ctrl+A</span></button>`);
     } else {
       if (selText) {
         items.push(`<button type="button" class="ctx-item" data-gctx="copy"><span>复制选中内容</span><span class="ctx-item-kbd">Ctrl+C</span></button>`);
@@ -38555,7 +39112,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
 
     if (!items.length) return;
-    globalCtxState = { editEl: isEditable ? editEl : null, selText, linkUrl, taskId: curTask?.id || '' };
+    globalCtxState = { editEl: isEditable ? editEl : null, selText, selRange, linkUrl, taskId: curTask?.id || '' };
     m.innerHTML = items.join('');
     positionTaskCtxMenu(m, e.clientX, e.clientY);
   }
@@ -40280,7 +40837,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       updateTermSlashMenu(tgt);
     } else if (tgt.id === 'nlDesc' || tgt.id === 'nlTitle' || tgt.id === 'pfNote' || tgt.id === 'asNote' || tgt.id === 'inboxQuickInput' || tgt.id === 'rwFeedbackInput' || tgt.id === 'autoPrompt') {
       if (tgt.id === 'inboxQuickInput') autoGrowTextarea(tgt);
-      updateTermSlashMenu(tgt);
+      if (tgt.style.display !== 'none') updateTermSlashMenu(tgt);
     }
   }
   // Interactive Terminal & Matrix focus rings, slash-command live autocomplete, scroll-to-bottom pill, paste-to-prompt, and T3 Work Log persistence
@@ -40373,7 +40930,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       autoGrowTextarea(tgt);
       updateTermSlashMenu(tgt);
     } else if (tgt.id === 'nlDesc' || tgt.id === 'nlTitle' || tgt.id === 'pfNote' || tgt.id === 'asNote' || tgt.id === 'inboxQuickInput' || tgt.id === 'rwFeedbackInput' || tgt.id === 'autoPrompt') {
-      updateTermSlashMenu(tgt);
+      if (tgt.style.display !== 'none') updateTermSlashMenu(tgt);
     }
   });
   document.addEventListener('focusout', e => {
@@ -40391,7 +40948,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     }
     if (ui.deferredRenderAll && !_pointerDownActive) {
       const rel = e.relatedTarget;
-      const delay = rel?.closest?.('.comment-composer, .cmt-edit-bar, .term-dock, .m-chat-dock, .composer-bar, .inline-kv-bar') ? 220 : 80;
+      const delay = rel?.closest?.('.comment-composer, .cmt-edit-bar, .term-dock, .m-chat-dock, .composer-bar, .inline-kv-bar, .umd-shell') ? 220 : 80;
       setTimeout(flushDeferredRenderIfIdle, delay);
     }
   });
@@ -41724,28 +42281,61 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     } else if (act === 'cut' && st.editEl && !st.editEl.readOnly) {
       await copyPlain(st.selText);
       const el = st.editEl;
-      const s = el.selectionStart ?? 0, end = el.selectionEnd ?? 0;
-      el.focus();
-      el.value = el.value.slice(0, s) + el.value.slice(end);
-      el.setSelectionRange(s, s);
-      el.dispatchEvent(new Event('input', { bubbles: true }));
+      if (el.isContentEditable) {
+        el.focus();
+        if (st.selRange && el.contains(st.selRange.startContainer)) {
+          const sel = window.getSelection?.();
+          sel?.removeAllRanges();
+          sel?.addRange(st.selRange);
+        }
+        document.execCommand('delete', false, null);
+        if (typeof el._umdSync === 'function') el._umdSync();
+        else el.dispatchEvent(new Event('input', { bubbles: true }));
+      } else {
+        const s = el.selectionStart ?? 0, end = el.selectionEnd ?? 0;
+        el.focus();
+        el.value = el.value.slice(0, s) + el.value.slice(end);
+        el.setSelectionRange(s, s);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      }
     } else if (act === 'paste' && st.editEl && !st.editEl.readOnly) {
       try {
         const clip = await readClipboardTextSafe();
         if (clip != null) {
           const el = st.editEl;
-          const s = el.selectionStart ?? el.value.length, end = el.selectionEnd ?? el.value.length;
-          el.focus();
-          el.value = el.value.slice(0, s) + clip + el.value.slice(end);
-          el.setSelectionRange(s + clip.length, s + clip.length);
-          el.dispatchEvent(new Event('input', { bubbles: true }));
+          if (el.isContentEditable) {
+            el.focus();
+            if (st.selRange && el.contains(st.selRange.startContainer)) {
+              const sel = window.getSelection?.();
+              sel?.removeAllRanges();
+              sel?.addRange(st.selRange);
+            }
+            document.execCommand('insertText', false, clip);
+            syncWysiwygEmptyClass(el);
+            if (typeof el._umdSync === 'function') el._umdSync();
+            else el.dispatchEvent(new Event('input', { bubbles: true }));
+          } else {
+            const s = el.selectionStart ?? el.value.length, end = el.selectionEnd ?? el.value.length;
+            el.focus();
+            el.value = el.value.slice(0, s) + clip + el.value.slice(end);
+            el.setSelectionRange(s + clip.length, s + clip.length);
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+          }
         }
       } catch {
         toast(`请使用 ${getHostOS() === 'darwin' ? 'Cmd+V' : 'Ctrl+V'} 粘贴`, 'warn');
       }
     } else if (act === 'select_all' && st.editEl) {
       st.editEl.focus();
-      st.editEl.select();
+      if (st.editEl.isContentEditable) {
+        const r = document.createRange();
+        r.selectNodeContents(st.editEl);
+        const sel = window.getSelection();
+        sel?.removeAllRanges();
+        sel?.addRange(r);
+      } else {
+        st.editEl.select();
+      }
     } else if (act === 'capture_sel') {
       $('#btnQuickCapture')?.click();
       setTimeout(() => {
@@ -43185,6 +43775,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
   function insertTextAtTextareaCursor(ta, text, { newlineJoin = false } = {}) {
     if (!ta || !text) return;
+    if (typeof ta._umdInsertText === 'function' && ta._umdInsertText(text, { newlineJoin })) {
+      return;
+    }
     const start = typeof ta.selectionStart === 'number' ? ta.selectionStart : ta.value.length;
     const end = typeof ta.selectionEnd === 'number' ? ta.selectionEnd : ta.value.length;
     const before = ta.value.slice(0, start);
@@ -43818,36 +44411,28 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             </div>
             <div class="auto-prompt-hd-r">
               ${promptVal.trim() ? `<button type="button" class="sb-mini-act" id="btnAutoCopyPrompt" title="复制完整提示词 Markdown">复制</button>` : ''}
-              <div class="seg-native auto-prompt-seg">
-                <button type="button" class="${promptMode === 'preview' ? 'active' : ''}" data-auto-prompt-mode="preview">预览</button>
-                <button type="button" class="${promptMode === 'edit' ? 'active' : ''}" data-auto-prompt-mode="edit">编辑</button>
-              </div>
             </div>
           </div>
-          ${promptMode === 'preview' ? `
-            <div class="auto-prompt-preview md-prose${promptVal.trim() ? '' : ' is-empty'}" id="autoPromptPreview" title="双击切换到编辑模式">
-              ${renderAutoPromptPreviewHTML(promptVal)}
-            </div>` : `
-            <div class="auto-prompt-bar">
-              <div class="auto-prompt-row" id="autoPromptTplRow">
-                ${quickTpls.map(tpl => `<button type="button" class="qchip" data-auto-insert-tpl="${esc(tpl.text)}" title="${esc((tpl.slash ? '/' + tpl.slash + ' · ' : '') + tpl.text)}">+ ${esc(tpl.label)}</button>`).join('')}
-                <button type="button" class="qchip is-add" id="btnAutoSaveAsTpl" title="将当前提示词保存为可复用指令模板">+ 存为模板</button>
-                <button type="button" class="qchip is-manage" data-open-stab="templates" title="管理全部指令模板">管理</button>
-              </div>
-              <div class="auto-save-tpl-pop" id="autoSaveTplBox" style="display:none">
-                <input id="autoSaveTplLabel" class="native-input" style="height:26px;font-size:12px;flex:1;min-width:130px" placeholder="模板名称（如：周五周报汇总）" />
-                <input id="autoSaveTplSlash" class="native-input" style="height:26px;font-size:12px;width:110px;font-family:var(--font-mono)" placeholder="/别名（可选）" />
-                <button type="button" class="btn primary" id="btnAutoSaveTplConfirm" style="height:26px;font-size:11.5px;padding:0 10px">保存</button>
-                <button type="button" class="btn" id="btnAutoSaveTplCancel" style="height:26px;font-size:11.5px;padding:0 8px">取消</button>
-              </div>
-              <div class="auto-prompt-row is-vars">
-                <span class="auto-vars-lbl">动态变量：</span>
-                ${AUTO_PROMPT_VARS.map(v => `<button type="button" class="auto-var-chip" data-auto-insert-var="${esc(v.token)}" title="${esc(v.tip)}"><code>${esc(v.token)}</code><span>${esc(v.label)}</span></button>`).join('')}
-              </div>
+          <div class="auto-prompt-bar">
+            <div class="auto-prompt-row" id="autoPromptTplRow">
+              ${quickTpls.map(tpl => `<button type="button" class="qchip" data-auto-insert-tpl="${esc(tpl.text)}" title="${esc((tpl.slash ? '/' + tpl.slash + ' · ' : '') + tpl.text)}">+ ${esc(tpl.label)}</button>`).join('')}
+              <button type="button" class="qchip is-add" id="btnAutoSaveAsTpl" title="将当前提示词保存为可复用指令模板">+ 存为模板</button>
+              <button type="button" class="qchip is-manage" data-open-stab="templates" title="管理全部指令模板">管理</button>
             </div>
-            <div class="slash-field-wrap">
-              <textarea id="autoPrompt" class="native-ta auto-prompt-ta" placeholder="输入提示词（支持 Markdown），按 / 随时调用指令模板或本地技能（如 /weekly-report）...">${esc(promptVal)}</textarea>
-            </div>`}
+            <div class="auto-save-tpl-pop" id="autoSaveTplBox" style="display:none">
+              <input id="autoSaveTplLabel" class="native-input" style="height:26px;font-size:12px;flex:1;min-width:130px" placeholder="模板名称（如：周五周报汇总）" />
+              <input id="autoSaveTplSlash" class="native-input" style="height:26px;font-size:12px;width:110px;font-family:var(--font-mono)" placeholder="/别名（可选）" />
+              <button type="button" class="btn primary" id="btnAutoSaveTplConfirm" style="height:26px;font-size:11.5px;padding:0 10px">保存</button>
+              <button type="button" class="btn" id="btnAutoSaveTplCancel" style="height:26px;font-size:11.5px;padding:0 8px">取消</button>
+            </div>
+            <div class="auto-prompt-row is-vars">
+              <span class="auto-vars-lbl">动态变量：</span>
+              ${AUTO_PROMPT_VARS.map(v => `<button type="button" class="auto-var-chip" data-auto-insert-var="${esc(v.token)}" title="${esc(v.tip)}"><code>${esc(v.token)}</code><span>${esc(v.label)}</span></button>`).join('')}
+            </div>
+          </div>
+          <div class="slash-field-wrap">
+            <textarea id="autoPrompt" class="native-ta auto-prompt-ta" placeholder="输入提示词（支持 Markdown；切到源码模式可按 / 调用指令模板或本地技能）...">${esc(promptVal)}</textarea>
+          </div>
         </div>
       </div>
 
@@ -44075,6 +44660,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
             </div>` : ''}
         </section>
       </div>`;
+    if (tab === 'editor' && $('#autoPrompt')) {
+      mountUniversalMdEditor($('#autoPrompt'), { minHeight: 220, maxHeight: 480 });
+    }
     window.StarHelmSmart?.loadAutomationTemplates?.();
     if (prevListScroll > 0) {
       const ls = $('#autoStudio .auto-list-scroll');
@@ -44319,23 +44907,8 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       }
       return;
     }
-    if (e.target.closest?.('#autoPromptPreview.is-empty') && ui.autoDraft) {
-      ui.autoPromptMode = 'edit';
-      renderAutomationsPanel($('#mainStage'));
-      setTimeout(() => $('#autoPrompt')?.focus(), 20);
-      return;
-    }
-    const pmBtn = e.target.closest('[data-auto-prompt-mode]');
-    if (pmBtn && ui.autoDraft) {
-      const nextMode = pmBtn.dataset.autoPromptMode === 'edit' ? 'edit' : 'preview';
-      if (ui.autoPromptMode === 'edit') syncAutomationDraftFromDOM();
-      ui.autoPromptMode = nextMode;
-      renderAutomationsPanel($('#mainStage'));
-      if (nextMode === 'edit') setTimeout(() => $('#autoPrompt')?.focus(), 20);
-      return;
-    }
     if (id === 'btnAutoCopyPrompt' && ui.autoDraft) {
-      if (ui.autoPromptMode === 'edit') syncAutomationDraftFromDOM();
+      syncAutomationDraftFromDOM();
       const txt = String(ui.autoDraft.prompt || '').trim();
       if (txt) {
         try { await navigator.clipboard.writeText(txt); toast('已复制提示词 Markdown'); }
@@ -44728,13 +45301,6 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
   });
-  document.addEventListener('dblclick', e => {
-    const pv = e.target.closest?.('#autoPromptPreview');
-    if (!pv || !ui.autoDraft) return;
-    ui.autoPromptMode = 'edit';
-    renderAutomationsPanel($('#mainStage'));
-    setTimeout(() => $('#autoPrompt')?.focus(), 20);
-  });
   document.addEventListener('keydown', e => {
     if (isImeGuardBlocked(e)) return;
     if (getTopOpenModal()) return;
@@ -44762,7 +45328,9 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       return;
     }
     syncAutomationDraftFromDOM();
-    if (e.target.id === 'autoCronExpr') {
+    if (e.target.id === 'autoPrompt') {
+      updateAutoPromptStatsInDOM();
+    } else if (e.target.id === 'autoCronExpr') {
       const curExpr = String(e.target.value || '').trim();
       studio.querySelectorAll('[data-auto-cron-preset]').forEach(b => b.classList.toggle('active', b.dataset.autoCronPreset === curExpr));
       updateAutoTriggerPreviewInDOM();
@@ -46603,7 +47171,7 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
   // Expose clean core bridge for modular Smart Suite (`ui/smart-suite.js`)
   window.StarHelmCore = {
-    ui, $, $$, esc, renderMarkdown, renderMdInline, stripMdPlain, hydrateInlineImages, htmlToMarkdown, syncWysiwygEmptyClass,
+    ui, $, $$, esc, renderMarkdown, renderMdInline, stripMdPlain, hydrateInlineImages, htmlToMarkdown, syncWysiwygEmptyClass, mountUniversalMdEditor,
     detectCodeLangFromPath, highlightCodeHTML, highlightCodeLineHTML, createCodeHighlighter,
     callBackend, copyTextSafe, readClipboardTextSafe, getHostOS, setSnapshot, applyTaskDelta, removeTaskDelta, applyLeanOrSnapshot, refreshSnapshot, updateCodeReviewStats, toast, handleTasksCompleted,
     activatePanel, jumpToTask, renderAll, renderFocus, renderSidebar, renderDashboard, renderAutomationsPanel, renderDispatchModal, refreshTaskReqModal, openAutomationAIWithPrompt, resetAutoAIState,

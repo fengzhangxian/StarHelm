@@ -283,6 +283,160 @@ var (
 	reviewLineDigitsRe = regexp.MustCompile(`\d+`)
 )
 
+func isHexByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+// sanitizeLLMJSON repairs common non-strict LLM JSON glitches in one string-aware pass:
+// 1. Removes trailing commas before '}' or ']' outside strings.
+// 2. Escapes raw literal newlines/tabs/control chars inside JSON strings (e.g. multi-line Markdown in changeBrief).
+// 3. Escapes invalid lone backslashes inside JSON strings (e.g. Java regex `\s`/`\d` or Windows paths `C:\src`).
+func sanitizeLLMJSON(raw string) string {
+	var out strings.Builder
+	out.Grow(len(raw) + 32)
+	inStr := false
+	for i := 0; i < len(raw); i++ {
+		ch := raw[i]
+		if inStr {
+			if ch == '\\' {
+				if i+1 >= len(raw) {
+					out.WriteString(`\\`)
+					continue
+				}
+				nx := raw[i+1]
+				switch nx {
+				case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+					out.WriteByte('\\')
+					out.WriteByte(nx)
+					i++
+				case 'u':
+					if i+5 < len(raw) && isHexByte(raw[i+2]) && isHexByte(raw[i+3]) && isHexByte(raw[i+4]) && isHexByte(raw[i+5]) {
+						out.WriteString(raw[i : i+6])
+						i += 5
+					} else {
+						out.WriteString(`\\u`)
+						i++
+					}
+				case '\r':
+					if i+2 < len(raw) && raw[i+2] == '\n' {
+						i += 2
+					} else {
+						i++
+					}
+					out.WriteString(`\n`)
+				case '\n':
+					i++
+					out.WriteString(`\n`)
+				default:
+					// Invalid JSON escape such as \s, \d, \., \' -> double-escape backslash so json.Unmarshal succeeds.
+					out.WriteString(`\\`)
+				}
+				continue
+			}
+			switch ch {
+			case '"':
+				inStr = false
+				out.WriteByte(ch)
+			case '\n':
+				out.WriteString(`\n`)
+			case '\r':
+				out.WriteString(`\r`)
+			case '\t':
+				out.WriteString(`\t`)
+			default:
+				if ch < 0x20 {
+					fmt.Fprintf(&out, `\u%04x`, ch)
+				} else {
+					out.WriteByte(ch)
+				}
+			}
+			continue
+		}
+		if ch == '"' {
+			inStr = true
+			out.WriteByte(ch)
+			continue
+		}
+		if ch == ',' {
+			j := i + 1
+			for j < len(raw) && (raw[j] == ' ' || raw[j] == '\t' || raw[j] == '\n' || raw[j] == '\r') {
+				j++
+			}
+			if j < len(raw) && (raw[j] == '}' || raw[j] == ']') {
+				continue
+			}
+		}
+		out.WriteByte(ch)
+	}
+	return out.String()
+}
+
+// repairTruncatedReviewJSON attempts to close an unclosed top-level review JSON object that was cut off
+// mid-stream (e.g. after verdict+summary while writing a long changeBrief). Returns "" if not safely repairable.
+func repairTruncatedReviewJSON(raw string) string {
+	idx := strings.Index(raw, `{"verdict"`)
+	if idx < 0 {
+		idx = strings.Index(raw, "{")
+	}
+	if idx < 0 {
+		return ""
+	}
+	sub := strings.TrimSpace(raw[idx:])
+	// Strip a trailing incomplete markdown fence if present.
+	sub = strings.TrimRight(sub, "` \t\r\n")
+	if sub == "" || !strings.HasPrefix(sub, "{") {
+		return ""
+	}
+	sanitized := sanitizeLLMJSON(sub)
+	var stack []byte
+	inStr := false
+	esc := false
+	for i := 0; i < len(sanitized); i++ {
+		ch := sanitized[i]
+		if inStr {
+			if esc {
+				esc = false
+			} else if ch == '\\' {
+				esc = true
+			} else if ch == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inStr = true
+		case '{':
+			stack = append(stack, '}')
+		case '[':
+			stack = append(stack, ']')
+		case '}', ']':
+			if len(stack) > 0 && stack[len(stack)-1] == ch {
+				stack = stack[:len(stack)-1]
+			}
+		}
+	}
+	if !inStr && len(stack) == 0 {
+		return sanitized
+	}
+	var b strings.Builder
+	b.WriteString(sanitized)
+	if inStr {
+		if esc {
+			b.WriteByte('\\')
+		}
+		b.WriteByte('"')
+	}
+	cur := strings.TrimRight(b.String(), " \t\r\n,:")
+	cur = stripJSONTrailingCommas(cur)
+	var out strings.Builder
+	out.WriteString(cur)
+	for i := len(stack) - 1; i >= 0; i-- {
+		out.WriteByte(stack[i])
+	}
+	return stripJSONTrailingCommas(out.String())
+}
+
 // stripJSONTrailingCommas removes trailing commas before '}' or ']' ONLY outside quoted JSON strings,
 // preventing corruption of legitimate commas inside code suggestions.
 func stripJSONTrailingCommas(raw string) string {
@@ -334,18 +488,43 @@ func SanitizeReviewComment(raw string) string {
 
 // ParseReviewAIJSON resiliently extracts and parses the structured JSON review output from LLM responses.
 func ParseReviewAIJSON(raw string) (ParsedReviewOutput, bool) {
+	parsed, reason := ParseReviewAIJSONWithReason(raw)
+	return parsed, reason == ""
+}
+
+// ParseReviewAIJSONWithReason extracts and parses the structured JSON review output, returning a concrete
+// diagnostic reason string on failure (empty string means success).
+func ParseReviewAIJSONWithReason(raw string) (ParsedReviewOutput, string) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return ParsedReviewOutput{}, false
+		return ParsedReviewOutput{}, "输出为空"
 	}
+	var lastReason string
 	candidates := extractReviewJSONCandidates(s)
 	for _, cand := range candidates {
-		cleaned := stripJSONTrailingCommas(strings.TrimSpace(cand))
-		if parsed, ok := tryUnmarshalReviewJSON(cleaned); ok {
-			return parsed, true
+		cleaned := sanitizeLLMJSON(strings.TrimSpace(cand))
+		if parsed, reason := tryUnmarshalReviewJSONWithReason(cleaned); reason == "" {
+			return parsed, ""
+		} else if lastReason == "" {
+			lastReason = reason
 		}
 	}
-	return ParsedReviewOutput{}, false
+	// Fallback for stream-truncated JSON objects: recover only when verdict & summary are intact
+	// and a non-empty findings array wasn't silently cut off into a false pass.
+	if repaired := repairTruncatedReviewJSON(s); repaired != "" {
+		if parsed, reason := tryUnmarshalReviewJSONWithReason(repaired); reason == "" && strings.TrimSpace(parsed.Summary) != "" {
+			hasPartialFindingObj := strings.Contains(s, `"findings"`) && strings.Contains(s[strings.Index(s, `"findings"`):], "{")
+			if !(parsed.Verdict == "pass" && hasPartialFindingObj && len(parsed.Findings) == 0) {
+				return parsed, ""
+			}
+		} else if lastReason == "" && reason != "" {
+			lastReason = reason
+		}
+	}
+	if lastReason == "" {
+		lastReason = "未找到合法 JSON 对象"
+	}
+	return ParsedReviewOutput{}, lastReason
 }
 
 // MergeBatchReviewOutputs deterministically merges parallel batch review results into one
@@ -506,6 +685,42 @@ func scanBalancedObjects(s string) []string {
 		}
 	}
 	return out
+}
+
+type flexString string
+
+func (fs *flexString) UnmarshalJSON(b []byte) error {
+	s := strings.TrimSpace(string(b))
+	if s == "" || s == "null" {
+		*fs = ""
+		return nil
+	}
+	var str string
+	if json.Unmarshal(b, &str) == nil {
+		*fs = flexString(str)
+		return nil
+	}
+	var bv bool
+	if json.Unmarshal(b, &bv) == nil {
+		if bv {
+			*fs = "true"
+		} else {
+			*fs = ""
+		}
+		return nil
+	}
+	var arr []string
+	if json.Unmarshal(b, &arr) == nil {
+		*fs = flexString(strings.Join(arr, ", "))
+		return nil
+	}
+	var num json.Number
+	if json.Unmarshal(b, &num) == nil {
+		*fs = flexString(num.String())
+		return nil
+	}
+	*fs = flexString(s)
+	return nil
 }
 
 type flexInt int
@@ -737,43 +952,52 @@ func mergeBatchChangeBriefs(briefs []string) string {
 }
 
 func tryUnmarshalReviewJSON(raw string) (ParsedReviewOutput, bool) {
+	out, reason := tryUnmarshalReviewJSONWithReason(raw)
+	return out, reason == ""
+}
+
+func tryUnmarshalReviewJSONWithReason(raw string) (ParsedReviewOutput, string) {
 	var payload struct {
-		Verdict            string `json:"verdict"`
-		Summary            string `json:"summary"`
-		ChangeBrief        string `json:"changeBrief"`
-		ChangeBriefSnake   string `json:"change_brief"`
-		Overview           string `json:"overview"`
-		InspectedLocalRepo string `json:"inspectedLocalRepo"`
+		Verdict            flexString `json:"verdict"`
+		Summary            flexString `json:"summary"`
+		ChangeBrief        flexString `json:"changeBrief"`
+		ChangeBriefSnake   flexString `json:"change_brief"`
+		Overview           flexString `json:"overview"`
+		InspectedLocalRepo flexString `json:"inspectedLocalRepo"`
 		Findings           []struct {
-			Severity   string  `json:"severity"`
-			FilePath   string  `json:"filePath"`
-			File       string  `json:"file"`
-			Line       flexInt `json:"line"`
-			LineEnd    flexInt `json:"lineEnd"`
-			Title      string  `json:"title"`
-			Detail     string  `json:"detail"`
-			Message    string  `json:"message"`
-			Suggestion string  `json:"suggestion"`
+			Severity   flexString `json:"severity"`
+			FilePath   flexString `json:"filePath"`
+			File       flexString `json:"file"`
+			Line       flexInt    `json:"line"`
+			LineEnd    flexInt    `json:"lineEnd"`
+			Title      flexString `json:"title"`
+			Detail     flexString `json:"detail"`
+			Message    flexString `json:"message"`
+			Suggestion flexString `json:"suggestion"`
 		} `json:"findings"`
 	}
 	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
-		return ParsedReviewOutput{}, false
+		return ParsedReviewOutput{}, err.Error()
 	}
-	vLow := strings.ToLower(strings.TrimSpace(payload.Verdict))
-	brief := SanitizeReviewComment(fallbackStr(fallbackStr(payload.ChangeBrief, payload.ChangeBriefSnake), payload.Overview))
-	if vLow == "" && strings.TrimSpace(payload.Summary) == "" && brief == "" && len(payload.Findings) == 0 {
-		return ParsedReviewOutput{}, false
+	vLow := strings.ToLower(strings.TrimSpace(string(payload.Verdict)))
+	brief := SanitizeReviewComment(fallbackStr(fallbackStr(string(payload.ChangeBrief), string(payload.ChangeBriefSnake)), string(payload.Overview)))
+	if vLow == "" && strings.TrimSpace(string(payload.Summary)) == "" && brief == "" && len(payload.Findings) == 0 {
+		return ParsedReviewOutput{}, "JSON 缺少 verdict/summary/findings 字段"
+	}
+	inspRepo := strings.TrimSpace(string(payload.InspectedLocalRepo))
+	if strings.EqualFold(inspRepo, "false") || strings.EqualFold(inspRepo, "none") {
+		inspRepo = ""
 	}
 	out := ParsedReviewOutput{
-		Summary:            strings.TrimSpace(payload.Summary),
+		Summary:            strings.TrimSpace(string(payload.Summary)),
 		ChangeBrief:        brief,
-		InspectedLocalRepo: strings.TrimSpace(payload.InspectedLocalRepo),
+		InspectedLocalRepo: inspRepo,
 	}
 	for _, f := range payload.Findings {
-		title := strings.TrimSpace(f.Title)
-		detail := strings.TrimSpace(f.Detail)
+		title := strings.TrimSpace(string(f.Title))
+		detail := strings.TrimSpace(string(f.Detail))
 		if detail == "" {
-			detail = strings.TrimSpace(f.Message)
+			detail = strings.TrimSpace(string(f.Message))
 		}
 		if title == "" && detail == "" {
 			continue
@@ -781,13 +1005,13 @@ func tryUnmarshalReviewJSON(raw string) (ParsedReviewOutput, bool) {
 		if title == "" {
 			title = truncateRunes(detail, 48)
 		}
-		sev := strings.ToLower(strings.TrimSpace(f.Severity))
+		sev := strings.ToLower(strings.TrimSpace(string(f.Severity)))
 		if sev == "high" || sev == "critical" || sev == "error" || sev == "must" || sev == "p0" || sev == "p1" || sev == "blocker" {
 			sev = "blocker"
 		} else {
 			sev = "suggestion"
 		}
-		fp := NormalizeDiffPath(fallbackStr(f.FilePath, f.File))
+		fp := NormalizeDiffPath(fallbackStr(string(f.FilePath), string(f.File)))
 		out.Findings = append(out.Findings, ParsedReviewFinding{
 			Severity:   sev,
 			FilePath:   fp,
@@ -795,7 +1019,7 @@ func tryUnmarshalReviewJSON(raw string) (ParsedReviewOutput, bool) {
 			LineEnd:    int(f.LineEnd),
 			Title:      title,
 			Detail:     detail,
-			Suggestion: strings.TrimSpace(f.Suggestion),
+			Suggestion: strings.TrimSpace(string(f.Suggestion)),
 		})
 	}
 	if vLow == "pass" || vLow == "approved" || vLow == "ok" || vLow == "lgtm" {
@@ -818,7 +1042,7 @@ func tryUnmarshalReviewJSON(raw string) (ParsedReviewOutput, bool) {
 			out.Summary = fmt.Sprintf("评审发现 %d 处建议关注的点，详见具体说明。", len(out.Findings))
 		}
 	}
-	return out, true
+	return out, ""
 }
 
 // BuildChangeBriefPrompt builds a focused prompt to generate only the reviewer-facing ChangeBrief

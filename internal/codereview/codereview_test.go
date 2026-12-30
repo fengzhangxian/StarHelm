@@ -785,6 +785,23 @@ func TestWave1ReviewHardening_NoPhantomLineJSONCommasSanitizerAndStop(t *testing
 		t.Fatalf("string-aware comma strip corrupted code snippet: %q", parsed.Findings[0].Suggestion)
 	}
 
+	// 2b. Boolean inspectedLocalRepo, literal newlines, invalid regex escapes (\s/\d), and truncated trailing changeBrief all parse cleanly!
+	boolAndEscJSON := "{\"verdict\":\"pass\",\"summary\":\"测试覆盖充分，无实质问题，已通过。\",\"changeBrief\":\"### 改动目的\n兼容旧版正则 \\s+ 与 \\d+ 场景\",\"inspectedLocalRepo\":false,\"findings\":[]}"
+	p2, reason2 := ParseReviewAIJSONWithReason(boolAndEscJSON)
+	if reason2 != "" || p2.Verdict != "pass" || p2.InspectedLocalRepo != "" || !strings.Contains(p2.ChangeBrief, `\s+`) {
+		t.Fatalf("expected bool inspectedLocalRepo + literal newline + regex escape to parse, got %+v reason=%q", p2, reason2)
+	}
+	truncPassJSON := `{"verdict":"pass","summary":"测试覆盖充分，边界校验到位，已通过。","findings":[],"changeBrief":"### 改动目的\n补齐三态布尔与告警隔离单测，覆盖`
+	p3, reason3 := ParseReviewAIJSONWithReason(truncPassJSON)
+	if reason3 != "" || p3.Verdict != "pass" || !strings.Contains(p3.Summary, "测试覆盖充分") {
+		t.Fatalf("expected truncated pass JSON after complete verdict+summary+findings to recover, got %+v reason=%q", p3, reason3)
+	}
+	// Truncated JSON with a partially-written finding must NOT falsely recover as pass!
+	truncFindingJSON := `{"verdict":"pass","summary":"ok","findings":[{"severity":"blocker","title":"空指针`
+	if p4, r4 := ParseReviewAIJSONWithReason(truncFindingJSON); r4 == "" && p4.Verdict == "pass" {
+		t.Fatalf("truncated finding must never recover as pass: %+v", p4)
+	}
+
 	// 3. Comment sanitizer strips forbidden "外包" label.
 	san := SanitizeReviewComment("请外包研发补充空指针判断")
 	if strings.Contains(san, "外包") || !strings.Contains(san, "协作研发") {

@@ -2037,9 +2037,14 @@ func (m *Manager) executeReviewWithMode(ctx context.Context, id string, gen uint
 				workDir = localRepoPath
 			}
 			var lastErr error
+			var lastParseReason string
 			for attempt := 0; attempt < 2; attempt++ {
 				if bCtx.Err() != nil {
 					return ParsedReviewOutput{}, "", bCtx.Err()
+				}
+				attemptPrompt := userPrompt
+				if attempt > 0 && lastParseReason != "" {
+					attemptPrompt = userPrompt + "\n\n【格式纠错】你上一轮输出的 JSON 无法解析（原因：" + lastParseReason + `）。请严格只输出一个完整合法的 JSON 对象：字符串内的换行必须写成 \n，双引号必须写成 \"，inspectedLocalRepo 必须为字符串或 ""，不要截断也不要输出额外文字。`
 				}
 				raw, eng, aiErr := m.runAIFn(bCtx, cfg, stations, sources.HelperAIOptions{
 					PreferredEngine:    prefStation,
@@ -2047,7 +2052,7 @@ func (m *Manager) executeReviewWithMode(ctx context.Context, id string, gen uint
 					StrictEngine:       strictEngine,
 					Model:              strings.TrimSpace(crCfg.Model),
 					SystemPrompt:       sysPrompt,
-					UserPrompt:         userPrompt,
+					UserPrompt:         attemptPrompt,
 					Temperature:        0,
 					NoTimeout:          true,
 					WorkDir:            workDir,
@@ -2087,8 +2092,8 @@ func (m *Manager) executeReviewWithMode(ctx context.Context, id string, gen uint
 					}
 					return ParsedReviewOutput{}, eng, aiErr
 				}
-				p, ok := ParseReviewAIJSON(raw)
-				if ok {
+				p, parseReason := ParseReviewAIJSONWithReason(raw)
+				if parseReason == "" {
 					doneBatchesMu.Lock()
 					completedBatches++
 					doneNow := completedBatches
@@ -2099,8 +2104,13 @@ func (m *Manager) executeReviewWithMode(ctx context.Context, id string, gen uint
 					)
 					return p, eng, nil
 				}
-				preview := truncateRunes(strings.ReplaceAll(strings.TrimSpace(raw), "\n", " "), 80)
-				lastErr = fmt.Errorf("AI 返回格式无法解析（%s）", preview)
+				lastParseReason = parseReason
+				flat := strings.ReplaceAll(strings.TrimSpace(raw), "\n", " ")
+				preview := truncateRunes(flat, 80)
+				if fr := []rune(flat); len(fr) > 130 {
+					preview = string(fr[:65]) + " … " + string(fr[len(fr)-50:])
+				}
+				lastErr = fmt.Errorf("AI 返回格式无法解析（%s；%s）", parseReason, preview)
 			}
 			return ParsedReviewOutput{}, "", lastErr
 		}

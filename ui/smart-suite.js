@@ -3319,9 +3319,9 @@
       if (renderedEl) renderedEl.innerHTML = md ? mdBlock(md, S.splitTaskId) : '<span class="sm-muted">（暂无描述内容）</span>';
       const isCustom = Boolean(String(it.yunxiaoDescription || '').trim());
       const yxTa = modal.querySelector(`textarea[data-sm-split-field="yunxiaoDescription"][data-sm-split-idx="${idx}"]`);
-      if (yxTa && !isCustom && document.activeElement !== yxTa) {
+      if (yxTa && !isCustom && document.activeElement !== yxTa && document.activeElement !== yxTa._umdWysiwyg) {
         yxTa.value = md;
-        autoSizeSplitTextarea(yxTa);
+        if (!yxTa._umdApi) autoSizeSplitTextarea(yxTa);
       }
       const customBadge = modal.querySelector(`[data-sm-split-yx-badge="${idx}"]`);
       const resetBtn = modal.querySelector(`[data-sm-split-yx-reset="${idx}"]`);
@@ -3719,7 +3719,7 @@
   }
 
   function autoSizeSplitTextarea(el) {
-    if (!el || el.tagName !== 'TEXTAREA') return;
+    if (!el || el.tagName !== 'TEXTAREA' || el._umdApi) return;
     autoSizePendingEls.add(el);
     if (!autoSizeRafId) {
       autoSizeRafId = requestAnimationFrame(flushAutoSizeSplitTextareas);
@@ -3728,7 +3728,27 @@
 
   function autoSizeAllSplitTextareas(root) {
     if (!root) return;
-    root.querySelectorAll('textarea.sm-split-ta, textarea.sm-split-prompt-ta, textarea.sm-clarify-followup-ta, textarea.sm-split-member-resp-ta').forEach(autoSizeSplitTextarea);
+    root.querySelectorAll('textarea.sm-split-ta, textarea.sm-split-prompt-ta, textarea.sm-clarify-followup-ta, textarea.sm-split-member-resp-ta').forEach(ta => {
+      if (!ta._umdApi) autoSizeSplitTextarea(ta);
+    });
+  }
+
+  function mountSplitMdEditors(root) {
+    const mount = C()?.mountUniversalMdEditor;
+    if (!root || typeof mount !== 'function') return;
+    const tid = S.splitTaskId || '';
+    root.querySelectorAll('textarea[data-sm-split-field="description"]').forEach(ta => {
+      mount(ta, { minHeight: 124, maxHeight: 360, compact: true, taskId: tid });
+    });
+    root.querySelectorAll('textarea[data-sm-split-field="acceptance"]').forEach(ta => {
+      mount(ta, { minHeight: 96, maxHeight: 240, compact: true, taskId: tid });
+    });
+    root.querySelectorAll('textarea[data-sm-split-field="yunxiaoDescription"]').forEach(ta => {
+      mount(ta, { minHeight: 180, maxHeight: 420, compact: true, taskId: tid, allowImagePaste: true });
+    });
+    root.querySelectorAll('textarea[data-sm-clarify-sync-draft]').forEach(ta => {
+      mount(ta, { minHeight: 140, maxHeight: 320, compact: true, taskId: tid, forwardCtrlEnter: true });
+    });
   }
 
   function calcSplitMemberNameWidth(name) {
@@ -4589,43 +4609,24 @@
               ${warnUnassigned ? `<div class="sm-split-warn-pill">尚未选择该协作角色的负责人，若直接提交将暂指派给当前账号</div>` : ''}
               ${(() => {
                 const descVal = String(it.description || '');
-                const descMode = it._descMode === 'edit' || it._descMode === 'preview'
-                  ? it._descMode
-                  : (descVal.trim() ? 'preview' : 'edit');
                 const accVal = String(it.acceptance || '');
-                const accMode = it._accMode === 'edit' || it._accMode === 'preview'
-                  ? it._accMode
-                  : (accVal.trim() ? 'preview' : 'edit');
                 return `
               <div class="sm-split-field-grp">
                 <div class="sm-split-field-hd">
                   <label class="sm-split-field-lbl">具体内容</label>
-                  <div class="sm-split-yx-tabs is-field" role="tablist">
-                    <button type="button" class="${descMode === 'preview' ? 'active' : ''}" data-sm-split-md-mode="preview" data-sm-split-md-field="description" data-sm-split-idx="${idx}">预览</button>
-                    <button type="button" class="${descMode === 'edit' ? 'active' : ''}" data-sm-split-md-mode="edit" data-sm-split-md-field="description" data-sm-split-idx="${idx}">编辑</button>
-                  </div>
                 </div>
-                ${descMode === 'edit'
-                  ? `<textarea class="native-ta sm-split-ta is-desc" rows="3" data-sm-split-field="description" data-sm-split-idx="${idx}" placeholder="简明写清楚要做什么、需要对齐的接口或数据点（支持 Markdown）">${esc(descVal)}</textarea>`
-                  : `<div class="sm-split-md-preview md-prose${descVal.trim() ? '' : ' is-empty'}" data-sm-split-md-dbl="description" data-sm-split-idx="${idx}" title="双击切换到编辑">${descVal.trim() ? mdBlock(descVal, S.splitTaskId) : '<span class="sm-muted">暂无具体内容，点击「编辑」或双击输入</span>'}</div>`}
+                <textarea class="native-ta sm-split-ta is-desc" rows="4" data-sm-split-field="description" data-sm-split-idx="${idx}" placeholder="简明写清楚要做什么、需要对齐的接口或数据点（支持 Markdown）">${esc(descVal)}</textarea>
               </div>
               <div class="sm-split-field-grp">
                 <div class="sm-split-field-hd">
                   <label class="sm-split-field-lbl">验收要点（可选）</label>
-                  <div class="sm-split-yx-tabs is-field" role="tablist">
-                    <button type="button" class="${accMode === 'preview' ? 'active' : ''}" data-sm-split-md-mode="preview" data-sm-split-md-field="acceptance" data-sm-split-idx="${idx}">预览</button>
-                    <button type="button" class="${accMode === 'edit' ? 'active' : ''}" data-sm-split-md-mode="edit" data-sm-split-md-field="acceptance" data-sm-split-idx="${idx}">编辑</button>
-                  </div>
                 </div>
-                ${accMode === 'edit'
-                  ? `<textarea class="native-ta sm-split-ta is-acc" rows="2" data-sm-split-field="acceptance" data-sm-split-idx="${idx}" placeholder="完成后怎么核对（可选，支持 Markdown）">${esc(accVal)}</textarea>`
-                  : `<div class="sm-split-md-preview is-acc md-prose${accVal.trim() ? '' : ' is-empty'}" data-sm-split-md-dbl="acceptance" data-sm-split-idx="${idx}" title="双击切换到编辑">${accVal.trim() ? mdBlock(accVal, S.splitTaskId) : '<span class="sm-muted">暂无验收要点，点击「编辑」或双击输入</span>'}</div>`}
+                <textarea class="native-ta sm-split-ta is-acc" rows="3" data-sm-split-field="acceptance" data-sm-split-idx="${idx}" placeholder="完成后怎么核对（可选，支持 Markdown）">${esc(accVal)}</textarea>
               </div>`;
               })()}
               ${canYX && it.createYunxiao ? (() => {
                 const isCustomYx = Boolean(String(it.yunxiaoDescription || '').trim());
                 const yxOpen = Boolean(it._yxPreviewOpen);
-                const yxTab = it._yxPreviewTab === 'edit' ? 'edit' : 'preview';
                 const effectiveYxMd = getEffectiveYunxiaoSubtaskDesc(t, it);
                 const assigneeObj = members.find(m => m.id === curAssigneeId);
                 const yxAssigneeLbl = assigneeObj?.name || curAssigneeName || (it.ownerScope === 'self' ? (prop?.currentUserName || '当前账号') : '暂指派当前账号');
@@ -4649,14 +4650,8 @@
                       <strong class="sm-split-yx-preview-title" data-sm-split-yx-title="${idx}">${esc((it.title || '').trim() || '未命名子任务')}</strong>
                       <span class="sm-muted">· 负责人：${esc(yxAssigneeLbl)}</span>
                     </div>
-                    <div class="sm-split-yx-tabs" role="tablist">
-                      <button type="button" class="${yxTab === 'preview' ? 'active' : ''}" data-sm-split-yx-tab="preview" data-sm-split-idx="${idx}">渲染预览</button>
-                      <button type="button" class="${yxTab === 'edit' ? 'active' : ''}" data-sm-split-yx-tab="edit" data-sm-split-idx="${idx}">编辑原文</button>
-                    </div>
                   </div>
-                  ${yxTab === 'edit'
-                    ? `<textarea class="native-ta sm-split-ta is-yx-desc" rows="6" data-sm-split-field="yunxiaoDescription" data-sm-split-idx="${idx}" placeholder="直接编辑将同步到云效任务单的 Markdown 正文（支持 Ctrl+V 粘贴截图）">${esc(effectiveYxMd)}</textarea>`
-                    : `<div class="sm-split-yx-preview-body md-prose" data-sm-split-yx-rendered="${idx}">${effectiveYxMd ? mdBlock(effectiveYxMd, S.splitTaskId) : '<span class="sm-muted">（暂无描述内容）</span>'}</div>`}
+                  <textarea class="native-ta sm-split-ta is-yx-desc" rows="6" data-sm-split-field="yunxiaoDescription" data-sm-split-idx="${idx}" placeholder="直接编辑将同步到云效任务单的 Markdown 正文（支持 Ctrl+V 粘贴截图）">${esc(effectiveYxMd)}</textarea>
                   <div class="sm-split-yx-att-section">
                     <div class="sm-split-yx-att-hd">
                       <span class="sm-split-ctrl-lbl">工单附件${itemAtts.length ? ` (${itemAtts.length})` : ''}</span>
@@ -4764,6 +4759,7 @@
       </div>`;
 
     const bodyEl = box.querySelector('.modal-body');
+    mountSplitMdEditors(bodyEl);
     autoSizeAllSplitTextareas(bodyEl);
     if (!S.splitHandoffOpen && $('#splitHandoffModal')?.classList.contains('open')) closeModal($('#splitHandoffModal'));
     box.querySelector('#smSplitFilePicker')?.addEventListener('change', async e => {
@@ -4996,7 +4992,7 @@
     const ae = document.activeElement;
     if (!ae) return false;
     if (ae.closest?.('#shSelectPop, #splitHandoffModal, #splitMembersModal')) return true;
-    return Boolean((ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT') && ae.closest?.('.sm-swb-right, #taskSplitModal'));
+    return Boolean((ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT' || ae.isContentEditable) && ae.closest?.('.sm-swb-right, #taskSplitModal'));
   }
 
   function onSplitJobsEvent(payload) {
@@ -6003,6 +5999,7 @@
         rightSec.innerHTML = rightPaneHtml;
         rightSec.dataset.swbRightSig = nextRightSig;
         const rightEl = rightSec.querySelector('.sm-swb-right-body');
+        mountSplitMdEditors(rightEl);
         autoSizeAllSplitTextareas(rightEl);
         rightSec.querySelector('#smSplitFilePicker')?.addEventListener('change', async e => {
           const files = [...(e.target.files || [])];
@@ -6543,6 +6540,7 @@
         }, 0);
       }
     });
+    mountSplitMdEditors(rightEl);
     autoSizeAllSplitTextareas(rightEl);
     stage.querySelector('#smSplitFilePicker')?.addEventListener('change', async e => {
       const files = [...(e.target.files || [])];
@@ -8129,9 +8127,7 @@
               <span>同步远端</span>
             </label>
           </div>
-          <div style="border:1px solid var(--line-hi);border-radius:7px;background:var(--surf-input);padding:7px 10px">
-            <textarea class="native-ta" rows="4" style="display:block;width:100%;height:76px;min-height:76px;padding:0;border:none;border-radius:0;background:transparent;box-shadow:none;font-size:12px;line-height:19px;box-sizing:border-box;resize:vertical" data-sm-bc-note="${esc(id)}" placeholder="输入完结备注或点击「AI 生成评论」…">${esc(r.note || '')}</textarea>
-          </div>
+          <textarea class="native-ta" rows="4" data-sm-bc-note="${esc(id)}" placeholder="输入完结备注或点击「AI 生成评论」（支持 Markdown）…">${esc(r.note || '')}</textarea>
           ${r.error ? `<div class="sm-bc-row-err" style="font-size:11.5px;color:var(--danger);line-height:1.45;padding:4px 8px;border-radius:6px;background:rgba(var(--danger-rgb,255,156,165),0.10);border:1px solid rgba(var(--danger-rgb,255,156,165),0.28)">完结失败：${esc(r.error)}</div>` : ''}
         </div>`;
     }).join('') : `<div class="sm-empty">当前没有处于「待验收」状态的任务。</div>`;
@@ -8155,6 +8151,12 @@
           <button type="button" class="btn primary" id="smBcSubmitBtn" data-sm-bc-submit="1"${!selectedIds.length ? ' disabled' : ''}>批量完结所选 (${selectedIds.length})</button>
         </div>
       </div>`;
+    const mountMd = C()?.mountUniversalMdEditor;
+    if (typeof mountMd === 'function') {
+      box.querySelectorAll('textarea[data-sm-bc-note]').forEach(ta => {
+        mountMd(ta, { minHeight: 116, maxHeight: 260, compact: true, taskId: ta.dataset.smBcNote || '' });
+      });
+    }
   }
 
   function openBatchCloseModal(presetTaskIds) {
@@ -10734,57 +10736,12 @@
       }
       return;
     }
-    const mdModeBtn = target.closest('[data-sm-split-md-mode]');
-    if (mdModeBtn) {
-      const idx = Number(mdModeBtn.dataset.smSplitIdx);
-      const field = mdModeBtn.dataset.smSplitMdField === 'acceptance' ? 'acceptance' : 'description';
-      const nextMode = mdModeBtn.dataset.smSplitMdMode === 'edit' ? 'edit' : 'preview';
-      const it = S.splitItems?.[idx];
-      if (it) {
-        it[field === 'acceptance' ? '_accMode' : '_descMode'] = nextMode;
-        renderTaskSplitModal();
-        if (nextMode === 'edit') {
-          const ta = getSplitRoot()?.querySelector(`textarea[data-sm-split-field="${field}"][data-sm-split-idx="${idx}"]`);
-          if (ta) { autoSizeSplitTextarea(ta); ta.focus(); }
-        }
-      }
-      return;
-    }
-    const emptyMdPrev = target.closest('.sm-split-md-preview.is-empty[data-sm-split-md-dbl]');
-    if (emptyMdPrev) {
-      const idx = Number(emptyMdPrev.dataset.smSplitIdx);
-      const field = emptyMdPrev.dataset.smSplitMdDbl === 'acceptance' ? 'acceptance' : 'description';
-      const it = S.splitItems?.[idx];
-      if (it) {
-        it[field === 'acceptance' ? '_accMode' : '_descMode'] = 'edit';
-        renderTaskSplitModal();
-        const ta = getSplitRoot()?.querySelector(`textarea[data-sm-split-field="${field}"][data-sm-split-idx="${idx}"]`);
-        if (ta) { autoSizeSplitTextarea(ta); ta.focus(); }
-      }
-      return;
-    }
     const yxToggleBtn = target.closest('[data-sm-split-yx-toggle]');
     if (yxToggleBtn) {
       const idx = Number(yxToggleBtn.dataset.smSplitYxToggle);
       if (S.splitItems[idx]) {
         S.splitItems[idx]._yxPreviewOpen = !S.splitItems[idx]._yxPreviewOpen;
-        if (!S.splitItems[idx]._yxPreviewTab) S.splitItems[idx]._yxPreviewTab = 'preview';
         renderTaskSplitModal();
-      }
-      return;
-    }
-    const yxTabBtn = target.closest('[data-sm-split-yx-tab]');
-    if (yxTabBtn) {
-      const idx = Number(yxTabBtn.dataset.smSplitIdx);
-      const tab = yxTabBtn.dataset.smSplitYxTab === 'edit' ? 'edit' : 'preview';
-      if (S.splitItems[idx]) {
-        S.splitItems[idx]._yxPreviewOpen = true;
-        S.splitItems[idx]._yxPreviewTab = tab;
-        renderTaskSplitModal();
-        if (tab === 'edit') {
-          const ta = getSplitRoot()?.querySelector(`textarea[data-sm-split-field="yunxiaoDescription"][data-sm-split-idx="${idx}"]`);
-          if (ta) { autoSizeSplitTextarea(ta); ta.focus(); }
-        }
       }
       return;
     }
@@ -12635,21 +12592,8 @@
       $('#smSplitHandoffConfirmBtn:not(:disabled)')?.click();
       return;
     }
-    // Escape closes child textarea edit mode -> popovers -> topmost smart modal in clean priority order
+    // Escape closes popovers -> topmost smart modal in clean priority order
     if (e.key === 'Escape') {
-      if (e.target?.matches?.('textarea[data-sm-split-field="description"], textarea[data-sm-split-field="acceptance"], textarea[data-sm-split-field="yunxiaoDescription"]')) {
-        const idx = Number(e.target.dataset.smSplitIdx);
-        const rawField = e.target.dataset.smSplitField;
-        const it = S.splitItems?.[idx];
-        if (it) {
-          e.preventDefault();
-          e.stopImmediatePropagation();
-          if (rawField === 'yunxiaoDescription') it._yxPreviewTab = 'render';
-          else it[rawField === 'acceptance' ? '_accMode' : '_descMode'] = 'preview';
-          renderTaskSplitModal();
-          return;
-        }
-      }
       if (S.splitHandoffOpen && $('#splitHandoffModal')?.classList.contains('open')) {
         e.preventDefault();
         e.stopImmediatePropagation();
@@ -14600,6 +14544,7 @@
           </div>
         </div>`;
       document.body.appendChild(m);
+      C()?.mountUniversalMdEditor?.(m.querySelector('#smRelMarkNotes'), { minHeight: 130, maxHeight: 300, compact: true });
       C()?.bindSafeBackdropDismiss?.(m, () => closeSmartModal(m));
     }
 
@@ -14680,6 +14625,7 @@
           </div>
         </div>`;
       document.body.appendChild(m);
+      C()?.mountUniversalMdEditor?.(m.querySelector('#smRelPromoteConclusion'), { minHeight: 130, maxHeight: 300, compact: true });
       C()?.bindSafeBackdropDismiss?.(m, () => closeSmartModal(m));
     }
 
@@ -14765,6 +14711,7 @@
           </div>
         </div>`;
       document.body.appendChild(m);
+      C()?.mountUniversalMdEditor?.(m.querySelector('#smRelArchConclusion'), { minHeight: 180, maxHeight: 380, compact: true });
       C()?.bindSafeBackdropDismiss?.(m, () => closeSmartModal(m));
     }
   }

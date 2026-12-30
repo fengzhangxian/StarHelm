@@ -5735,22 +5735,22 @@ body.is-modal-resizing * {
   max-height: min(980px, 88vh, calc(100vh - 36px));
 }
 #editTaskModal .modal-body > * { flex-shrink: 0; }
-#editTaskModal .et-desc-field { flex: 2 1 0; min-height: 170px; overflow: hidden; }
-#editTaskModal .et-notes-field { flex: 1 1 0; min-height: 120px; overflow: hidden; }
+#editTaskModal .et-desc-field { flex: 2 1 0; min-height: 205px; overflow: hidden; }
+#editTaskModal .et-notes-field { flex: 1 1 0; min-height: 145px; overflow: hidden; }
 #editTaskModal .et-md-shell { flex: 1; min-height: 0; overflow: hidden; }
 #editTaskModal .et-md-shell .md-wysiwyg {
   flex: 1; min-height: 0; max-height: none; overflow-y: auto; padding: 9px 12px;
 }
-#editTaskModal .et-md-shell .md-wysiwyg.is-et-desc { min-height: 132px; }
-#editTaskModal .et-md-shell .md-wysiwyg.is-et-notes { min-height: 88px; }
+#editTaskModal .et-md-shell .md-wysiwyg.is-et-desc { min-height: 168px; }
+#editTaskModal .et-md-shell .md-wysiwyg.is-et-notes { min-height: 116px; }
 #editTaskModal .et-md-shell .et-md-src {
   flex: 1; min-height: 0; border: none; border-radius: 0; background: transparent;
   padding: 9px 12px; resize: none; font-family: var(--font-mono);
   font-size: calc(12.2px * var(--font-scale, 1)); line-height: 1.6;
 }
 #editTaskModal .et-md-shell .et-md-src:focus { box-shadow: none; }
-#editTaskModal #etDesc { min-height: 132px; }
-#editTaskModal #etExtraNotes { min-height: 88px; }
+#editTaskModal #etDesc { min-height: 168px; }
+#editTaskModal #etExtraNotes { min-height: 116px; }
 #customAgentModal #caSysPrompt { min-height: clamp(72px, 10vh, 132px); }
 #customAgentModal .modal-ft { border-top: 1px solid var(--line); padding-top: 12px; }
 
@@ -6931,12 +6931,100 @@ body.has-open-dock .sel-act-pop { display: none !important; }
 .kv-inline-dd:hover { background: var(--hover-rgba); box-shadow: inset 0 0 0 1px var(--line); }
 .kv-inline-dd.is-empty-hint { color: var(--text-3); font-style: italic; font-size: calc(11.5px * var(--font-scale, 1)); }
 .inline-kv-editor { display: flex; flex-direction: column; gap: 6px; width: 100%; }
+.inline-kv-md-shell {
+  display: flex; flex-direction: column; width: 100%;
+  border-radius: 7px; border: 1px solid var(--accent);
+  background: var(--surf-input); overflow: hidden;
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+.inline-kv-md-shell .md-toolbar {
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--surf-sub) 82%, transparent);
+}
+.inline-kv-md-shell .md-wysiwyg.is-inline-kv {
+  width: 100%; min-height: 140px; max-height: 62vh; overflow-y: auto;
+  padding: 10px 12px; color: var(--text-1);
+  font-family: var(--font-prose, var(--font-sans));
+  font-size: calc(13px * var(--font-scale, 1)); line-height: 1.7;
+  outline: none; resize: vertical;
+}
+.inline-kv-md-shell .md-wysiwyg.is-inline-kv > :first-child { margin-top: 0; }
+.inline-kv-md-shell .md-wysiwyg.is-inline-kv > :last-child { margin-bottom: 0; }
+.inline-kv-md-shell .md-wysiwyg.is-inline-kv p { margin: 0 0 8px; }
+.inline-kv-md-shell .md-wysiwyg.is-inline-kv p:last-child { margin-bottom: 0; }
+.inline-kv-md-shell .md-wysiwyg.is-inline-kv ul,
+.inline-kv-md-shell .md-wysiwyg.is-inline-kv ol { margin: 4px 0 8px 20px; }
+.inline-kv-md-shell .md-wysiwyg.is-inline-kv li { margin: 3px 0; }
 .inline-kv-ta {
-  width: 100%; min-height: 92px; padding: 8px 10px; border-radius: 6px;
+  width: 100%; min-height: 120px; max-height: 70vh; padding: 10px 12px; border-radius: 6px;
   border: 1px solid var(--accent); background: var(--surf-input); color: var(--text-1);
-  font-family: inherit; font-size: calc(12.2px * var(--font-scale, 1)); line-height: 1.55;
+  font-family: inherit; font-size: calc(12.6px * var(--font-scale, 1)); line-height: 1.62;
   resize: vertical; outline: none; box-shadow: 0 0 0 2px var(--accent-soft);
 }
+.inline-kv-md-shell .inline-kv-ta.is-md-src {
+  border: none; border-radius: 0; box-shadow: none; max-height: 62vh;
+  font-family: var(--font-mono, inherit); font-size: calc(12.4px * var(--font-scale, 1));
+}
+.umd-shell {
+  width: 100%;
+  --umd-min-h: 140px;
+  --umd-max-h: 360px;
+}
+.umd-shell .umd-toolbar {
+  padding: 3px 6px;
+  background: color-mix(in srgb, var(--surf-sub) 82%, transparent);
+}
+.umd-shell.is-compact .umd-toolbar {
+  padding: 2px 5px;
+  gap: 4px;
+}
+.umd-shell.is-compact .md-tb-btn {
+  height: 20px;
+  min-width: 21px;
+  padding: 0 5px;
+  font-size: 10.5px;
+}
+.umd-shell .umd-wysiwyg {
+  width: 100%;
+  min-height: var(--umd-min-h);
+  max-height: var(--umd-max-h);
+  padding: 9px 12px;
+  overflow-y: auto;
+  resize: vertical;
+  font-family: var(--font-prose, var(--font-sans));
+  font-size: calc(12.8px * var(--font-scale, 1));
+  line-height: 1.65;
+  color: var(--text-1);
+}
+.umd-shell .umd-wysiwyg > :first-child { margin-top: 0; }
+.umd-shell .umd-wysiwyg > :last-child { margin-bottom: 0; }
+.umd-shell .umd-wysiwyg p { margin: 0 0 7px; }
+.umd-shell .umd-wysiwyg p:last-child { margin-bottom: 0; }
+.umd-shell .umd-wysiwyg ul,
+.umd-shell .umd-wysiwyg ol { margin: 4px 0 7px 20px; }
+.umd-shell .umd-wysiwyg li { margin: 2px 0; }
+.umd-shell .umd-src-ta {
+  display: block;
+  width: 100%;
+  min-height: var(--umd-min-h) !important;
+  max-height: var(--umd-max-h);
+  padding: 9px 12px !important;
+  border: none !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  font-family: var(--font-mono, inherit);
+  font-size: calc(12.2px * var(--font-scale, 1));
+  line-height: 1.6;
+  resize: vertical;
+  outline: none;
+  field-sizing: fixed;
+}
+#newLocalModal .nl-desc-wrap .umd-shell,
+#closeTaskModal .ct-note-field .umd-shell {
+  flex: 1 1 auto;
+}
+.kv-tr.is-doc-row .inline-kv-ta { min-height: 180px; }
 .inline-kv-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--text-3); }
 
 /* Floating Inline Popover Menu */
@@ -7122,7 +7210,7 @@ body.has-open-dock .sel-act-pop { display: none !important; }
 }
 .cmt-edit-box { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
 .cmt-edit-ta {
-  width: 100%; min-height: 84px; max-height: 48vh; padding: 8px 11px;
+  width: 100%; min-height: 120px; max-height: 48vh; padding: 8px 11px;
   border: none; background: transparent;
   color: var(--text-1); font-family: inherit; font-size: calc(12.6px * var(--font-scale, 1));
   line-height: 1.62; resize: none; outline: none;
@@ -7179,7 +7267,7 @@ body.has-open-dock .sel-act-pop { display: none !important; }
   word-break: break-word; -webkit-user-select: text; user-select: text;
 }
 .md-wysiwyg.is-edit {
-  min-height: 84px; max-height: 48vh; padding: 8px 11px;
+  min-height: 120px; max-height: 48vh; padding: 8px 11px;
 }
 .md-wysiwyg:empty::before,
 .md-wysiwyg.is-empty::before {

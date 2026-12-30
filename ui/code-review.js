@@ -2197,6 +2197,18 @@
     return true;
   }
 
+  function mountCodeReviewMdEditors(root) {
+    const mount = C()?.mountUniversalMdEditor;
+    if (!root || typeof mount !== 'function') return;
+    const sumTa = root.querySelector('#crSummaryTa');
+    if (sumTa) mount(sumTa, { minHeight: 150, maxHeight: 340, compact: true });
+    const afDetail = root.querySelector('#crAfDetail');
+    if (afDetail) mount(afDetail, { minHeight: 110, maxHeight: 260, compact: true });
+    root.querySelectorAll('textarea[data-cr-f-field="detail"]').forEach(ta => {
+      mount(ta, { minHeight: 110, maxHeight: 260, compact: true });
+    });
+  }
+
   function updateDetailDOM() {
     const stage = document.getElementById('mainStage');
     if (!stage || !stage.querySelector('.cr-shell')) {
@@ -2212,6 +2224,7 @@
       const prevTreeScroll = detailCol.querySelector('.cr-diff-tree-list')?.scrollTop || 0;
       const prevDiffScroll = detailCol.querySelector('.cr-diff-viewer-body')?.scrollTop || 0;
       detailCol.innerHTML = renderDetailHTML(sel);
+      mountCodeReviewMdEditors(detailCol);
       const nextBody = detailCol.querySelector('.cr-detail-body');
       if (nextBody && prevScroll > 0) nextBody.scrollTop = prevScroll;
       const nextAside = detailCol.querySelector('.cr-aside-col');
@@ -2254,7 +2267,7 @@
     const ae = document.activeElement;
     if (!ae || !stage || !stage.contains(ae)) return false;
     const tag = (ae.tagName || '').toUpperCase();
-    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(ae.isContentEditable);
   }
 
   function flushPendingRefreshIfIdle() {
@@ -2421,6 +2434,8 @@
           <section class="cr-detail-col">${renderDetailHTML(sel)}</section>
         </div>
       </div>`;
+
+    mountCodeReviewMdEditors(stage);
 
     const nextList = stage.querySelector('.cr-list-scroll');
     if (nextList && prevListScroll > 0) nextList.scrollTop = prevListScroll;
@@ -2806,7 +2821,12 @@
           updateDetailDOM();
           if (S.summaryEditing[id]) {
             const ta = document.getElementById('crSummaryTa');
-            if (ta) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }
+            if (ta) {
+              ta.focus();
+              if (ta.style.display !== 'none' && typeof ta.setSelectionRange === 'function') {
+                ta.setSelectionRange(ta.value.length, ta.value.length);
+              }
+            }
           } else {
             flushPendingRefreshIfIdle();
           }
