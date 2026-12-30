@@ -98,6 +98,7 @@
     eventDebounceTimer: null,
     searchDebounceTimer: 0,
     diffSearchDebounceTimer: 0,
+    selectDetailRaf: 0,
     selectionFlushTimer: 0,
     escDiscardArmedKey: '',
     escDiscardArmedAt: 0,
@@ -525,6 +526,22 @@
     return out.join('\n').trim();
   }
 
+  function patchDiffViewerBodyInDOM(item, filePath) {
+    if (!item || S.detailTab !== 'diff' || S.selectedId !== item.id) return false;
+    const body = document.querySelector('.cr-detail-col .cr-diff-viewer-body');
+    if (!body) return false;
+    const curSel = resolveDiffFileForItem(item, S.selectedDiffFile[item.id]);
+    if (curSel && filePath && normDiffPath(curSel).toLowerCase() !== normDiffPath(filePath).toLowerCase()) {
+      return true;
+    }
+    const fKey = diffFileCacheKey(item, filePath);
+    const fileDiffObj = Object.prototype.hasOwnProperty.call(S.diffFileCache, fKey) ? S.diffFileCache[fKey] : null;
+    const isWorking = item.status === 'queued' || item.status === 'reviewing';
+    body.innerHTML = renderSingleFileDiffHTML(item, filePath, fileDiffObj, isWorking);
+    body.scrollTop = 0;
+    return true;
+  }
+
   async function ensureFileDiffLoaded(item, filePath) {
     if (!item?.id || !filePath) return;
     const key = diffFileCacheKey(item, filePath);
@@ -532,7 +549,7 @@
     if (S.diffFileLoadingKeys.has(key)) return;
     S.diffFileLoadingKeys.add(key);
     delete S.diffFileError[key];
-    updateDetailDOM();
+    if (!patchDiffViewerBodyInDOM(item, filePath)) updateDetailDOM();
     try {
       const res = await C()?.callBackend?.('getCodeReviewFileDiff', { id: item.id, filePath });
       if (res?.file) {
@@ -551,7 +568,7 @@
     } finally {
       S.diffFileLoadingKeys.delete(key);
       if (isPanelActive() && S.detailTab === 'diff' && S.selectedId === item.id) {
-        updateDetailDOM();
+        if (!patchDiffViewerBodyInDOM(item, filePath)) updateDetailDOM();
         flushPendingDiffJump();
       }
     }
@@ -2077,10 +2094,12 @@
       const hist = allRounds;
       tabBodyHtml = hist.length
         ? `<div class="cr-hist-list">
-            ${hist.map(h => {
+            ${hist.map((h, hIdx) => {
               const hFindings = Array.isArray(h.findings) ? h.findings : [];
               const hKey = `${item.id}:${h.round}`;
-              const isCollapsed = Boolean(S.histCollapsed[hKey]);
+              const isCollapsed = Object.prototype.hasOwnProperty.call(S.histCollapsed, hKey)
+                ? Boolean(S.histCollapsed[hKey])
+                : hIdx >= 3;
               const hFindingsHtml = hFindings.length && !isCollapsed ? `
                 <div class="cr-hist-findings">
                   ${hFindings.map((f, fIdx) => {
@@ -2506,6 +2525,7 @@
     if (timeSel) timeSel.classList.toggle('is-active', Boolean(S.timeFilter));
     const repoSel = stage.querySelector('#crRepoFilter');
     if (repoSel) repoSel.classList.toggle('is-active', Boolean(S.repoFilter));
+    syncPanelSig();
   }
 
   function patchInlineComposerInDOM() {
@@ -2607,7 +2627,35 @@
     });
   }
 
-  function updateDetailDOM() {
+  function syncActiveCardInList(stage, selectedId) {
+    const listScroll = stage?.querySelector('.cr-list-scroll');
+    if (!listScroll) return;
+    const prevActives = listScroll.querySelectorAll('.cr-card.active');
+    prevActives.forEach(el => {
+      if (!selectedId || el.dataset.crSelect !== selectedId) {
+        el.classList.remove('active');
+      }
+    });
+    if (selectedId) {
+      const escId = (typeof CSS !== 'undefined' && typeof CSS.escape === 'function')
+        ? CSS.escape(selectedId)
+        : String(selectedId).replace(/["\\]/g, '\\$&');
+      const target = listScroll.querySelector(`.cr-card[data-cr-select="${escId}"]`);
+      if (target && !target.classList.contains('active')) {
+        target.classList.add('active');
+      }
+    }
+  }
+
+  function computePanelSig() {
+    return `${S.itemsVersion}|${S.loaded ? 1 : 0}|${(!S.loaded && S.loading) ? 1 : 0}|${S.syncing ? 1 : 0}|${S.selectedId}|${S.filter}|${S.repoFilter}|${S.authorFilter}|${S.timeFilter}|${S.dateFrom}|${S.dateTo}|${S.search}|${S.hideClosed ? 1 : 0}|${S.detailTab}|${S.triggerOpen ? 1 : 0}|${S.rerunOpen ? 1 : 0}|${S.editingFindingId}|${S.addingFinding ? 1 : 0}`;
+  }
+
+  function syncPanelSig() {
+    S.lastPanelSig = computePanelSig();
+  }
+
+  function updateDetailDOM(opts = {}) {
     const stage = document.getElementById('mainStage');
     if (!stage || !stage.querySelector('.cr-shell')) {
       rerenderIfActive(true);
@@ -2615,27 +2663,32 @@
     }
     const sel = getSelectedItem();
     const detailCol = stage.querySelector('.cr-detail-col');
+    const resetScroll = Boolean(opts && opts.resetScroll);
     if (detailCol) {
-      const prevBody = detailCol.querySelector('.cr-detail-body');
-      const prevScroll = prevBody ? prevBody.scrollTop : 0;
-      const prevAsideScroll = detailCol.querySelector('.cr-aside-col')?.scrollTop || 0;
-      const prevTreeScroll = detailCol.querySelector('.cr-diff-tree-list')?.scrollTop || 0;
-      const prevDiffScroll = detailCol.querySelector('.cr-diff-viewer-body')?.scrollTop || 0;
+      let prevScroll = 0, prevAsideScroll = 0, prevTreeScroll = 0, prevDiffScroll = 0;
+      if (!resetScroll) {
+        const prevBody = detailCol.querySelector('.cr-detail-body');
+        prevScroll = prevBody ? prevBody.scrollTop : 0;
+        prevAsideScroll = detailCol.querySelector('.cr-aside-col')?.scrollTop || 0;
+        prevTreeScroll = detailCol.querySelector('.cr-diff-tree-list')?.scrollTop || 0;
+        prevDiffScroll = detailCol.querySelector('.cr-diff-viewer-body')?.scrollTop || 0;
+      }
       detailCol.innerHTML = renderDetailHTML(sel);
       mountCodeReviewMdEditors(detailCol);
-      const nextBody = detailCol.querySelector('.cr-detail-body');
-      if (nextBody && prevScroll > 0) nextBody.scrollTop = prevScroll;
-      const nextAside = detailCol.querySelector('.cr-aside-col');
-      if (nextAside && prevAsideScroll > 0) nextAside.scrollTop = prevAsideScroll;
-      const nextTree = detailCol.querySelector('.cr-diff-tree-list');
-      if (nextTree && prevTreeScroll > 0) nextTree.scrollTop = prevTreeScroll;
-      const nextDiff = detailCol.querySelector('.cr-diff-viewer-body');
-      if (nextDiff && prevDiffScroll > 0) nextDiff.scrollTop = prevDiffScroll;
+      if (!resetScroll) {
+        const nextBody = detailCol.querySelector('.cr-detail-body');
+        if (nextBody && prevScroll > 0) nextBody.scrollTop = prevScroll;
+        const nextAside = detailCol.querySelector('.cr-aside-col');
+        if (nextAside && prevAsideScroll > 0) nextAside.scrollTop = prevAsideScroll;
+        const nextTree = detailCol.querySelector('.cr-diff-tree-list');
+        if (nextTree && prevTreeScroll > 0) nextTree.scrollTop = prevTreeScroll;
+        const nextDiff = detailCol.querySelector('.cr-diff-viewer-body');
+        if (nextDiff && prevDiffScroll > 0) nextDiff.scrollTop = prevDiffScroll;
+      }
     }
-    // Sync active card highlight without disturbing list scroll position
-    stage.querySelectorAll('.cr-card').forEach(el => {
-      el.classList.toggle('active', Boolean(sel && el.dataset.crSelect === sel.id));
-    });
+    // O(1) active card highlight without scanning all 200 cards or disturbing list scroll position
+    syncActiveCardInList(stage, sel?.id || '');
+    syncPanelSig();
     if (sel && S.detailTab === 'diff') {
       const hasFiles = Array.isArray(sel.files) && sel.files.length > 0;
       if (hasFiles) {
@@ -2673,12 +2726,14 @@
     const stage = document.getElementById('mainStage');
     if (stage && !isEditingInsidePanel(stage)) {
       S.pendingRefresh = false;
-      renderPanel(stage, null, true);
+      renderPanel(stage, null, false);
     }
   }
 
   function resetAndSelectCard(nextId) {
     if (!nextId) return;
+    const sameItem = S.selectedId === nextId;
+    const hadTransient = Boolean(S.rerunOpen || S.pendingConfirm || S.menuOpenId || S.editingFindingId || S.addingFinding || S.inlineCommentDraft);
     S.selectedId = nextId;
     S.rerunOpen = false;
     S.pendingConfirm = null;
@@ -2688,9 +2743,24 @@
     S.inlineCommentDraft = null;
     S.listDrawerOpen = false;
     S.asideDrawerOpen = false;
-    document.querySelector('.cr-workspace')?.classList.remove('is-drawer-open');
-    updateDetailDOM();
-    flushPendingRefreshIfIdle();
+    const stage = document.getElementById('mainStage');
+    stage?.querySelector('.cr-workspace')?.classList.remove('is-drawer-open');
+    if (sameItem && !hadTransient && stage?.querySelector('.cr-detail-col .cr-detail-wrap')) {
+      return;
+    }
+    // Frame-0 paint-first: highlight clicked card immediately (<1ms) and coalesce rapid clicks onto 1 rAF.
+    if (stage) syncActiveCardInList(stage, nextId);
+    syncPanelSig();
+    if (S.selectDetailRaf) {
+      cancelAnimationFrame(S.selectDetailRaf);
+      S.selectDetailRaf = 0;
+    }
+    S.selectDetailRaf = requestAnimationFrame(() => {
+      S.selectDetailRaf = 0;
+      if (!isPanelActive() || S.selectedId !== nextId) return;
+      updateDetailDOM({ resetScroll: true });
+      if (S.pendingRefresh) flushPendingRefreshIfIdle();
+    });
   }
 
   function renderPanel(stage, snapArg, forceFull = false) {
@@ -2714,7 +2784,7 @@
     const concInnerHtml = `${(runCnt > 0 || remoteRunCnt > 0) ? '<span class="cr-spin-dot"></span>' : ''}${runCnt}/${maxConc}${qCnt > 0 ? ` · 排队 ${qCnt}` : ''}${remoteRunCnt > 0 ? ` · 远端 ${remoteRunCnt}` : ''}`;
 
     // Skip redundant full DOM rebuilds triggered by unrelated background task `state:changed` events.
-    const panelSig = `${S.itemsVersion}|${S.loaded ? 1 : 0}|${(!S.loaded && S.loading) ? 1 : 0}|${S.syncing ? 1 : 0}|${S.selectedId}|${S.filter}|${S.repoFilter}|${S.authorFilter}|${S.timeFilter}|${S.dateFrom}|${S.dateTo}|${S.search}|${S.hideClosed ? 1 : 0}|${S.detailTab}|${S.triggerOpen ? 1 : 0}|${S.rerunOpen ? 1 : 0}|${S.editingFindingId}|${S.addingFinding ? 1 : 0}|${runCnt}|${qCnt}|${remoteRunCnt}|${maxConc}`;
+    const panelSig = computePanelSig();
     if (!forceFull && stage.querySelector('.cr-shell') && S.lastPanelSig === panelSig) {
       const syncEl = stage.querySelector('.cr-list-sync-l');
       if (syncEl) {
@@ -2724,6 +2794,12 @@
             ? `<span class="cr-pill is-err" title="${esc(stats.lastError)}">⚠ 同步异常</span>`
             : (stats.lastPollAt ? `<span class="cr-sync-ts">同步于 ${esc(relTime(stats.lastPollAt))}</span>` : '<span class="cr-sync-ts">自动同步已就绪</span>'));
         if (syncEl.innerHTML !== nextBadge) syncEl.innerHTML = nextBadge;
+      }
+      const concEl = stage.querySelector('.cr-conc-pill');
+      if (concEl) {
+        const concActive = runCnt > 0 || qCnt > 0 || remoteRunCnt > 0;
+        concEl.classList.toggle('is-active', concActive);
+        if (concEl.innerHTML !== concInnerHtml) concEl.innerHTML = concInnerHtml;
       }
       ensureElapsedTimer();
       return;
@@ -3417,14 +3493,20 @@
       const tab = t.closest('[data-cr-tab]');
       if (tab) {
         S.detailTab = tab.dataset.crTab || 'review';
-        updateDetailDOM();
+        updateDetailDOM({ resetScroll: true });
         return;
       }
       const toggleHist = t.closest('[data-cr-toggle-hist]');
       if (toggleHist) {
         const key = toggleHist.dataset.crToggleHist || '';
-        if (key) {
-          S.histCollapsed[key] = !S.histCollapsed[key];
+        const cur = getSelectedItem();
+        if (key && cur) {
+          const allRounds = buildAllRoundsForItem(cur);
+          const hIdx = allRounds.findIndex(h => `${cur.id}:${h.round}` === key);
+          const curCollapsed = Object.prototype.hasOwnProperty.call(S.histCollapsed, key)
+            ? Boolean(S.histCollapsed[key])
+            : hIdx >= 3;
+          S.histCollapsed[key] = !curCollapsed;
           updateDetailDOM();
         }
         return;
