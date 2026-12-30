@@ -17273,25 +17273,41 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const lcInit = (tObj?.linkedContexts || []).find(x => x && x.id === lcId);
     if (!lcInit) return;
 
-    document.getElementById('lcDetailModal')?.remove();
+    const prevWrap = document.getElementById('lcDetailModal');
+    if (prevWrap) {
+      closeModalLayer(prevWrap);
+      prevWrap.remove();
+    }
     const wrap = document.createElement('div');
     wrap.id = 'lcDetailModal';
-    wrap.className = 'lc-modal-backdrop';
+    wrap.className = 'modal-layer lc-modal-layer';
+    const box = document.createElement('div');
+    box.className = 'modal-box lc-modal-box is-detail';
+    box.setAttribute('role', 'dialog');
+    box.setAttribute('aria-modal', 'true');
+    box.setAttribute('aria-label', '关联内容详情');
+    wrap.appendChild(box);
     document.body.appendChild(wrap);
 
     let alive = true;
     let fetchSeq = 0;
     const onEsc = ev => {
-      if (ev.key === 'Escape' && !$('#imageLightboxModal')?.classList.contains('open')) close();
+      if (ev.key === 'Escape' && getTopOpenModal() === wrap) {
+        ev.preventDefault();
+        close();
+      }
     };
     const close = () => {
+      if (!alive) return;
       alive = false;
       fetchSeq++;
       document.removeEventListener('keydown', onEsc);
+      closeModalLayer(wrap);
       wrap.remove();
     };
     document.addEventListener('keydown', onEsc);
-    wrap.addEventListener('click', ev => { if (ev.target === wrap) close(); });
+    bindSafeBackdropDismiss(wrap, close);
+    openModalLayer(wrap);
 
     const renderContent = (lc, previews, loading, errMsg) => {
       const prevBody = wrap.querySelector('.lc-detail-body');
@@ -17348,34 +17364,32 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           <button type="button" class="btn" id="lcDetailRetry" style="height:22px;font-size:11px;padding:0 8px;flex-shrink:0">重试</button>
         </div>` : '';
 
-      wrap.innerHTML = `
-        <div class="lc-modal-box" style="width:min(640px,94vw);max-height:82vh" role="dialog" aria-modal="true" aria-label="关联内容详情">
-          <div class="lc-modal-hd">
-            <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1">
-              <span class="lc-badge ${isYx ? 'is-yx' : 'is-dt'}">${isYx ? '云效' : '钉钉'}</span>
-              <h3 style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(titleTxt)}</h3>
-              <span class="lc-status">${isSugg ? '待确认' : '已关联'}</span>
-            </div>
-            <button type="button" class="btn" id="lcDetailClose" style="height:24px;padding:0 8px;flex-shrink:0">关闭</button>
+      box.innerHTML = `
+        <div class="modal-hd lc-modal-hd">
+          <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1">
+            <span class="lc-badge ${isYx ? 'is-yx' : 'is-dt'}">${isYx ? '云效' : '钉钉'}</span>
+            <h3 style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(titleTxt)}</h3>
+            <span class="lc-status">${isSugg ? '待确认' : '已关联'}</span>
           </div>
-          ${metaParts.length ? `<div class="lc-detail-meta">${metaParts.map(p => `<span>${esc(p)}</span>`).join('')}</div>` : ''}
-          <div class="lc-detail-body md-prose">
-            ${bodyRaw ? renderMarkdown(bodyRaw, taskId) : '<div style="color:var(--text-3)">暂无正文内容</div>'}
-            ${loading ? '<div style="font-size:12px;color:var(--text-3);margin-top:10px">正在拉取图片与完整上下文…</div>' : ''}
-            ${errHtml}
-            ${mediaHtml}
+          <button type="button" class="btn" id="lcDetailClose" style="height:24px;padding:0 8px;flex-shrink:0">关闭</button>
+        </div>
+        ${metaParts.length ? `<div class="lc-detail-meta">${metaParts.map(p => `<span>${esc(p)}</span>`).join('')}</div>` : ''}
+        <div class="lc-detail-body md-prose">
+          ${bodyRaw ? renderMarkdown(bodyRaw, taskId) : '<div style="color:var(--text-3)">暂无正文内容</div>'}
+          ${loading ? '<div style="font-size:12px;color:var(--text-3);margin-top:10px">正在拉取图片与完整上下文…</div>' : ''}
+          ${errHtml}
+          ${mediaHtml}
+        </div>
+        <div class="lc-detail-foot">
+          <div>
+            ${hasUrl ? `<button type="button" class="btn" data-open-url="${esc(lc.remoteUrl)}" style="height:26px;font-size:11.5px;padding:0 10px">打开原单 ↗</button>` : ''}
           </div>
-          <div class="lc-detail-foot">
-            <div>
-              ${hasUrl ? `<button type="button" class="btn" data-open-url="${esc(lc.remoteUrl)}" style="height:26px;font-size:11.5px;padding:0 10px">打开原单 ↗</button>` : ''}
-            </div>
-            <div style="display:flex;align-items:center;gap:6px">
-              ${isSugg
-                ? `<button type="button" class="btn" data-lc-modal-act="dismiss" style="height:26px;font-size:12px;padding:0 10px">忽略</button>
-                   <button type="button" class="btn primary" data-lc-modal-act="confirm" style="height:26px;font-size:12px;padding:0 12px">确认关联</button>`
-                : `${!isTerminal && !lc.fedToAgentAt ? `<button type="button" class="btn primary" data-lc-modal-feed="1" style="height:26px;font-size:12px;padding:0 12px">${esc(feedLbl)}</button>` : ''}
-                   <button type="button" class="btn" data-lc-modal-act="unlink" style="height:26px;font-size:12px;padding:0 10px">取消关联</button>`}
-            </div>
+          <div style="display:flex;align-items:center;gap:6px">
+            ${isSugg
+              ? `<button type="button" class="btn" data-lc-modal-act="dismiss" style="height:26px;font-size:12px;padding:0 10px">忽略</button>
+                 <button type="button" class="btn primary" data-lc-modal-act="confirm" style="height:26px;font-size:12px;padding:0 12px">确认关联</button>`
+              : `${!isTerminal && !lc.fedToAgentAt ? `<button type="button" class="btn primary" data-lc-modal-feed="1" style="height:26px;font-size:12px;padding:0 12px">${esc(feedLbl)}</button>` : ''}
+                 <button type="button" class="btn" data-lc-modal-act="unlink" style="height:26px;font-size:12px;padding:0 10px">取消关联</button>`}
           </div>
         </div>`;
 
@@ -17492,13 +17506,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
   function openLinkContextModal(taskId) {
     if (!taskId) return;
-    document.getElementById('lcLinkModal')?.remove();
+    const prevWrap = document.getElementById('lcLinkModal');
+    if (prevWrap) {
+      closeModalLayer(prevWrap);
+      prevWrap.remove();
+    }
     const wrap = document.createElement('div');
     wrap.id = 'lcLinkModal';
-    wrap.className = 'lc-modal-backdrop';
+    wrap.className = 'modal-layer lc-modal-layer';
     wrap.innerHTML = `
-      <div class="lc-modal-box" role="dialog" aria-modal="true" aria-label="关联云效或钉钉内容">
-        <div class="lc-modal-hd">
+      <div class="modal-box lc-modal-box" role="dialog" aria-modal="true" aria-label="关联云效或钉钉内容">
+        <div class="modal-hd lc-modal-hd">
           <h3>关联云效工作项 / 钉钉消息</h3>
           <button type="button" class="btn" id="lcModalClose" style="height:24px;padding:0 8px">关闭</button>
         </div>
@@ -17521,15 +17539,25 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     let lastItems = [];
     let searchTimer = 0;
     let searchSeq = 0;
-    const onEsc = ev => { if (ev.key === 'Escape') close(); };
+    let alive = true;
+    const onEsc = ev => {
+      if (ev.key === 'Escape' && getTopOpenModal() === wrap) {
+        ev.preventDefault();
+        close();
+      }
+    };
     const close = () => {
+      if (!alive) return;
+      alive = false;
       clearTimeout(searchTimer);
       searchSeq++;
       document.removeEventListener('keydown', onEsc);
+      closeModalLayer(wrap);
       wrap.remove();
     };
     document.addEventListener('keydown', onEsc);
-    wrap.addEventListener('click', ev => { if (ev.target === wrap) close(); });
+    bindSafeBackdropDismiss(wrap, close);
+    openModalLayer(wrap);
     wrap.querySelector('#lcModalClose')?.addEventListener('click', close);
     const inputEl = wrap.querySelector('#lcSearchInput');
     const bodyEl = wrap.querySelector('#lcModalBody');
@@ -17821,25 +17849,41 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
     const detail = resolveSourceBannerDetail(tObj, rawMsg, evtObj);
     const lcInit = detail.matchedLC || null;
 
-    document.getElementById('srcBannerDetailModal')?.remove();
+    const prevWrap = document.getElementById('srcBannerDetailModal');
+    if (prevWrap) {
+      closeModalLayer(prevWrap);
+      prevWrap.remove();
+    }
     const wrap = document.createElement('div');
     wrap.id = 'srcBannerDetailModal';
-    wrap.className = 'lc-modal-backdrop';
+    wrap.className = 'modal-layer lc-modal-layer';
+    const box = document.createElement('div');
+    box.className = 'modal-box lc-modal-box is-banner';
+    box.setAttribute('role', 'dialog');
+    box.setAttribute('aria-modal', 'true');
+    box.setAttribute('aria-label', '来源动态详情');
+    wrap.appendChild(box);
     document.body.appendChild(wrap);
 
     let alive = true;
     let fetchSeq = 0;
     const onEsc = ev => {
-      if (ev.key === 'Escape' && !$('#imageLightboxModal')?.classList.contains('open')) close();
+      if (ev.key === 'Escape' && getTopOpenModal() === wrap) {
+        ev.preventDefault();
+        close();
+      }
     };
     const close = () => {
+      if (!alive) return;
       alive = false;
       fetchSeq++;
       document.removeEventListener('keydown', onEsc);
+      closeModalLayer(wrap);
       wrap.remove();
     };
     document.addEventListener('keydown', onEsc);
-    wrap.addEventListener('click', ev => { if (ev.target === wrap) close(); });
+    bindSafeBackdropDismiss(wrap, close);
+    openModalLayer(wrap);
 
     // Maintain unified media list: each item { id, name, kind, mimeType, localPath, dataUrl, remoteId, remoteUrl, blobSha256, loading, error }
     const isImageMedia = (m) => {
@@ -17980,29 +18024,27 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
 
       const footActsHtml = buildFooterActionsHtml(liveTask);
 
-      wrap.innerHTML = `
-        <div class="lc-modal-box" style="width:min(680px,94vw);max-height:84vh" role="dialog" aria-modal="true" aria-label="来源动态详情">
-          <div class="lc-modal-hd">
-            <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1">
-              <span class="lc-badge ${esc(detail.badgeKind)}">${esc(detail.badgeLabel)}</span>
-              <h3 style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(detail.title)}</h3>
-            </div>
-            <button type="button" class="btn" id="sbmDetailClose" style="height:24px;padding:0 8px;flex-shrink:0">关闭</button>
+      box.innerHTML = `
+        <div class="modal-hd lc-modal-hd">
+          <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1">
+            <span class="lc-badge ${esc(detail.badgeKind)}">${esc(detail.badgeLabel)}</span>
+            <h3 style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(detail.title)}</h3>
           </div>
-          ${metaParts.length ? `<div class="lc-detail-meta">${metaParts.map(p => `<span>${esc(p)}</span>`).join('')}</div>` : ''}
-          <div class="lc-detail-body md-prose">
-            ${displayBody ? renderMarkdown(displayBody, taskId) : '<div style="color:var(--text-3)">暂无详细内容</div>'}
-            ${loading ? '<div style="font-size:12px;color:var(--text-3);margin-top:10px">正在拉取图片、文件与完整内容…</div>' : ''}
-            ${errHtml}
-            ${mediaHtml}
+          <button type="button" class="btn" id="sbmDetailClose" style="height:24px;padding:0 8px;flex-shrink:0">关闭</button>
+        </div>
+        ${metaParts.length ? `<div class="lc-detail-meta">${metaParts.map(p => `<span>${esc(p)}</span>`).join('')}</div>` : ''}
+        <div class="lc-detail-body md-prose">
+          ${displayBody ? renderMarkdown(displayBody, taskId) : '<div style="color:var(--text-3)">暂无详细内容</div>'}
+          ${loading ? '<div style="font-size:12px;color:var(--text-3);margin-top:10px">正在拉取图片、文件与完整内容…</div>' : ''}
+          ${errHtml}
+          ${mediaHtml}
+        </div>
+        <div class="lc-detail-foot">
+          <div>
+            ${remoteUrl ? `<button type="button" class="btn" data-open-url="${esc(remoteUrl)}" style="height:26px;font-size:11.5px;padding:0 10px">打开原链接 ↗</button>` : ''}
           </div>
-          <div class="lc-detail-foot">
-            <div>
-              ${remoteUrl ? `<button type="button" class="btn" data-open-url="${esc(remoteUrl)}" style="height:26px;font-size:11.5px;padding:0 10px">打开原链接 ↗</button>` : ''}
-            </div>
-            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end">
-              ${footActsHtml}
-            </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end">
+            ${footActsHtml}
           </div>
         </div>`;
 
