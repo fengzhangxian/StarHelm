@@ -12635,6 +12635,7 @@ body.is-cr-resizing, body.is-cr-resizing * {
 /* StarHelm-Unified Spaced MR Queue Cards (matches .row-item block separation) */
 .cr-list-scroll {
   flex: 1; overflow-y: auto; overflow-anchor: none; overscroll-behavior: contain;
+  will-change: scroll-position; transform: translateZ(0); contain: layout style;
   padding: 8px 9px 18px; display: flex; flex-direction: column; gap: 6px;
 }
 .cr-list-empty { padding: 36px 16px; text-align: center; font-size: calc(13px * var(--font-scale, 1)); color: var(--text-3); }
@@ -12809,9 +12810,14 @@ body.is-cr-resizing, body.is-cr-resizing * {
 .cr-detail-body {
   flex: 1; min-height: 0; overflow-y: auto; padding: 18px 22px 28px;
   display: flex; flex-direction: column; gap: 15px;
+  overscroll-behavior: contain;
+  will-change: scroll-position;
+  transform: translateZ(0);
+  contain: layout style;
 }
 .cr-detail-body.is-diff-mode {
   overflow: hidden; padding: 10px 14px 12px; gap: 0; container-type: inline-size;
+  will-change: auto; transform: none;
 }
 .cr-section-lbl { font-size: calc(13px * var(--font-scale, 1)); font-weight: 650; color: var(--text-1); }
 
@@ -12887,6 +12893,7 @@ body.is-cr-resizing, body.is-cr-resizing * {
 .cr-brief-card {
   border-radius: 12px; border: 1px solid var(--line); background: var(--surf-card);
   padding: 16px 18px 18px; display: flex; flex-direction: column; gap: 12px;
+  contain: layout style paint;
 }
 .cr-brief-hd {
   display: flex; align-items: center; gap: 8px; padding-bottom: 10px; border-bottom: 1px solid var(--line);
@@ -12927,6 +12934,59 @@ body.is-cr-resizing, body.is-cr-resizing * {
 }
 .cr-passed-banner-main { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
 .cr-passed-ico { flex-shrink: 0; }
+.cr-submitted-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  padding: 7px 10px; border-radius: 8px;
+  font-size: calc(12px * var(--font-scale, 1)); font-weight: 550;
+}
+.cr-submitted-banner.is-commented {
+  background: rgba(56, 189, 248, 0.11);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  color: #38bdf8;
+}
+.cr-submitted-banner.is-rejected {
+  background: rgba(239, 68, 68, 0.11);
+  border: 1px solid rgba(239, 68, 68, 0.28);
+  color: #f87171;
+}
+[data-mode="light"] .cr-submitted-banner.is-commented {
+  background: rgba(14, 165, 233, 0.10);
+  border-color: rgba(3, 105, 161, 0.24);
+  color: #0369a1;
+}
+[data-mode="light"] .cr-submitted-banner.is-rejected {
+  background: rgba(239, 68, 68, 0.09);
+  border-color: rgba(185, 28, 28, 0.24);
+  color: #b91c1c;
+}
+.cr-submitted-banner-main { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
+.cr-submitted-ico { flex-shrink: 0; font-weight: 700; }
+.cr-submitted-meta { font-size: calc(11px * var(--font-scale, 1)); font-weight: 500; opacity: 0.88; white-space: nowrap; }
+.cr-brief-hist-sec {
+  display: flex; flex-direction: column; gap: 10px;
+}
+.cr-brief-hist-sec-hd {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.cr-brief-hist-list {
+  display: flex; flex-direction: column; gap: 9px;
+}
+.cr-brief-hist-card {
+  padding: 12px 15px; border-radius: 10px; border: 1px solid var(--line); background: var(--surf-card);
+  display: flex; flex-direction: column; gap: 8px;
+  contain: layout style paint;
+}
+.cr-brief-hist-hd {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px;
+}
+.cr-brief-hist-body {
+  padding-top: 8px; border-top: 1px solid var(--line);
+}
+.cr-brief-hist-preview {
+  font-size: 12.2px; color: var(--text-3); line-height: 1.5;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer;
+}
+.cr-brief-hist-preview:hover { color: var(--text-2); }
 .cr-kv-host { color: var(--text-2); font-weight: 500; }
 .cr-decision-stack.is-subtle { margin-top: 2px; }
 .cr-rerun-subtle-btn {
@@ -12992,6 +13052,9 @@ body.is-cr-resizing, body.is-cr-resizing * {
   display: flex; flex-direction: column; min-height: 0; min-width: 0;
   overflow-y: auto; background: var(--surf-panel-tint);
   padding: 16px 18px 26px; gap: 16px;
+  overscroll-behavior: contain;
+  will-change: scroll-position;
+  transform: translateZ(0);
 }
 .cr-aside-sec {
   display: flex; flex-direction: column; gap: 10px;
@@ -13156,7 +13219,7 @@ body.is-cr-resizing, body.is-cr-resizing * {
   position: relative; overflow: hidden;
   padding: 14px 16px; border-radius: 10px; border: 1px solid var(--line);
   background: var(--surf-card); display: flex; flex-direction: column; gap: 9px;
-  transition: border-color .14s;
+  contain: layout style paint;
 }
 .cr-finding-card:hover { border-color: var(--line-hi); }
 .cr-finding-card.is-blocker::before {
@@ -13433,6 +13496,11 @@ body.is-cr-resizing, body.is-cr-resizing * {
 .cr-hist-card {
   padding: 13px 16px; border-radius: 10px; border: 1px solid var(--line); background: var(--surf-card);
   display: flex; flex-direction: column; gap: 8px;
+  contain: layout style paint;
+}
+.cr-hist-card.is-current {
+  border-color: var(--accent-border);
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 .cr-hist-hd { display: flex; align-items: center; gap: 8px; font-size: 12px; flex-wrap: wrap; }
 .cr-hist-sum { font-size: 12.5px; color: var(--text-2); line-height: 1.62; }
@@ -13512,6 +13580,8 @@ body.is-cr-resizing, body.is-cr-resizing * {
 .cr-hist-card,
 .cr-hist-hd,
 .cr-hist-sum,
+.cr-brief-hist-card,
+.cr-brief-hist-hd,
 .cr-summary-prose,
 .cr-risk-row,
 .cr-kv > span:last-child,
@@ -13567,11 +13637,12 @@ body.is-cr-resizing, body.is-cr-resizing * {
   }
   .cr-detail-wrap:not(.is-diff-tab) .cr-detail-body {
     overflow: visible; flex: none; padding-bottom: 16px;
+    will-change: auto; transform: none; contain: none;
   }
   .cr-detail-wrap:not(.is-diff-tab) .cr-aside-col {
     display: grid; grid-template-columns: 270px minmax(0, 1fr); align-items: start; gap: 12px 14px;
     border-top: 1px solid var(--line); overflow: visible; flex: none; padding: 14px 20px 26px;
-    background: transparent;
+    background: transparent; will-change: auto; transform: none;
   }
   .cr-detail-wrap:not(.is-diff-tab) .cr-aside-sec {
     background: var(--surf-card); border: 1px solid var(--line); border-radius: 10px;

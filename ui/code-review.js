@@ -53,11 +53,13 @@
     asideW: loadCrSplitWidth('aside'),
     treeW: loadCrSplitWidth('tree'),
     summaryEditing: {}, // id -> bool
+    editedAfterSubmit: {}, // id -> string (submittedAt|round snapshot when edited locally after publish)
     detailTab: 'brief', // brief | review | diff | history
     commentFormatOverride: {}, // id -> inline_and_summary | global_only
     mrDescExpanded: {}, // id -> bool
     histCollapsed: {}, // `${item.id}:${round}` -> bool (default expanded so issues are immediately visible)
     histBriefOpen: {}, // `${item.id}:${round}` -> bool
+    briefHistOpen: {}, // `${item.id}:${round}` -> bool (for Change Brief tab historical rounds)
     linkEditOpenId: '',
     linkSavingIds: {}, // id -> bool
     briefGeneratingIds: {}, // id -> bool
@@ -228,14 +230,27 @@
     return s;
   }
 
+  const CR_MD_CACHE = new Map();
+  const CR_MD_CACHE_MAX = 300;
+
   function renderMdSafe(raw) {
     const txt = String(raw || '').trim();
     if (!txt) return '';
+    const cached = CR_MD_CACHE.get(txt);
+    if (cached !== undefined) return cached;
     const fn = C()?.renderMarkdown;
-    if (typeof fn === 'function') {
-      try { return fn(txt); } catch (_) {}
+    if (typeof fn !== 'function') {
+      return esc(txt).replace(/\n/g, '<br>');
     }
-    return esc(txt).replace(/\n/g, '<br>');
+    let out = '';
+    try { out = fn(txt); } catch (_) { out = ''; }
+    if (!out) return esc(txt).replace(/\n/g, '<br>');
+    if (CR_MD_CACHE.size >= CR_MD_CACHE_MAX) {
+      const oldest = CR_MD_CACHE.keys().next().value;
+      if (oldest !== undefined) CR_MD_CACHE.delete(oldest);
+    }
+    CR_MD_CACHE.set(txt, out);
+    return out;
   }
 
   function ensureElapsedTimer() {
@@ -746,20 +761,36 @@
         tone: warnings.length ? 'warn' : 'primary',
       };
     } else if (action === 'NOT_PASS') {
+      const pub = getPublishSummary(item);
       S.pendingConfirm = {
         itemId: item.id,
         action: 'NOT_PASS',
-        title: '确认提交不通过 (NOT_PASS)',
-        note: `将向云效提交「不通过」并阻塞合并${includedCnt > 0 ? `，同时附带 ${includedCnt} 条已勾选意见` : ''}。`,
-        tone: 'danger',
+        title: pub.allPublished ? '确认重复提交不通过？' : '确认提交不通过 (NOT_PASS)',
+        note: pub.allPublished
+          ? `当前勾选的 ${includedCnt} 条意见均已发布到云效，确认要再次提交「不通过」吗？`
+          : `将向云效提交「不通过」并阻塞合并${includedCnt > 0 ? `，同时附带 ${includedCnt} 条已勾选意见` : ''}。`,
+        tone: pub.allPublished ? 'warn' : 'danger',
       };
     } else if (action === 'COMMENT_ONLY') {
+      const pub = getPublishSummary(item);
+      const title = item.status === 'draft_saved'
+        ? '确认正式发布草稿'
+        : (pub.allPublished
+          ? '确认重复发布意见？'
+          : (pub.isAlreadySubmitted && pub.unpublishedCnt > 0
+            ? '确认补充发布意见'
+            : (pub.isAlreadySubmitted ? '确认更新并重新发布' : '确认发布评审意见')));
+      const note = pub.allPublished
+        ? `当前${includedCnt > 0 ? `勾选的 ${includedCnt} 条意见与评审总结` : '评审总结'}均已发布到云效，确认要再次发布吗？`
+        : (pub.isAlreadySubmitted && pub.unpublishedCnt > 0
+          ? `将向云效补充发布 ${pub.unpublishedCnt} 条未发意见（已发条目自动去重）与评审总结。`
+          : `将向云效发布${includedCnt > 0 ? ` ${includedCnt} 条已勾选意见与` : ''}评审总结（不改变通过状态）。`);
       S.pendingConfirm = {
         itemId: item.id,
         action: 'COMMENT_ONLY',
-        title: item.status === 'draft_saved' ? '确认正式发布草稿' : '确认发布评审意见',
-        note: `将向云效发布${includedCnt > 0 ? ` ${includedCnt} 条已勾选意见与` : ''}评审总结（不改变通过状态）。`,
-        tone: 'primary',
+        title,
+        note,
+        tone: pub.allPublished ? 'warn' : 'primary',
       };
     } else if (action === 'dismiss') {
       S.pendingConfirm = {
@@ -840,6 +871,7 @@
       if (Array.isArray(res?.items)) commitItemsFromMutation(res.items);
       applyStats(res?.stats);
       delete S.summaryEditing[item.id];
+      delete S.editedAfterSubmit[item.id];
       const msg = asDraft
         ? '已保存草稿评论到云效'
         : (opinion === 'PASS' ? '已提交云效评审通过（PASS）' : (opinion === 'NOT_PASS' ? '已提交云效不通过（NOT_PASS）' : '已发布评审意见到云效'));
@@ -1310,12 +1342,122 @@
     return `<span class="remote-host-badge is-owner is-online${compactCls}" title="${esc(opts.title || `评审主机：${lbl}`)}"><i class="rhb-dot" aria-hidden="true"></i><span class="rhb-name">${esc(lbl)}</span></span>`;
   }
 
+  function getPublishSummary(item) {
+    const findings = Array.isArray(item?.findings) ? item.findings : [];
+    const included = findings.filter(f => f.included !== false);
+    const includedCnt = included.length;
+    const publishedIncludedCnt = included.filter(f => Boolean(f.published)).length;
+    const publishedCnt = findings.filter(f => Boolean(f.published)).length;
+    const unpublishedCnt = Math.max(0, includedCnt - publishedIncludedCnt);
+    const blockerCnt = included.filter(f => f.severity === 'blocker').length;
+    const isCommented = item?.status === 'commented';
+    const isRejected = item?.status === 'rejected';
+    const isAlreadySubmitted = isCommented || isRejected;
+    const submitEpoch = `${item?.reviewRound || 0}|${item?.submittedAt || ''}`;
+    const editedAfter = Boolean(item?.id && S.editedAfterSubmit[item.id] === submitEpoch);
+    const hasLocalEdits = Boolean(item?.id && (S.summaryEditing[item.id] || editedAfter));
+    const allPublished = isAlreadySubmitted && unpublishedCnt === 0 && !hasLocalEdits;
+    return {
+      findings,
+      includedCnt,
+      publishedCnt,
+      unpublishedCnt,
+      blockerCnt,
+      isCommented,
+      isRejected,
+      isAlreadySubmitted,
+      hasLocalEdits,
+      allPublished,
+    };
+  }
+
+  function renderSubmittedBannerMetaText(item, pubSummary) {
+    return [
+      pubSummary.publishedCnt > 0 ? `${pubSummary.publishedCnt} 条已发` : '已发总结',
+      pubSummary.unpublishedCnt > 0 ? `${pubSummary.unpublishedCnt} 条未发` : '',
+      item.submittedAt ? relTime(item.submittedAt) : '',
+    ].filter(Boolean).join(' · ');
+  }
+
+  function buildAllRoundsForItem(item) {
+    if (!item) return [];
+    const pastRaw = Array.isArray(item.history) ? item.history : [];
+    const past = pastRaw.map(h => ({ ...h, isCurrent: false }));
+    const isWorking = item.status === 'queued' || item.status === 'reviewing';
+    const curFindings = Array.isArray(item.findings) ? item.findings : [];
+    const hasCurrent = !isWorking && item.status !== 'failed' && (
+      Number(item.reviewRound || 0) > 0
+      || Boolean(
+        item.verdict
+        || item.summary
+        || item.changeBrief
+        || curFindings.length
+        || item.status === 'passed'
+        || item.status === 'commented'
+        || item.status === 'rejected'
+        || item.status === 'draft_saved'
+        || item.submittedOpinion
+      )
+    );
+    const inferSubmittedAs = () => {
+      if (item.submittedOpinion) return item.submittedOpinion;
+      if (item.status === 'passed') return 'PASS';
+      if (item.status === 'rejected') return 'NOT_PASS';
+      if (item.status === 'commented') return 'COMMENT_ONLY';
+      if (item.status === 'draft_saved') return 'DRAFT';
+      return '';
+    };
+    const inferVerdict = () => {
+      if (item.verdict) return item.verdict;
+      if (item.status === 'passed') return 'pass';
+      return curFindings.length ? 'has_issues' : 'pass';
+    };
+    const reversedPast = [...past].reverse();
+    if (!hasCurrent) return reversedPast;
+    const itemRound = Number(item.reviewRound || 0);
+    const dupIdx = itemRound > 0 ? reversedPast.findIndex(h => Number(h.round) === itemRound) : -1;
+    if (dupIdx >= 0) {
+      const existing = reversedPast[dupIdx];
+      reversedPast[dupIdx] = {
+        ...existing,
+        commitSha: item.headCommitSha || existing.commitSha || '',
+        verdict: item.verdict || existing.verdict || inferVerdict(),
+        submittedAs: inferSubmittedAs() || existing.submittedAs || '',
+        engine: item.engine || existing.engine || '',
+        reviewedAt: item.lastReviewedAt || item.submittedAt || existing.reviewedAt || item.updatedAt || '',
+        summary: item.summary || existing.summary || '',
+        changeBrief: item.changeBrief || existing.changeBrief || '',
+        findings: curFindings.length ? curFindings : (Array.isArray(existing.findings) ? existing.findings : []),
+        isCurrent: true,
+      };
+      if (dupIdx > 0) {
+        const [curEntry] = reversedPast.splice(dupIdx, 1);
+        reversedPast.unshift(curEntry);
+      }
+      return reversedPast;
+    }
+    const maxPastRound = past.reduce((m, h) => Math.max(m, Number(h.round || 0)), 0);
+    const curRoundNum = Math.max(itemRound, maxPastRound + 1, 1);
+    const curEntry = {
+      round: curRoundNum,
+      commitSha: item.headCommitSha || '',
+      verdict: inferVerdict(),
+      submittedAs: inferSubmittedAs(),
+      engine: item.engine || '',
+      reviewedAt: item.lastReviewedAt || item.submittedAt || item.updatedAt || '',
+      summary: item.summary || '',
+      changeBrief: item.changeBrief || '',
+      findings: curFindings,
+      isCurrent: true,
+    };
+    return [curEntry, ...reversedPast];
+  }
+
   function renderDecisionButtonsHTML(item) {
     const core = C();
     const cfgCR = core?.ui?.snap?.settings?.codeReview || {};
-    const findings = Array.isArray(item.findings) ? item.findings : [];
-    const includedCnt = findings.filter(f => f.included !== false).length;
-    const blockerCnt = findings.filter(f => f.included !== false && f.severity === 'blocker').length;
+    const pub = getPublishSummary(item);
+    const { includedCnt, unpublishedCnt, blockerCnt, isRejected, isAlreadySubmitted, allPublished } = pub;
     const isWorking = item.status === 'queued' || item.status === 'reviewing';
     const canSubmit = !isWorking && item.status !== 'closed' && item.status !== 'passed';
     if (isWorking) {
@@ -1360,6 +1502,28 @@
           <button type="button" class="btn" data-cr-submit="PASS"${S.submitting ? ' disabled' : ''}>手动通过</button>
         </div>`;
     }
+    if (allPublished) {
+      return `
+        <div class="cr-decision-row">
+          <button type="button" class="btn" data-cr-submit="PASS"${S.submitting ? ' disabled' : ''}>直接通过</button>
+          <button type="button" class="btn" data-cr-toggle-rerun="1">重评</button>
+        </div>
+        <button type="button" class="btn cr-rerun-subtle-btn" data-cr-submit="${isRejected ? 'NOT_PASS' : 'COMMENT_ONLY'}"${S.submitting ? ' disabled' : ''} title="当前意见已发布到云效，点击后需二次确认以防重复发布">${S.submitting ? '提交中…' : (isRejected ? '重新提交不通过' : '重新发布意见')}</button>`;
+    }
+    if (isAlreadySubmitted) {
+      const action = preferNotPass ? 'NOT_PASS' : 'COMMENT_ONLY';
+      const label = S.submitting
+        ? '提交中…'
+        : (unpublishedCnt > 0
+          ? (preferNotPass ? `补充提交不通过 (${unpublishedCnt})` : `补充发布 (${unpublishedCnt} 条未发)`)
+          : '更新并重新发布');
+      return `
+        <button type="button" class="btn primary cr-btn-block" data-cr-submit="${action}"${S.submitting ? ' disabled' : ''}>${label}</button>
+        <div class="cr-decision-row">
+          <button type="button" class="btn" data-cr-submit="PASS"${S.submitting ? ' disabled' : ''}>直接通过</button>
+          <button type="button" class="btn" data-cr-toggle-rerun="1">重评</button>
+        </div>`;
+    }
     if (!hasIssues) {
       return `
         <button type="button" class="btn primary cr-btn-block" data-cr-submit="PASS"${S.submitting ? ' disabled' : ''}>${S.submitting ? '提交中…' : '通过 (PASS)'}</button>
@@ -1376,13 +1540,17 @@
       </div>`;
   }
 
-  function linkifyBriefFileRefs(html, item) {
-    if (!html) return html;
+  const CR_GENERIC_STEMS = new Set(['index', 'main', 'init', 'test', 'spec', 'util', 'utils', 'types', 'style', 'styles', 'config', 'model', 'models', 'service', 'readme', 'application', 'package']);
+
+  function getItemFileRefIndex(item) {
     const itemFiles = Array.isArray(item?.files) ? item.files : [];
+    const sig = `${item?.reviewRound || 0}|${item?.headCommitSha || ''}|${itemFiles.length}|${itemFiles[0]?.path || ''}|${itemFiles[itemFiles.length - 1]?.path || ''}`;
+    if (item && item._crFileRefIdx && item._crFileRefIdx.sig === sig) {
+      return item._crFileRefIdx;
+    }
     const byFull = new Map();
     const byBase = new Map();
     const byStem = new Map();
-    const genericStems = new Set(['index', 'main', 'init', 'test', 'spec', 'util', 'utils', 'types', 'style', 'styles', 'config', 'model', 'models', 'service', 'readme', 'application', 'package']);
     const normList = [];
     for (const f of itemFiles) {
       const p = String(f?.path || '').trim();
@@ -1397,19 +1565,41 @@
         const dot = base.lastIndexOf('.');
         if (dot > 0) {
           const stem = base.slice(0, dot);
-          if (stem.length >= 4 && !genericStems.has(stem)) {
+          if (stem.length >= 4 && !CR_GENERIC_STEMS.has(stem)) {
             if (!byStem.has(stem)) {
               byStem.set(stem, p);
             } else if (byStem.get(stem) !== p) {
-              // Ambiguous stem across multiple changed files -> mark null so we never jump to the wrong file.
               byStem.set(stem, null);
             }
           }
         }
       }
     }
+    const idx = { sig, count: itemFiles.length, byFull, byBase, byStem, normList };
+    if (item) item._crFileRefIdx = idx;
+    return idx;
+  }
+
+  const CR_LINKED_MD_CACHE = new Map();
+  const CR_LINKED_MD_CACHE_MAX = 300;
+
+  function linkifyBriefFileRefs(html, item) {
+    if (!html) return html;
+    const idx = getItemFileRefIndex(item);
+    const { count, byFull, byBase, byStem, normList } = idx;
+    const cacheKey = `${idx.sig}\0${html}`;
+    const cached = CR_LINKED_MD_CACHE.get(cacheKey);
+    if (cached !== undefined) return cached;
+    const cacheAndReturn = res => {
+      if (CR_LINKED_MD_CACHE.size >= CR_LINKED_MD_CACHE_MAX) {
+        const oldest = CR_LINKED_MD_CACHE.keys().next().value;
+        if (oldest !== undefined) CR_LINKED_MD_CACHE.delete(oldest);
+      }
+      CR_LINKED_MD_CACHE.set(cacheKey, res);
+      return res;
+    };
     const matchChangedFile = (rawRef, allowStem = false) => {
-      if (!itemFiles.length) return null;
+      if (!count) return null;
       let clean = String(rawRef || '').trim().replace(/^['"`]|['"`]$/g, '');
       let line = 0;
       const lnM = clean.match(/:(\d+)(?:-\d+)?$/);
@@ -1475,7 +1665,7 @@
       return full;
     });
 
-    if (!itemFiles.length) return out;
+    if (!count) return cacheAndReturn(out);
 
     // 2. Also linkify any plain <code>filename</code> or <code>ClassName.member</code> references that uniquely match an MR changed file.
     out = out.replace(/<code(?:\s+class="([^"]*)")?>([^<]+)<\/code>/g, (full, cls, rawTxt) => {
@@ -1488,7 +1678,7 @@
       const tip = `点击查看 ${hit.path}${hit.line > 0 ? ':' + hit.line : ''} 的变更 Diff`;
       return `<button type="button" class="cr-brief-file-link" data-cr-jump-file="${esc(hit.path)}"${lineAttr} title="${esc(tip)}"><code>${rawTxt}</code></button>`;
     });
-    return out;
+    return cacheAndReturn(out);
   }
 
   function renderLinkedTaskCardHTML(item) {
@@ -1575,6 +1765,7 @@
     const linkedHtml = renderLinkedTaskCardHTML(item);
     const briefRaw = String(item.changeBrief || '').trim();
     const isGenBrief = Boolean(S.briefGeneratingIds[item.id]);
+    const shortSha = item.headCommitSha ? String(item.headCommitSha).slice(0, 7) : '';
     let bodyHtml = '';
     if ((isWorking || isGenBrief) && !briefRaw) {
       bodyHtml = `
@@ -1591,7 +1782,8 @@
         <div class="cr-brief-card">
           <div class="cr-brief-hd">
             <span class="cr-section-lbl">改动解读</span>
-            ${item.reviewRound > 0 ? `<span class="cr-pill is-muted">第 ${item.reviewRound} 轮</span>` : ''}
+            ${item.reviewRound > 0 ? `<span class="cr-pill is-accent">第 ${item.reviewRound} 轮 · 当前</span>` : ''}
+            ${shortSha ? `<span class="cr-mono-chip">${esc(shortSha)}</span>` : ''}
             ${isGenBrief ? `<span class="cr-pill is-accent"><span class="cr-spin-dot"></span>更新中</span>` : ''}
             <div class="cr-brief-acts">
               <button type="button" class="cr-link-btn" data-cr-copy-brief="${esc(item.id)}">复制</button>
@@ -1612,7 +1804,50 @@
           </div>
         </div>`;
     }
-    return `${linkedHtml}${bodyHtml}${mrDescHtml || ''}`;
+
+    const curRoundNum = Number(item.reviewRound || 0);
+    const pastBriefs = (Array.isArray(item.history) ? [...item.history].reverse() : [])
+      .filter(h => String(h?.changeBrief || '').trim() && !(curRoundNum > 0 && Number(h.round) === curRoundNum && briefRaw));
+    let histBriefsHtml = '';
+    if (pastBriefs.length) {
+      const submitLabels = { PASS: '通过', NOT_PASS: '不通过', COMMENT_ONLY: '仅评论', DRAFT: '草稿' };
+      const isBriefRoundOpen = (h, idx) => {
+        const k = `${item.id}:${h.round}`;
+        return Object.prototype.hasOwnProperty.call(S.briefHistOpen, k) ? Boolean(S.briefHistOpen[k]) : idx === 0;
+      };
+      const allOpen = pastBriefs.every((h, idx) => isBriefRoundOpen(h, idx));
+      histBriefsHtml = `
+        <div class="cr-brief-hist-sec">
+          <div class="cr-brief-hist-sec-hd">
+            <span class="cr-section-lbl">历史轮次改动解读 (${pastBriefs.length})</span>
+            <button type="button" class="cr-link-btn" data-cr-toggle-all-brief-hist="${esc(item.id)}">${allOpen ? '全部收起' : '全部展开'}</button>
+          </div>
+          <div class="cr-brief-hist-list">
+            ${pastBriefs.map((h, idx) => {
+              const hKey = `${item.id}:${h.round}`;
+              const open = isBriefRoundOpen(h, idx);
+              const hFindingsCnt = Array.isArray(h.findings) ? h.findings.length : 0;
+              const previewTxt = stripMdPreview(h.summary || h.changeBrief || '');
+              return `
+                <div class="cr-brief-hist-card${open ? ' is-open' : ''}">
+                  <div class="cr-brief-hist-hd">
+                    <strong>第 ${h.round} 轮</strong>
+                    ${h.commitSha ? `<span class="cr-mono-chip">${esc(String(h.commitSha).slice(0, 7))}</span>` : ''}
+                    <span class="cr-pill ${h.verdict === 'pass' ? 'is-ok' : 'is-warn'}">${hFindingsCnt > 0 ? `${hFindingsCnt} 处问题` : (h.verdict === 'pass' ? '通过' : '0 处问题')}</span>
+                    ${h.submittedAs ? `<span class="cr-pill is-muted">${esc(submitLabels[h.submittedAs] || h.submittedAs)}</span>` : ''}
+                    <span class="cr-muted" style="margin-left:auto">${esc(relTime(h.reviewedAt))}</span>
+                    <button type="button" class="cr-link-btn" data-cr-copy-hist-brief="${esc(String(h.round))}">复制</button>
+                    <button type="button" class="cr-link-btn" data-cr-toggle-brief-hist="${esc(hKey)}">${open ? '收起 ▴' : '展开 ▾'}</button>
+                  </div>
+                  ${open
+                    ? `<div class="cr-brief-body cr-brief-hist-body cr-md-body">${linkifyBriefFileRefs(renderMdSafe(h.changeBrief), item)}</div>`
+                    : (previewTxt ? `<div class="cr-brief-hist-preview" data-cr-toggle-brief-hist="${esc(hKey)}">${esc(previewTxt)}</div>` : '')}
+                </div>`;
+            }).join('')}
+          </div>
+        </div>`;
+    }
+    return `${linkedHtml}${bodyHtml}${histBriefsHtml}${mrDescHtml || ''}`;
   }
 
   function renderDetailHTML(item) {
@@ -1707,13 +1942,14 @@
         ${mrDescOpen ? `<div class="cr-mr-desc-body cr-md-body">${renderMdSafe(mrDescRaw)}</div>` : ''}
       </div>` : '';
 
+    const allRounds = buildAllRoundsForItem(item);
     let tabBodyHtml = '';
     if (S.detailTab === 'brief') {
       tabBodyHtml = renderChangeBriefHTML(item, isWorking, mrDescHtml);
     } else if (S.detailTab === 'diff') {
       tabBodyHtml = renderDiffWorkbenchHTML(item, isWorking);
     } else if (S.detailTab === 'history') {
-      const hist = Array.isArray(item.history) ? [...item.history].reverse() : [];
+      const hist = allRounds;
       const submitLabels = {
         PASS: '通过',
         NOT_PASS: '不通过',
@@ -1760,9 +1996,10 @@
                   }).join('')}
                 </div>` : '';
               return `
-              <div class="cr-hist-card${hFindings.length && !isCollapsed ? ' is-expanded' : ''}">
+              <div class="cr-hist-card${h.isCurrent ? ' is-current' : ''}${hFindings.length && !isCollapsed ? ' is-expanded' : ''}">
                 <div class="cr-hist-hd">
                   <strong>第 ${h.round} 轮</strong>
+                  ${h.isCurrent ? '<span class="cr-pill is-accent">当前轮</span>' : ''}
                   ${h.commitSha ? `<span class="cr-mono-chip">${esc(String(h.commitSha).slice(0, 7))}</span>` : ''}
                   ${hFindings.length
                     ? `<button type="button" class="cr-pill cr-hist-toggle-pill ${h.verdict === 'pass' ? 'is-ok' : 'is-warn'}" data-cr-toggle-hist="${esc(hKey)}" title="${isCollapsed ? '点击展开该轮问题明细' : '点击收起该轮问题明细'}">
@@ -1784,7 +2021,7 @@
               </div>`;
             }).join('')}
           </div>`
-        : '<div class="cr-empty-sub">当前为第 1 轮评审，尚无历史轮次</div>';
+        : '<div class="cr-empty-sub">暂无评审轮次记录</div>';
     } else {
       const ordered = getOrderedFindings(item);
 
@@ -1945,6 +2182,16 @@
       S.detailTab === 'diff' ? 'is-diff-tab' : '',
     ].filter(Boolean).join(' ');
 
+    const pubSummary = getPublishSummary(item);
+    const submittedBannerHtml = pubSummary.isAlreadySubmitted && !isWorking ? `
+      <div class="cr-submitted-banner ${pubSummary.isRejected ? 'is-rejected' : 'is-commented'}">
+        <span class="cr-submitted-banner-main">
+          <span class="cr-submitted-ico" aria-hidden="true">${pubSummary.isRejected ? '✕' : '✓'}</span>
+          <span>${pubSummary.isRejected ? '已提交不通过' : '已发布意见到云效'}</span>
+        </span>
+        <span class="cr-submitted-meta">${esc(renderSubmittedBannerMetaText(item, pubSummary))}</span>
+      </div>` : '';
+
     const asidePrimaryHtml = isPassed ? `
       <div class="cr-aside-sec cr-aside-card is-passed">
         <div class="cr-passed-banner">
@@ -1974,6 +2221,7 @@
             ${moreMenuHtml}
           </div>
         </div>
+        ${submittedBannerHtml}
         <div class="cr-decision-stack">${decisionButtonsHtml}</div>
         ${confirmBarHtml}
         ${rerunBarHtml}
@@ -2008,7 +2256,7 @@
               <button type="button" class="${S.detailTab === 'brief' ? 'active' : ''}" data-cr-tab="brief">改动解读</button>
               <button type="button" class="${S.detailTab === 'review' ? 'active' : ''}" data-cr-tab="review">评审意见${findings.length ? ` (${findings.length})` : ''}</button>
               <button type="button" class="${S.detailTab === 'diff' ? 'active' : ''}" data-cr-tab="diff">变更 Diff${item.changedFiles ? ` (${item.changedFiles})` : ''}</button>
-              <button type="button" class="${S.detailTab === 'history' ? 'active' : ''}" data-cr-tab="history">历史轮次${(item.history || []).length ? ` (${item.history.length})` : ''}</button>
+              <button type="button" class="${S.detailTab === 'history' ? 'active' : ''}" data-cr-tab="history">历史轮次${allRounds.length ? ` (${allRounds.length})` : ''}</button>
             </div>
           </div>
           <div class="cr-detail-body${S.detailTab === 'diff' ? ' is-diff-mode' : ''}">${tabBodyHtml}</div>
@@ -2189,7 +2437,11 @@
     const secLbl = detailCol.querySelector('.cr-findings-sec-hd .cr-section-lbl');
     if (secLbl) secLbl.textContent = `问题明细${findings.length ? ` (${includedCnt}/${findings.length})` : ''}`;
     if (S.detailTab === 'diff') updateDiffTreeDOM();
-    // Refresh only the decision buttons in the right aside (O(1), zero diff rebuild)
+    // Refresh only the decision buttons & submitted meta in the right aside (O(1), zero diff rebuild)
+    const subMeta = detailCol.querySelector('.cr-submitted-meta');
+    if (subMeta) {
+      subMeta.textContent = renderSubmittedBannerMetaText(cur, getPublishSummary(cur));
+    }
     const decStack = detailCol.querySelector('.cr-decision-stack');
     if (decStack) {
       decStack.innerHTML = renderDecisionButtonsHTML(cur);
@@ -2316,7 +2568,7 @@
     const concInnerHtml = `${(runCnt > 0 || remoteRunCnt > 0) ? '<span class="cr-spin-dot"></span>' : ''}${runCnt}/${maxConc}${qCnt > 0 ? ` · 排队 ${qCnt}` : ''}${remoteRunCnt > 0 ? ` · 远端 ${remoteRunCnt}` : ''}`;
 
     // Skip redundant full DOM rebuilds triggered by unrelated background task `state:changed` events.
-    const panelSig = `${S.itemsVersion}|${S.loaded ? 1 : 0}|${(!S.loaded && S.loading) ? 1 : 0}|${S.syncing ? 1 : 0}|${S.selectedId}|${S.filter}|${S.repoFilter}|${S.search}|${S.hideClosed ? 1 : 0}|${S.activeTab}|${S.triggerOpen ? 1 : 0}|${S.rerunOpen ? 1 : 0}|${S.editingFindingId}|${S.addingFinding ? 1 : 0}|${runCnt}|${qCnt}|${remoteRunCnt}|${maxConc}`;
+    const panelSig = `${S.itemsVersion}|${S.loaded ? 1 : 0}|${(!S.loaded && S.loading) ? 1 : 0}|${S.syncing ? 1 : 0}|${S.selectedId}|${S.filter}|${S.repoFilter}|${S.search}|${S.hideClosed ? 1 : 0}|${S.detailTab}|${S.triggerOpen ? 1 : 0}|${S.rerunOpen ? 1 : 0}|${S.editingFindingId}|${S.addingFinding ? 1 : 0}|${runCnt}|${qCnt}|${remoteRunCnt}|${maxConc}`;
     if (!forceFull && stage.querySelector('.cr-shell') && S.lastPanelSig === panelSig) {
       const syncEl = stage.querySelector('.cr-list-sync-l');
       if (syncEl) {
@@ -2334,6 +2586,12 @@
     // Protect active typing / Chinese IME composition / open editors from background snapshot re-renders!
     if (!forceFull && stage.querySelector('.cr-shell') && isEditingInsidePanel(stage)) {
       S.pendingRefresh = true;
+      if (S.listScrollingUntil && Date.now() < S.listScrollingUntil && !S.listScrollFlushTimer) {
+        S.listScrollFlushTimer = setTimeout(() => {
+          S.listScrollFlushTimer = null;
+          if (S.pendingRefresh) flushPendingRefreshIfIdle();
+        }, Math.max(80, S.listScrollingUntil - Date.now() + 40));
+      }
       const concEl = stage.querySelector('.cr-conc-pill');
       if (concEl) {
         concEl.classList.toggle('is-active', runCnt > 0 || qCnt > 0 || remoteRunCnt > 0);
@@ -2976,6 +3234,51 @@
         }
         return;
       }
+      const toggleBriefHist = t.closest('[data-cr-toggle-brief-hist]');
+      if (toggleBriefHist) {
+        const key = toggleBriefHist.dataset.crToggleBriefHist || '';
+        const cur = getSelectedItem();
+        if (key && cur) {
+          const curRoundNum = Number(cur.reviewRound || 0);
+          const briefRaw = String(cur.changeBrief || '').trim();
+          const pastBriefs = (Array.isArray(cur.history) ? [...cur.history].reverse() : [])
+            .filter(h => String(h?.changeBrief || '').trim() && !(curRoundNum > 0 && Number(h.round) === curRoundNum && briefRaw));
+          const idx = pastBriefs.findIndex(h => `${cur.id}:${h.round}` === key);
+          const curOpen = Object.prototype.hasOwnProperty.call(S.briefHistOpen, key) ? Boolean(S.briefHistOpen[key]) : idx === 0;
+          S.briefHistOpen[key] = !curOpen;
+          updateDetailDOM();
+        }
+        return;
+      }
+      const toggleAllBriefHist = t.closest('[data-cr-toggle-all-brief-hist]');
+      if (toggleAllBriefHist) {
+        const cur = getSelectedItem();
+        if (cur) {
+          const curRoundNum = Number(cur.reviewRound || 0);
+          const briefRaw = String(cur.changeBrief || '').trim();
+          const pastBriefs = (Array.isArray(cur.history) ? [...cur.history].reverse() : [])
+            .filter(h => String(h?.changeBrief || '').trim() && !(curRoundNum > 0 && Number(h.round) === curRoundNum && briefRaw));
+          const allOpen = pastBriefs.every((h, idx) => {
+            const k = `${cur.id}:${h.round}`;
+            return Object.prototype.hasOwnProperty.call(S.briefHistOpen, k) ? Boolean(S.briefHistOpen[k]) : idx === 0;
+          });
+          pastBriefs.forEach(h => { S.briefHistOpen[`${cur.id}:${h.round}`] = !allOpen; });
+          updateDetailDOM();
+        }
+        return;
+      }
+      const copyHistBrief = t.closest('[data-cr-copy-hist-brief]');
+      if (copyHistBrief) {
+        const core = C();
+        const cur = getSelectedItem();
+        const roundNum = Number(copyHistBrief.dataset.crCopyHistBrief || 0);
+        const rec = (cur?.history || []).find(h => Number(h.round) === roundNum);
+        if (rec?.changeBrief) {
+          const ok = await core?.copyTextSafe?.(rec.changeBrief);
+          if (ok) core?.toast?.(`已复制第 ${roundNum} 轮改动解读`);
+        }
+        return;
+      }
       const openLinkedTaskBtn = t.closest('[data-cr-open-linked-task]');
       if (openLinkedTaskBtn) {
         const taskId = openLinkedTaskBtn.dataset.crOpenLinkedTask || '';
@@ -3137,6 +3440,7 @@
         updateDetailDOM();
         try {
           const res = await core.callBackend('rerunCodeReview', { id: rid, extraInstruction: '' });
+          delete S.editedAfterSubmit[rid];
           if (Array.isArray(res?.items)) commitItemsFromMutation(res.items);
           applyStats(res?.stats);
           core?.toast?.('已加入重评队列，完成后将自动生成改动解读');
@@ -3181,7 +3485,7 @@
         if (cur && sep > 0) {
           const roundNum = Number(raw.slice(0, sep));
           const fIdx = Number(raw.slice(sep + 1));
-          const hRec = (cur.history || []).find(h => Number(h.round) === roundNum);
+          const hRec = buildAllRoundsForItem(cur).find(h => Number(h.round) === roundNum);
           const f = hRec?.findings?.[fIdx];
           if (f?.filePath) {
             const targetFile = resolveDiffFileForItem(cur, f.filePath) || f.filePath;
@@ -3480,6 +3784,7 @@
         updateDetailDOM();
         try {
           const res = await C().callBackend('rerunCodeReview', { id, extraInstruction: hint.trim() });
+          delete S.editedAfterSubmit[id];
           if (Array.isArray(res?.items)) commitItemsFromMutation(res.items);
           applyStats(res?.stats);
           C()?.toast?.('已重新加入评审队列');
@@ -3630,6 +3935,9 @@
         const cur = getSelectedItem();
         if (cur && cur.id === t.dataset.crSummary) {
           cur.summary = t.value;
+          if (cur.status === 'commented' || cur.status === 'rejected') {
+            S.editedAfterSubmit[cur.id] = `${cur.reviewRound || 0}|${cur.submittedAt || ''}`;
+          }
           scheduleDraftSave(cur);
         }
         return;
@@ -3718,21 +4026,28 @@
         setTimeout(() => flushPendingRefreshIfIdle(), 0);
       }
     };
-    const markListScrolling = () => {
+    const markPanelScrolling = () => {
       S.listScrollingUntil = Date.now() + 420;
+      if (!S.pendingRefresh) return;
       clearTimeout(S.listScrollFlushTimer);
       S.listScrollFlushTimer = setTimeout(() => {
         S.listScrollFlushTimer = null;
         if (S.pendingRefresh) flushPendingRefreshIfIdle();
       }, 450);
     };
+    const isCrScrollTarget = el => Boolean(
+      el?.classList?.contains?.('cr-list-scroll')
+      || el?.classList?.contains?.('cr-detail-body')
+      || el?.classList?.contains?.('cr-aside-col')
+      || el?.classList?.contains?.('cr-diff-viewer-body')
+    );
     document.addEventListener('scroll', e => {
       if (!isPanelActive()) return;
-      if (e.target?.classList?.contains?.('cr-list-scroll')) markListScrolling();
+      if (isCrScrollTarget(e.target)) markPanelScrolling();
     }, { capture: true, passive: true });
     document.addEventListener('wheel', e => {
       if (!isPanelActive()) return;
-      if (e.target?.closest?.('.cr-list-scroll')) markListScrolling();
+      if (e.target?.closest?.('.cr-list-scroll, .cr-detail-body, .cr-aside-col, .cr-diff-viewer-body')) markPanelScrolling();
     }, { passive: true });
     document.addEventListener('pointerdown', e => {
       if (!isPanelActive() || e.button !== 0) return;
