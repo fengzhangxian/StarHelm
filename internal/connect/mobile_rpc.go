@@ -238,6 +238,8 @@ var desktopPeerExtraActions = map[string]bool{
 	"peer.getTaskScreen":           true,
 	"peer.runReleaseAutoRegression":  true,
 	"peer.createReleaseDeployTask":   true,
+	"peer.resumeReleaseDeploy":       true,
+	"peer.createReleaseRollback":     true,
 	"peer.getChatSession":            true,
 	"peer.sendChatMessage":           true,
 	"peer.stopChatTurn":              true,
@@ -577,7 +579,7 @@ func (m *Manager) dispatchMobileAction(ctx context.Context, devicePubKey, action
 		"peer.sendQueuedMessageNow", "peer.removeQueuedMessage", "peer.updateQueuedMessage",
 		"peer.reorderQueuedMessages", "peer.attachBytes", "peer.removeAttachment",
 		"peer.updateTaskRunConfig", "peer.appendSubtasks", "peer.removeSubtask",
-		"peer.runReleaseAutoRegression", "peer.createReleaseDeployTask", "peer.syncDesktopSession",
+		"peer.runReleaseAutoRegression", "peer.createReleaseDeployTask", "peer.resumeReleaseDeploy", "peer.createReleaseRollback", "peer.syncDesktopSession",
 		"peer.syncSourceUpdate", "peer.resetTaskToInbox", "peer.shelveTask":
 		desktopAct := strings.TrimPrefix(action, "peer.")
 		return m.forwardDesktopRPC(ctx, desktopAct, m.rewritePayloadTaskIDBySyncKey(ctx, raw), true)
@@ -2225,6 +2227,7 @@ func (m *Manager) rewritePayloadTaskIDBySyncKey(ctx context.Context, raw json.Ra
 	rewriteSingle("fromVerifyTaskId", "fromVerifyTaskSyncKey")
 	rewriteSingle("subtaskId", "subtaskSyncKey")
 	rewriteStringSlice("taskIds", "taskSyncKeys")
+	rewriteStringSlice("mergedTaskIds", "mergedTaskSyncKeys")
 	rewriteStringSlice("subtaskIds", "subtaskSyncKeys")
 	rewriteStringSlice("markSourceReleasedIds", "markSourceReleasedSyncKeys")
 	rewriteStringSlice("addTaskIds", "addTaskSyncKeys")

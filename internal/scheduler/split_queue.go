@@ -998,6 +998,7 @@ func summarizeSplitJob(j domain.SplitJob) domain.SplitJobSummary {
 	}
 	sum := domain.SplitJobSummary{
 		TaskID:                     j.TaskID,
+		TaskSyncKey:                j.TaskSyncKey,
 		OwnerHostID:                j.OwnerHostID,
 		TaskTitle:                  j.TaskTitle,
 		Source:                     j.Source,
@@ -1121,6 +1122,31 @@ func (s *Scheduler) ListSplitJobSummaries() []domain.SplitJobSummary {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.summariesLocked()
+}
+
+// MirrorRemoteSplitJob immediately reflects a policy-forwarded remote split job in the local
+// in-memory queue (without overwriting any locally running job) and emits split:changed.
+func (s *Scheduler) MirrorRemoteSplitJob(job domain.SplitJob) {
+	if s == nil || s.splitQueue == nil || strings.TrimSpace(job.TaskID) == "" {
+		return
+	}
+	m := s.splitQueue
+	m.mu.Lock()
+	cur := m.jobs[job.TaskID]
+	if cur != nil && cur.job.DeletedAt == nil && (cur.cancel != nil || (!s.isOwnedByOtherHost(cur.job.OwnerHostID) && isSplitJobRunningStatus(cur.job.Status))) {
+		m.mu.Unlock()
+		return
+	}
+	clone := cloneSplitJob(job)
+	sanitizeSplitJobLocalPaths(&clone)
+	m.jobs[job.TaskID] = &splitJobEntry{job: clone}
+	summaries := m.summariesLocked()
+	m.mu.Unlock()
+	s.emit("split:changed", map[string]any{
+		"taskId": job.TaskID,
+		"jobs":   summaries,
+		"reason": "remote_mirror",
+	})
 }
 
 func (s *Scheduler) ListSplitJobs() []domain.SplitJob {

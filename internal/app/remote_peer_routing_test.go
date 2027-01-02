@@ -3296,3 +3296,520 @@ func TestResolveRemoteDispatchTargetHonorsExecPolicy(t *testing.T) {
 		t.Fatalf("expected auto mode to stay local, got hid=%q isRemote=%v err=%v", hid, isRemote, rErr)
 	}
 }
+
+func TestRunAutomationNowFollowsSyncExecPolicy(t *testing.T) {
+	ctx := context.Background()
+	stHome, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer stHome.Close()
+
+	homeID := "host-home-2"
+	companyID := "host-company-1"
+	laptopID := "host-laptop-3"
+	connTrue := true
+	connFalse := false
+
+	rules := []domain.AutomationRule{
+		{
+			ID:        "auto_unbound",
+			SyncKey:   "sk_auto_unbound",
+			Name:      "定时同步跟踪表",
+			Enabled:   true,
+			StationID: domain.StationOrca,
+			Prompt:    "同步跟踪表",
+		},
+		{
+			ID:          "auto_pinned_self",
+			SyncKey:     "sk_auto_pinned_self",
+			Name:        "本机绑定规则",
+			Enabled:     true,
+			StationID:   domain.StationOrca,
+			Prompt:      "仅本机",
+			RunOnHostID: homeID,
+		},
+		{
+			ID:          "auto_pinned_company",
+			SyncKey:     "sk_auto_pinned_company",
+			Name:        "公司绑定规则",
+			Enabled:     true,
+			StationID:   domain.StationOrca,
+			Prompt:      "仅公司",
+			RunOnHostID: companyID,
+		},
+	}
+	for _, r := range rules {
+		if err := stHome.SaveAutomation(ctx, r); err != nil {
+			t.Fatalf("SaveAutomation %s: %v", r.ID, err)
+		}
+	}
+
+	sched := scheduler.New(stHome, probe.New(), sources.NewSyncer(stHome), agents.NewRegistry(), nil, func(string, any) {})
+	svc := NewService(stHome, sched, nil, nil, true)
+	mgr := connect.NewManager(connect.Options{Store: stHome, RPCFn: svc.Call, SnapFn: sched.Snapshot})
+	defer mgr.Close()
+	svc.SetConnectManager(mgr)
+
+	curStatus := &domain.SyncStatus{
+		Enabled:          true,
+		HostID:           homeID,
+		HostName:         "DESKTOP-HOME",
+		ExecMode:         domain.SyncExecModeOrdered,
+		ExecHostOrder:    []string{companyID, homeID, laptopID},
+		ActiveExecHostID: companyID,
+		MemberAliases: map[string]string{
+			companyID: "公司主机",
+			homeID:    "家里主机",
+			laptopID:  "笔记本",
+		},
+		Peers: []domain.SyncPeerProfile{
+			{HostID: companyID, HostName: "DESKTOP-COMPANY", Role: domain.SyncRoleDesktopAdmin, Online: true, ConnectEnabled: &connTrue},
+			{HostID: laptopID, HostName: "LAPTOP", Role: domain.SyncRoleDesktopAdmin, Online: true, ConnectEnabled: &connTrue},
+		},
+	}
+	coordHome := &stubAppSyncCoord{
+		enabled:      true,
+		selfHostID:   homeID,
+		selfHostName: "DESKTOP-HOME",
+		spaceID:      "space_auto_policy_test",
+		status:       curStatus,
+	}
+	mgr.SetSyncCoordinator(coordHome)
+	svc.syncStatusFn = func(context.Context) *domain.SyncStatus { return curStatus }
+
+	type remoteCall struct {
+		target  string
+		action  string
+		payload map[string]any
+	}
+	var calls []remoteCall
+	var mockErr error
+	svc.callRemoteOwnerActionFn = func(_ context.Context, targetHostID, action string, payload map[string]any, _ time.Duration) (connectproto.MobileRPCResponse, error) {
+		calls = append(calls, remoteCall{target: targetHostID, action: action, payload: payload})
+		if mockErr != nil {
+			return connectproto.MobileRPCResponse{}, mockErr
+		}
+		return connectproto.MobileRPCResponse{
+			OK: true,
+			Data: map[string]any{
+				"id":           "arun_remote_1",
+				"automationId": payload["id"],
+				"hostId":       targetHostID,
+				"status":       "running",
+			},
+		}, nil
+	}
+
+	// 1. Unbound rule under ordered policy [company, home(self), laptop] routes manual run to #1 company host!
+	res, handled, err := svc.tryForwardRunAutomationNow(ctx, "auto_unbound", "manual", "")
+	if err != nil || !handled {
+		t.Fatalf("expected unbound rule to forward to #1 company host, handled=%v err=%v", handled, err)
+	}
+	if len(calls) != 1 || calls[0].target != companyID || calls[0].action != "peer.runAutomationNow" || calls[0].payload["syncKey"] != "sk_auto_unbound" {
+		t.Fatalf("unexpected remote call: %+v", calls)
+	}
+	if mp, ok := res.(map[string]any); !ok || mp["hostId"] != companyID {
+		t.Fatalf("unexpected remote response: %+v", res)
+	}
+
+	// 2. Incoming peer RPC MUST NOT re-forward (prevents ping-pong loop).
+	calls = nil
+	if _, handled, err := svc.tryForwardRunAutomationNow(connect.WithIncomingPeerRPC(ctx), "auto_unbound", "manual", ""); handled || err != nil || len(calls) != 0 {
+		t.Fatalf("incoming peer RPC should stay local, handled=%v err=%v calls=%+v", handled, err, calls)
+	}
+
+	// 3. Explicitly pinned to self stays local even when ordered policy prefers company host.
+	calls = nil
+	if _, handled, err := svc.tryForwardRunAutomationNow(ctx, "auto_pinned_self", "manual", ""); handled || err != nil || len(calls) != 0 {
+		t.Fatalf("self-pinned rule should stay local, handled=%v err=%v calls=%+v", handled, err, calls)
+	}
+
+	// 4. Policy-routed mid-flight PeerUnreachableError falls back cleanly to local execution.
+	calls = nil
+	mockErr = &connect.PeerUnreachableError{HostID: companyID, Reason: "offline"}
+	if _, handled, err := svc.tryForwardRunAutomationNow(ctx, "auto_unbound", "manual", ""); handled || err != nil || len(calls) != 1 {
+		t.Fatalf("policy-routed unreachable should fall back to local, handled=%v err=%v calls=%+v", handled, err, calls)
+	}
+
+	// 5. Explicitly pinned remote rule with PeerUnreachableError returns crisp error (no silent local fallback).
+	calls = nil
+	if _, handled, err := svc.tryForwardRunAutomationNow(ctx, "auto_pinned_company", "manual", ""); !handled || err == nil || !strings.Contains(err.Error(), "DESKTOP-COMPANY") {
+		t.Fatalf("pinned unreachable rule should return crisp error, handled=%v err=%v", handled, err)
+	}
+
+	// 6. Policy-routed real application error from remote host is propagated (not masked by local fallback).
+	calls = nil
+	mockErr = errors.New("规则正在执行中，已跳过")
+	if _, handled, err := svc.tryForwardRunAutomationNow(ctx, "auto_unbound", "manual", ""); !handled || err == nil || !strings.Contains(err.Error(), "已跳过") {
+		t.Fatalf("real remote error should propagate, handled=%v err=%v", handled, err)
+	}
+	mockErr = nil
+
+	// 7. When #1 company has connect disabled, ordered [company, home(self), laptop] falls over to #2 self (local).
+	calls = nil
+	curStatus.Peers[0].ConnectEnabled = &connFalse
+	if _, handled, err := svc.tryForwardRunAutomationNow(ctx, "auto_unbound", "manual", ""); handled || err != nil || len(calls) != 0 {
+		t.Fatalf("expected failover to #2 self when #1 connect disabled, handled=%v err=%v calls=%+v", handled, err, calls)
+	}
+
+	// 8. When order is [company(offline), laptop(online), home(self)], failover routes to #2 laptop!
+	calls = nil
+	curStatus.Peers[0].Online = false
+	curStatus.Peers[0].ConnectEnabled = &connTrue
+	curStatus.ExecHostOrder = []string{companyID, laptopID, homeID}
+	curStatus.ActiveExecHostID = laptopID
+	if _, handled, err := svc.tryForwardRunAutomationNow(ctx, "auto_unbound", "manual", ""); err != nil || !handled || len(calls) != 1 || calls[0].target != laptopID {
+		t.Fatalf("expected failover to #2 laptop, handled=%v err=%v calls=%+v", handled, err, calls)
+	}
+
+	// 9. Auto mode stays local for unbound rules.
+	calls = nil
+	curStatus.ExecMode = domain.SyncExecModeAuto
+	curStatus.Peers[0].Online = true
+	if _, handled, err := svc.tryForwardRunAutomationNow(ctx, "auto_unbound", "manual", ""); handled || err != nil || len(calls) != 0 {
+		t.Fatalf("expected auto mode to stay local, handled=%v err=%v calls=%+v", handled, err, calls)
+	}
+}
+
+func TestAllManualScenariosFollowSyncExecPolicy(t *testing.T) {
+	ctx := context.Background()
+	stHome, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer stHome.Close()
+
+	homeID := "host-home-2"
+	companyID := "host-company-1"
+	connTrue := true
+
+	// Seed an unowned inbox task, a local-workspace task, a deploy task, a code review item, and a local CLI chat session.
+	_ = stHome.SaveTask(ctx, domain.Task{
+		ID:      "tsk_unowned",
+		SyncKey: "sk_unowned",
+		Source:  domain.SourceLocal,
+		Title:   "未归属需求",
+		Status:  domain.StatusInbox,
+	})
+	_ = stHome.SaveTask(ctx, domain.Task{
+		ID:            "tsk_local_ws",
+		SyncKey:       "sk_local_ws",
+		Source:        domain.SourceLocal,
+		Title:         "本机已有工作区任务",
+		Status:        domain.StatusReview,
+		WorkspacePath: `D:\local\repo`,
+	})
+	_ = stHome.SaveTask(ctx, domain.Task{
+		ID:      "tsk_deploy_1",
+		SyncKey: "sk_deploy_1",
+		Source:  domain.SourceLocal,
+		Title:   "发版任务",
+		Status:  domain.StatusFailed,
+	})
+	_ = stHome.SaveTask(ctx, domain.Task{
+		ID:          "tsk_deploy_self",
+		SyncKey:     "sk_deploy_self",
+		Source:      domain.SourceLocal,
+		Title:       "本机发版任务",
+		Status:      domain.StatusFailed,
+		OwnerHostID: homeID,
+	})
+	_ = stHome.UpsertCodeReview(ctx, domain.CodeReviewItem{
+		ID:       "cr_local_1",
+		RepoID:   "repo-1",
+		RepoName: "bffoona",
+		LocalID:  "473",
+		Status:   domain.CRStatusQueued,
+	})
+
+	sched := scheduler.New(stHome, probe.New(), sources.NewSyncer(stHome), agents.NewRegistry(), nil, func(string, any) {})
+	svc := NewService(stHome, sched, nil, nil, true)
+	mgr := connect.NewManager(connect.Options{Store: stHome, RPCFn: svc.Call, SnapFn: sched.Snapshot})
+	defer mgr.Close()
+	svc.SetConnectManager(mgr)
+
+	localCliSess, err := sched.CreateChatSessionWithOptions(ctx, scheduler.CreateChatSessionOptions{Title: "已有本机会话"})
+	if err != nil {
+		t.Fatalf("CreateChatSession: %v", err)
+	}
+	localCliSess.NativeSessionID = "native-cli-uuid-1"
+	_ = stHome.SaveChatSession(ctx, localCliSess)
+
+	curStatus := &domain.SyncStatus{
+		Enabled:          true,
+		HostID:           homeID,
+		HostName:         "DESKTOP-HOME",
+		ExecMode:         domain.SyncExecModeOrdered,
+		ExecHostOrder:    []string{companyID, homeID},
+		ActiveExecHostID: companyID,
+		MemberAliases: map[string]string{
+			companyID: "公司主机",
+			homeID:    "家里主机",
+		},
+		Peers: []domain.SyncPeerProfile{
+			{HostID: companyID, HostName: "DESKTOP-COMPANY", Role: domain.SyncRoleDesktopAdmin, Online: true, ConnectEnabled: &connTrue},
+		},
+	}
+	coordHome := &stubAppSyncCoord{
+		enabled:      true,
+		selfHostID:   homeID,
+		selfHostName: "DESKTOP-HOME",
+		spaceID:      "space_all_policy_test",
+		status:       curStatus,
+	}
+	mgr.SetSyncCoordinator(coordHome)
+	svc.syncStatusFn = func(context.Context) *domain.SyncStatus { return curStatus }
+
+	type remoteCall struct {
+		target  string
+		action  string
+		payload map[string]any
+	}
+	var calls []remoteCall
+	var mockErr error
+	svc.callRemoteOwnerActionFn = func(_ context.Context, targetHostID, action string, payload map[string]any, _ time.Duration) (connectproto.MobileRPCResponse, error) {
+		calls = append(calls, remoteCall{target: targetHostID, action: action, payload: payload})
+		if mockErr != nil {
+			return connectproto.MobileRPCResponse{}, mockErr
+		}
+		switch action {
+		case "mobile.triggerCodeReview", "mobile.rerunCodeReview", "mobile.generateCodeReviewBrief":
+			return connectproto.MobileRPCResponse{
+				OK: true,
+				Data: map[string]any{
+					"item": map[string]any{
+						"id":       "cr_remote_473",
+						"repoId":   "repo-1",
+						"repoName": "bffoona",
+						"localId":  "473",
+						"status":   string(domain.CRStatusQueued),
+					},
+				},
+			}, nil
+		case "peer.createReleaseDeployTask", "peer.resumeReleaseDeploy", "peer.createReleaseRollback":
+			return connectproto.MobileRPCResponse{
+				OK: true,
+				Data: map[string]any{
+					"task": map[string]any{
+						"id":          "tsk_remote_rel",
+						"syncKey":     "sk_remote_rel",
+						"title":       "远端发版单",
+						"ownerHostId": targetHostID,
+					},
+				},
+			}, nil
+		case "peer.sendChatMessage":
+			return connectproto.MobileRPCResponse{
+				OK: true,
+				Data: map[string]any{
+					"session": map[string]any{
+						"id":           payload["sessionId"],
+						"activeHostId": targetHostID,
+						"running":      true,
+					},
+					"running": true,
+				},
+			}, nil
+		case "mobile.startSplitJob", "mobile.retrySplitJob":
+			return connectproto.MobileRPCResponse{
+				OK: true,
+				Data: map[string]any{
+					"job": map[string]any{
+						"taskId":      "tsk_remote_id",
+						"taskSyncKey": payload["syncKey"],
+						"status":      string(domain.SplitJobQueued),
+						"ownerHostId": targetHostID,
+					},
+				},
+			}, nil
+		case "mobile.batchStartSplitJobs":
+			return connectproto.MobileRPCResponse{
+				OK: true,
+				Data: map[string]any{
+					"started": []map[string]any{{
+						"taskId":      "tsk_remote_batch_1",
+						"taskSyncKey": "sk_unowned",
+						"status":      string(domain.SplitJobQueued),
+						"ownerHostId": targetHostID,
+					}},
+					"skipped": []string{},
+					"errors":  map[string]string{},
+				},
+			}, nil
+		case "mobile.splitTaskProposal":
+			return connectproto.MobileRPCResponse{
+				OK:   true,
+				Data: map[string]any{"rationale": "remote-split-ok"},
+			}, nil
+		case "peer.runCrossReview":
+			return connectproto.MobileRPCResponse{
+				OK:   true,
+				Data: map[string]any{"findings": []any{}, "engine": "remote-ai"},
+			}, nil
+		default:
+			return connectproto.MobileRPCResponse{OK: true, Data: map[string]any{}}, nil
+		}
+	}
+
+	// 1. Code Review: triggerCodeReview, rerunCodeReview, generateCodeReviewBrief all route to #1 company host!
+	for _, tc := range []struct {
+		rpc        string
+		raw        string
+		wantAction string
+	}{
+		{"triggerCodeReview", `{"input":"bffoona #473"}`, "mobile.triggerCodeReview"},
+		{"rerunCodeReview", `{"id":"cr_local_1","extraInstruction":"focus on nil"}`, "mobile.rerunCodeReview"},
+		{"generateCodeReviewBrief", `{"id":"cr_local_1"}`, "mobile.generateCodeReviewBrief"},
+	} {
+		calls = nil
+		res, err := svc.Call(ctx, tc.rpc, json.RawMessage(tc.raw))
+		if err != nil {
+			t.Fatalf("%s failed: %v", tc.rpc, err)
+		}
+		if len(calls) != 1 || calls[0].target != companyID || calls[0].action != tc.wantAction || calls[0].payload["lean"] != true {
+			t.Fatalf("%s unexpected remote call: %+v", tc.rpc, calls)
+		}
+		if mp, ok := res.(map[string]any); !ok || mp["remoteHostId"] != companyID {
+			t.Fatalf("%s expected remoteHostId=%s, got %+v", tc.rpc, companyID, res)
+		}
+	}
+	// Verify mirroring remote CodeReviewItem preserved local ID cr_local_1 without creating a duplicate row!
+	allCRs, _ := stHome.ListCodeReviews(ctx, 20)
+	if len(allCRs) != 1 || allCRs[0].ID != "cr_local_1" {
+		t.Fatalf("expected 1 deduplicated CodeReviewItem cr_local_1, got %d (%+v)", len(allCRs), allCRs)
+	}
+
+	// 2. Release Center: createReleaseDeployTask (empty targetHostId), resumeReleaseDeploy, createReleaseRollback route to #1 company host!
+	for _, tc := range []struct {
+		rpc        string
+		raw        string
+		wantAction string
+	}{
+		{"createReleaseDeployTask", `{"version":"1.5.0","serviceName":"bffoona","taskIds":["tsk_unowned"]}`, "peer.createReleaseDeployTask"},
+		{"resumeReleaseDeploy", `{"deployTaskId":"tsk_deploy_1"}`, "peer.resumeReleaseDeploy"},
+		{"createReleaseRollback", `{"deployTaskId":"tsk_deploy_1","reason":"test"}`, "peer.createReleaseRollback"},
+	} {
+		calls = nil
+		res, err := svc.Call(ctx, tc.rpc, json.RawMessage(tc.raw))
+		if err != nil {
+			t.Fatalf("%s failed: %v", tc.rpc, err)
+		}
+		if len(calls) != 1 || calls[0].target != companyID || calls[0].action != tc.wantAction {
+			t.Fatalf("%s unexpected remote call: %+v", tc.rpc, calls)
+		}
+		if mp, ok := res.(map[string]any); !ok || mp["remoteHostId"] != companyID {
+			t.Fatalf("%s expected remoteHostId=%s, got %+v", tc.rpc, companyID, res)
+		}
+	}
+	// Verify newly created remote release/rollback task is immediately mirrored in local SQLite for frame-0 openDispatchModal!
+	if mirroredRel, _ := stHome.GetTaskMeta(ctx, "tsk_remote_rel"); mirroredRel == nil || mirroredRel.OwnerHostID != companyID {
+		t.Fatalf("expected remote release/rollback task tsk_remote_rel mirrored locally with owner=%s, got %+v", companyID, mirroredRel)
+	}
+	// Self-owned deploy task must stay local on resume/rollback (never hijacked by remote policy host)!
+	calls = nil
+	_, _ = svc.Call(ctx, "resumeReleaseDeploy", json.RawMessage(`{"deployTaskId":"tsk_deploy_self"}`))
+	_, _ = svc.Call(ctx, "createReleaseRollback", json.RawMessage(`{"deployTaskId":"tsk_deploy_self"}`))
+	if len(calls) != 0 {
+		t.Fatalf("self-owned deploy task must stay local on resume/rollback, calls=%+v", calls)
+	}
+
+	// 3. AI Chat: brand-new unbound chat routes to #1 company host; existing local CLI session stays local; unreachable falls back cleanly!
+	calls = nil
+	res, routed, err := svc.routeRemoteSendChatMessage(ctx, domain.SendChatMessageRequest{
+		Content: "帮我查一下日志",
+	})
+	if err != nil || !routed || len(calls) != 1 || calls[0].target != companyID || calls[0].action != "peer.sendChatMessage" {
+		t.Fatalf("new chat should route via policy to company host, routed=%v err=%v calls=%+v res=%+v", routed, err, calls, res)
+	}
+	calls = nil
+	if _, routed, err := svc.routeRemoteSendChatMessage(ctx, domain.SendChatMessageRequest{
+		SessionID: localCliSess.ID,
+		Content:   "继续上一轮",
+	}); err != nil || routed || len(calls) != 0 {
+		t.Fatalf("existing local CLI chat session must stay local, routed=%v err=%v calls=%+v", routed, err, calls)
+	}
+	calls = nil
+	mockErr = &connect.PeerUnreachableError{HostID: companyID, Reason: "offline"}
+	if _, routed, err := svc.routeRemoteSendChatMessage(ctx, domain.SendChatMessageRequest{
+		Content: "远端掉线兜底本地",
+	}); err != nil || routed || len(calls) != 1 {
+		t.Fatalf("policy-routed unreachable chat must fall back cleanly to local, routed=%v err=%v calls=%+v", routed, err, calls)
+	}
+	mockErr = nil
+
+	// 4. AI Split: startSplitJob, batchStartSplitJobs, prepareTaskSplit, retrySplitJob all route to #1 company host & mirror job locally!
+	calls = nil
+	splitRes, err := svc.Call(ctx, "startSplitJob", json.RawMessage(`{"taskId":"tsk_unowned","repoPath":"D:\\local\\repo"}`))
+	if err != nil {
+		t.Fatalf("startSplitJob failed: %v", err)
+	}
+	if len(calls) != 1 || calls[0].target != companyID || calls[0].action != "mobile.startSplitJob" || calls[0].payload["syncKey"] != "sk_unowned" {
+		t.Fatalf("startSplitJob unexpected call: %+v", calls)
+	}
+	if _, hasRawRepo := calls[0].payload["repoPath"]; hasRawRepo {
+		t.Fatalf("startSplitJob must strip local repoPath before remote forward, payload=%+v", calls[0].payload)
+	}
+	if mp, ok := splitRes.(map[string]any); !ok || mp["remoteHostId"] != companyID {
+		t.Fatalf("startSplitJob expected remoteHostId=%s, got %+v", companyID, splitRes)
+	}
+	if mirrored, found := sched.GetSplitJob("tsk_unowned"); !found || mirrored.OwnerHostID != companyID {
+		t.Fatalf("expected remote split job mirrored locally under tsk_unowned, found=%v job=%+v", found, mirrored)
+	}
+
+	calls = nil
+	batchRes, err := svc.Call(ctx, "batchStartSplitJobs", json.RawMessage(`{"taskIds":["tsk_unowned"]}`))
+	if err != nil {
+		t.Fatalf("batchStartSplitJobs failed: %v", err)
+	}
+	if len(calls) != 1 || calls[0].target != companyID || calls[0].action != "mobile.batchStartSplitJobs" {
+		t.Fatalf("batchStartSplitJobs unexpected call: %+v", calls)
+	}
+	if mp, ok := batchRes.(map[string]any); ok {
+		if started, ok := mp["started"].([]domain.SplitJobSummary); !ok || len(started) != 1 || started[0].TaskID != "tsk_unowned" {
+			t.Fatalf("batchStartSplitJobs must remap remote taskId back to local tsk_unowned, got %+v", mp["started"])
+		}
+	}
+
+	calls = nil
+	if _, err := svc.Call(ctx, "splitTaskProposal", json.RawMessage(`{"taskId":"tsk_unowned"}`)); err != nil {
+		t.Fatalf("splitTaskProposal failed: %v", err)
+	}
+	if len(calls) != 1 || calls[0].target != companyID || calls[0].action != "mobile.splitTaskProposal" {
+		t.Fatalf("splitTaskProposal unexpected call: %+v", calls)
+	}
+
+	calls = nil
+	if _, err := svc.Call(ctx, "retrySplitJob", json.RawMessage(`{"taskId":"tsk_unowned"}`)); err != nil {
+		t.Fatalf("retrySplitJob failed: %v", err)
+	}
+	if len(calls) != 1 || calls[0].target != companyID || calls[0].action != "mobile.startSplitJob" {
+		t.Fatalf("retrySplitJob with local job should forward options via mobile.startSplitJob, got %+v", calls)
+	}
+
+	// 5. Cross-Review: unowned task routes to #1 company host; task with local WorkspacePath stays local!
+	calls = nil
+	crRes, err := svc.Call(ctx, "runCrossReview", json.RawMessage(`{"taskId":"tsk_unowned","useAi":true}`))
+	if err != nil {
+		t.Fatalf("runCrossReview unowned failed: %v", err)
+	}
+	if len(calls) != 1 || calls[0].target != companyID || calls[0].action != "peer.runCrossReview" {
+		t.Fatalf("runCrossReview unowned unexpected call: %+v", calls)
+	}
+	if mp, ok := crRes.(map[string]any); !ok || mp["remoteHostId"] != companyID {
+		t.Fatalf("runCrossReview expected remoteHostId=%s, got %+v", companyID, crRes)
+	}
+
+	calls = nil
+	_, _ = svc.Call(ctx, "runCrossReview", json.RawMessage(`{"taskId":"tsk_local_ws","useAi":false}`))
+	if len(calls) != 0 {
+		t.Fatalf("runCrossReview on task with local WorkspacePath must stay local, calls=%+v", calls)
+	}
+
+	// 6. Verify new peer release RPCs are strictly desktop_peer-only.
+	for _, act := range []string{"peer.resumeReleaseDeploy", "peer.createReleaseRollback"} {
+		if connect.IsMobileActionAllowed(act) || !connect.IsPeerActionAllowed(connect.PeerRoleDesktopPeer, act) {
+			t.Fatalf("%s must be desktop_peer-only", act)
+		}
+	}
+}

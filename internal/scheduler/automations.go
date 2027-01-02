@@ -1276,61 +1276,81 @@ func (s *Scheduler) onTaskTerminalForAutomation(ctx context.Context, taskID, fin
 			if !strings.EqualFold(strings.TrimSpace(rule.Trigger.EventKind), eventName) {
 				continue
 			}
+			ruleSyncKey := store.ComputeAutomationSyncKey(rule)
+			wbKey := fmt.Sprintf("auto_event:%s:%s:%s", ruleSyncKey, taskKey, eventName)
+			remoteTarget := ""
+			pinnedRemote := false
 			if coord != nil && s.isTargetedToOtherHost(rule.RunOnHostID) {
+				remoteTarget = strings.TrimSpace(rule.RunOnHostID)
+				pinnedRemote = true
+			} else if coord != nil && strings.TrimSpace(rule.RunOnHostID) == "" {
+				if polHost, deferExec := shouldDeferAutoExecution(bgCtx, coord, "auto_ev:"+ruleSyncKey+":"+taskKey+":"+eventName); deferExec && strings.TrimSpace(polHost) != "" {
+					remoteTarget = strings.TrimSpace(polHost)
+				}
+			}
+			if remoteTarget != "" {
 				s.mu.Lock()
 				remoteFn := s.remoteAutomationTriggerFn
 				s.mu.Unlock()
 				if remoteFn == nil {
-					continue
-				}
-				ruleSyncKey := store.ComputeAutomationSyncKey(rule)
-				wbKey := fmt.Sprintf("auto_event:%s:%s:%s", ruleSyncKey, taskKey, eventName)
-				if has, _ := s.store.HasWritebackKey(bgCtx, wbKey); has {
-					continue
-				}
-				releaseEv, won := s.acquireShortSyncLease(bgCtx, "auto_ev:"+ruleSyncKey+":"+taskKey+":"+eventName, 30*time.Second)
-				if !won {
-					continue
-				}
-				if has, _ := s.store.HasWritebackKey(bgCtx, wbKey); has {
+					if pinnedRemote {
+						continue
+					}
+				} else {
+					if has, _ := s.store.HasWritebackKey(bgCtx, wbKey); has {
+						continue
+					}
+					releaseEv, won := s.acquireShortSyncLease(bgCtx, "auto_ev:"+ruleSyncKey+":"+taskKey+":"+eventName, 30*time.Second)
+					if !won {
+						continue
+					}
+					if has, _ := s.store.HasWritebackKey(bgCtx, wbKey); has {
+						releaseEv()
+						continue
+					}
+					evCtx := fmt.Sprintf("事件：%s\n关联任务：%s (%s)\n结果摘要：%s\n错误信息：%s", eventName, taskTitle, taskID, summary, errMsg)
+					if rErr := remoteFn(bgCtx, remoteTarget, rule.ID, ruleSyncKey, "event:"+eventName+"\n"+evCtx); rErr == nil {
+						_ = s.store.RecordWritebackSuccess(bgCtx, wbKey, taskID, domain.SourceLocal, rule.ID, eventName)
+						releaseEv()
+						continue
+					} else if pinnedRemote {
+						if !isBenignAutomationSkipErr(rErr) {
+							now := time.Now().UTC()
+							failedRun := domain.AutomationRun{
+								ID:             "arun_" + uuid.NewString()[:8],
+								AutomationID:   rule.ID,
+								AutomationName: rule.Name,
+								HostID:         s.syncSelfHostID(),
+								TriggerReason:  "event:" + eventName,
+								Status:         "failed",
+								StartedAt:      now,
+								FinishedAt:     &now,
+								DurationSec:    0,
+								Error:          "目标主机离线或触发失败: " + rErr.Error(),
+							}
+							_ = s.store.SaveAutomationRun(bgCtx, failedRun)
+							if freshRule, fErr := s.store.GetAutomation(bgCtx, rule.ID); fErr == nil && freshRule != nil {
+								freshRule.LastRunAt = &now
+								freshRule.LastStatus = "failed"
+								_ = s.store.SaveAutomation(bgCtx, *freshRule)
+								s.pruneAutomationRunsForRule(bgCtx, *freshRule)
+							}
+							s.emit("automation:changed", nil)
+							s.notifyWithSound(bgCtx, "星舵 · 跨主机自动化触发失败", fmt.Sprintf("规则「%s」触发失败：%s", rule.Name, rErr.Error()), "attention")
+						}
+						releaseEv()
+						continue
+					} else if isBenignAutomationSkipErr(rErr) {
+						releaseEv()
+						continue
+					}
+					// Policy-selected remote host failed/unreachable: release lease and fall back cleanly to local execution.
 					releaseEv()
-					continue
 				}
-				evCtx := fmt.Sprintf("事件：%s\n关联任务：%s (%s)\n结果摘要：%s\n错误信息：%s", eventName, taskTitle, taskID, summary, errMsg)
-				if rErr := remoteFn(bgCtx, strings.TrimSpace(rule.RunOnHostID), rule.ID, ruleSyncKey, "event:"+eventName+"\n"+evCtx); rErr == nil {
-					_ = s.store.RecordWritebackSuccess(bgCtx, wbKey, taskID, domain.SourceLocal, rule.ID, eventName)
-				} else if !isBenignAutomationSkipErr(rErr) {
-					now := time.Now().UTC()
-					failedRun := domain.AutomationRun{
-						ID:             "arun_" + uuid.NewString()[:8],
-						AutomationID:   rule.ID,
-						AutomationName: rule.Name,
-						HostID:         s.syncSelfHostID(),
-						TriggerReason:  "event:" + eventName,
-						Status:         "failed",
-						StartedAt:      now,
-						FinishedAt:     &now,
-						DurationSec:    0,
-						Error:          "目标主机离线或触发失败: " + rErr.Error(),
-					}
-					_ = s.store.SaveAutomationRun(bgCtx, failedRun)
-					if freshRule, fErr := s.store.GetAutomation(bgCtx, rule.ID); fErr == nil && freshRule != nil {
-						freshRule.LastRunAt = &now
-						freshRule.LastStatus = "failed"
-						_ = s.store.SaveAutomation(bgCtx, *freshRule)
-						s.pruneAutomationRunsForRule(bgCtx, *freshRule)
-					}
-					s.emit("automation:changed", nil)
-					s.notifyWithSound(bgCtx, "星舵 · 跨主机自动化触发失败", fmt.Sprintf("规则「%s」触发失败：%s", rule.Name, rErr.Error()), "attention")
-				}
-				releaseEv()
-				continue
 			}
 			if rule.SkipIfRunning && s.isAutomationCurrentlyRunning(bgCtx, rule) {
 				continue
 			}
-			ruleSyncKey := store.ComputeAutomationSyncKey(rule)
-			wbKey := fmt.Sprintf("auto_event:%s:%s:%s", ruleSyncKey, taskKey, eventName)
 			if has, _ := s.store.HasWritebackKey(bgCtx, wbKey); has {
 				continue
 			}

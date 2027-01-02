@@ -182,7 +182,7 @@ func run(args []string) error {
 		StationsFn: sched.StationProbesSnapshot,
 		EmitFn:     emitAll,
 		NotifyFn: func(title, body string) {
-			ctrl.Notify(title, body, false)
+			sched.NotifyWithSound(context.Background(), title, body, "attention")
 			if connMgr != nil {
 				go connMgr.NotifyCodeReviewAlert(context.Background(), title, body)
 			}

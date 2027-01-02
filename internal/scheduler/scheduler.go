@@ -130,6 +130,7 @@ type Scheduler struct {
 	screenBlobUploadInFlight map[string]bool
 	screenBlobUploadPending  map[string]bool
 	screenBlobLastPeriodic   map[string]time.Time
+	soundAuditMu             sync.Mutex
 
 	mu                  sync.Mutex
 	sessions            map[string]agents.SessionHandle // taskID -> active session
@@ -979,7 +980,13 @@ func (s *Scheduler) SyncSources(ctx context.Context) []domain.SourceStatus {
 	s.refreshTrayBadge(ctx)
 	s.emit("state:changed", nil)
 	if wasInit && len(newlyAdded) > 0 {
-		played := s.playSoundForEvent(ctx, "incoming")
+		played := false
+		if hasFreshIncomingTask(newlyAdded, time.Now()) {
+			played = s.playSoundForEvent(ctx, "incoming")
+		} else {
+			// Quiet historical catch-up (>2h old) so re-syncing old items never triggers phantom incoming sound.
+			played = true
+		}
 		s.emit("tasks:incoming", domain.IncomingTasksPayload{
 			Tasks:       newlyAdded,
 			TimeoutSec:  cfg.IncomingToastSec,
@@ -1189,7 +1196,13 @@ func (s *Scheduler) SyncSourceByID(ctx context.Context, adapterID string) {
 		s.emit("state:changed", nil)
 	}
 	if wasInit && len(newlyAdded) > 0 {
-		played := s.playSoundForEvent(ctx, "incoming")
+		played := false
+		if hasFreshIncomingTask(newlyAdded, time.Now()) {
+			played = s.playSoundForEvent(ctx, "incoming")
+		} else {
+			// Quiet historical catch-up (>2h old) so re-syncing old items never triggers phantom incoming sound.
+			played = true
+		}
 		s.emit("tasks:incoming", domain.IncomingTasksPayload{
 			Tasks:       newlyAdded,
 			TimeoutSec:  cfg.IncomingToastSec,
@@ -3952,7 +3965,9 @@ func (s *Scheduler) closeTaskWithStatus(ctx context.Context, taskID, note string
 		}
 	}
 	if !quiet {
-		s.playSoundForEvent(ctx, "completed")
+		if !isAutomationTaskID(taskID) {
+			s.playSoundForEvent(ctx, "completed")
+		}
 		s.refreshTrayBadge(ctx)
 		s.emit("state:changed", nil)
 	}
@@ -10849,9 +10864,10 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 					s.maybeUploadWorkspaceDeltaAsync(*cpTask)
 					s.uploadTaskScreenAndStepsAsync(taskID)
 				}
+				isAutoTask := isAutomationTaskID(taskID)
 				if !alreadyWaitingSameID {
 					s.refreshTrayBadge(ctx)
-					if !recentDupNotify {
+					if !recentDupNotify && !isAutoTask {
 						s.mu.Lock()
 						s.lastCheckpointNotify[taskID] = checkpointNotifyRecord{sig: cpSig, at: time.Now()}
 						s.mu.Unlock()
@@ -10859,7 +10875,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 					}
 				}
 				s.emit("state:changed", nil)
-				if !alreadyWaitingSameID && !recentDupNotify {
+				if !alreadyWaitingSameID && !recentDupNotify && !isAutoTask {
 					s.emit("checkpoint:created", domain.CheckpointCreatedPayload{
 						TaskID:       taskID,
 						CheckpointID: cpToSave.ID,
@@ -11045,7 +11061,7 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 				}
 			}
 			s.PromoteQueue(ctx)
-			zeroOutputBounce := rm.fromReview && !rm.hadNewOutput &&
+			zeroOutputBounce := (rm.fromReview || rm.fromPaused) && !rm.hadNewOutput &&
 				(strings.TrimSpace(ev.Summary) == strings.TrimSpace(rm.prevSummary) || isGenericCompletionSummary(ev.Summary))
 			// Auto-drain the next user-queued follow-up message FIFO without flashing the task into StatusReview!
 			s.mu.Lock()
@@ -11156,15 +11172,20 @@ func (s *Scheduler) handleAgentEvent(taskID, runID string, ev agents.AgentEvent)
 				TaskID: taskID, RunID: runID, Kind: "SYSTEM", Title: "异常退出：" + ev.Error,
 			})
 			s.PromoteQueue(ctx)
-			s.notifyWithSound(ctx, "星舵 · 任务异常中断", fmt.Sprintf("「%s」%s", title, ev.Error), "attention")
+			isAutoTask := isAutomationTaskID(taskID)
+			if !isAutoTask {
+				s.notifyWithSound(ctx, "星舵 · 任务异常中断", fmt.Sprintf("「%s」%s", title, ev.Error), "attention")
+			}
 			s.refreshTrayBadge(ctx)
 			s.emit("state:changed", nil)
-			s.emit("task:failed", map[string]any{
-				"taskId":  taskID,
-				"title":   title,
-				"station": stationName,
-				"message": strings.TrimSpace(ev.Error),
-			})
+			if !isAutoTask {
+				s.emit("task:failed", map[string]any{
+					"taskId":  taskID,
+					"title":   title,
+					"station": stationName,
+					"message": strings.TrimSpace(ev.Error),
+				})
+			}
 			s.onTaskTerminalForAutomation(ctx, taskID, "failed", "", ev.Error)
 		}
 	}
@@ -15088,6 +15109,11 @@ func soundPresetForEvent(cfg domain.AppSettings, eventKind string) string {
 	switch eventKind {
 	case "incoming":
 		return pick(cfg.SoundIncoming, "duang")
+	case "comment":
+		if strings.EqualFold(strings.TrimSpace(cfg.SoundIncoming), "none") {
+			return "none"
+		}
+		return "chime"
 	case "completed":
 		return pick(cfg.SoundCompleted, "success")
 	case "attention":
@@ -15095,6 +15121,53 @@ func soundPresetForEvent(cfg domain.AppSettings, eventKind string) string {
 	default:
 		return "chime"
 	}
+}
+
+// RecordSoundAudit appends a bounded diagnostic entry whenever StarHelm actually emits a notification sound.
+func (s *Scheduler) RecordSoundAudit(eventKind, preset, title, detail string) {
+	s.recordSoundAudit(eventKind, preset, title, detail)
+}
+
+func (s *Scheduler) recordSoundAudit(eventKind, preset, title, detail string) {
+	if s == nil || s.store == nil {
+		return
+	}
+	root := strings.TrimSpace(s.store.RootDir())
+	if root == "" {
+		return
+	}
+	clean := func(v string, maxRunes int) string {
+		v = strings.Join(strings.Fields(strings.TrimSpace(v)), " ")
+		if r := []rune(v); len(r) > maxRunes {
+			return string(r[:maxRunes]) + "…"
+		}
+		return v
+	}
+	line := fmt.Sprintf("%s | event=%s | preset=%s | title=%s | detail=%s\n",
+		time.Now().Format("2006-01-02 15:04:05"),
+		clean(eventKind, 24),
+		clean(preset, 16),
+		clean(title, 60),
+		clean(detail, 100),
+	)
+	s.soundAuditMu.Lock()
+	defer s.soundAuditMu.Unlock()
+	logPath := filepath.Join(root, "sound-audit.log")
+	if fi, err := os.Stat(logPath); err == nil && fi.Size() > 32*1024 {
+		if raw, rErr := os.ReadFile(logPath); rErr == nil && len(raw) > 16*1024 {
+			tail := raw[len(raw)-16*1024:]
+			if idx := bytes.IndexByte(tail, '\n'); idx >= 0 && idx+1 < len(tail) {
+				tail = tail[idx+1:]
+			}
+			_ = os.WriteFile(logPath, tail, 0o600)
+		}
+	}
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return
+	}
+	_, _ = f.WriteString(line)
+	_ = f.Close()
 }
 
 func (s *Scheduler) playSoundForEvent(ctx context.Context, eventKind string) bool {
@@ -15122,7 +15195,38 @@ func (s *Scheduler) playSoundForEvent(ctx context.Context, eventKind string) boo
 		return false
 	}
 	s.notifier.PlaySound(preset, cfg.SoundVolume)
+	s.recordSoundAudit(eventKind, preset, "playSoundForEvent", "")
 	return true
+}
+
+// hasFreshIncomingTask reports whether at least one newly synced task was created or modified recently (<=2h)
+// so historical catch-up or re-synced legacy items land silently without phantom incoming sounds,
+// while older remote tickets freshly reassigned to the user still notify normally.
+func hasFreshIncomingTask(tasks []domain.Task, now time.Time) bool {
+	const freshWindow = 2 * time.Hour
+	for _, t := range tasks {
+		if !t.UpdatedAt.IsZero() && !t.UpdatedAt.Equal(t.CreatedAt) {
+			if now.Sub(t.UpdatedAt) <= freshWindow {
+				return true
+			}
+			continue
+		}
+		if !t.CreatedAt.IsZero() && now.Sub(t.CreatedAt) > freshWindow {
+			continue
+		}
+		if raw := strings.TrimSpace(t.SourceCreatedAt); raw != "" {
+			if ts, _, ok := ParseTaskDueTimeAt(raw, now); ok && now.Sub(ts) > freshWindow {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// NotifyWithSound sends a desktop notification honoring SoundEnabled, SoundVolume, DND, and configured sound presets.
+func (s *Scheduler) NotifyWithSound(ctx context.Context, title, body, eventKind string) {
+	s.notifyWithSound(ctx, title, body, eventKind)
 }
 
 func (s *Scheduler) notifyWithSound(ctx context.Context, title, body, eventKind string) {
@@ -15140,11 +15244,13 @@ func (s *Scheduler) notifyWithSound(ctx context.Context, title, body, eventKind 
 	}
 	if preset == "system" {
 		s.notifier.Notify(title, body, false)
+		s.recordSoundAudit(eventKind, preset, title, body)
 		return
 	}
 	// Play our synthesized chime and silence the OS toast chime to prevent double-beeps.
 	s.notifier.Notify(title, body, true)
 	s.notifier.PlaySound(preset, cfg.SoundVolume)
+	s.recordSoundAudit(eventKind, preset, title, body)
 }
 
 func (s *Scheduler) notifyIfAllowed(ctx context.Context, title, body string) {

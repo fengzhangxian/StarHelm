@@ -45082,8 +45082,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
       const dirtyOther = isAutomationDraftDirty() && ui.autoDraft?.id !== rid;
       const stopLoading = beginButtonLoading(runBtn, '启动中…');
       try {
-        await callBackend('runAutomationNow', { id: rid });
-        toast(dirtyOther ? '已触发该规则执行（已保留你当前未保存的草稿）' : '已立即触发自动化执行，可在执行记录中追踪进度');
+        const runRes = await callBackend('runAutomationNow', { id: rid });
+        const selfHId = String(ui.snap?.syncStatus?.hostId || '').trim().toLowerCase();
+        const runHId = String(runRes?.hostId || '').trim();
+        const remoteHostName = (runHId && selfHId && runHId.toLowerCase() !== selfHId)
+          ? (window.StarHelmSync?.resolveHostNameById?.(runHId, ui.snap) || runHId)
+          : '';
+        if (remoteHostName) {
+          toast(dirtyOther ? `已交由「${remoteHostName}」执行（已保留你当前未保存的草稿）` : `已交由「${remoteHostName}」执行，可在执行记录中追踪进度`);
+        } else {
+          toast(dirtyOther ? '已触发该规则执行（已保留你当前未保存的草稿）' : '已立即触发自动化执行，可在执行记录中追踪进度');
+        }
         if (!dirtyOther) {
           const hit = (ui.automations || []).find(r => r.id === rid);
           ui.autoSelectedId = rid;
@@ -45512,8 +45521,17 @@ html, body { color: ${t1}; font-family: ${fontSans}; text-shadow: ${textShadow};
           ui.autoDraft = JSON.parse(JSON.stringify(saved));
           resetAutoAIState(false);
         }
-        await callBackend('runAutomationNow', { id: ui.autoDraft.id });
-        toast(hadUnsaved ? '已保存修改并立即触发自动化执行' : '已立即触发自动化执行');
+        const runRes = await callBackend('runAutomationNow', { id: ui.autoDraft.id });
+        const selfHId = String(ui.snap?.syncStatus?.hostId || '').trim().toLowerCase();
+        const runHId = String(runRes?.hostId || '').trim();
+        const remoteHostName = (runHId && selfHId && runHId.toLowerCase() !== selfHId)
+          ? (window.StarHelmSync?.resolveHostNameById?.(runHId, ui.snap) || runHId)
+          : '';
+        if (remoteHostName) {
+          toast(hadUnsaved ? `已保存修改并交由「${remoteHostName}」执行` : `已交由「${remoteHostName}」执行`);
+        } else {
+          toast(hadUnsaved ? '已保存修改并立即触发自动化执行' : '已立即触发自动化执行');
+        }
         ui.autoTab = 'runs';
         await loadAutomationsData(true);
       } catch (err) {

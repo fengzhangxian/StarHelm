@@ -2357,6 +2357,7 @@ type SplitJob struct {
 // SplitJobSummary is a compact progress projection pushed in real time via events & snapshots.
 type SplitJobSummary struct {
 	TaskID         string         `json:"taskId"`
+	TaskSyncKey    string         `json:"taskSyncKey,omitempty"`
 	OwnerHostID    string         `json:"ownerHostId,omitempty"`
 	TaskTitle      string         `json:"taskTitle"`
 	Source         SourceKind     `json:"source,omitempty"`

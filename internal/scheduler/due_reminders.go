@@ -126,11 +126,18 @@ func parseTaskDueForTask(t domain.Task, now time.Time) (time.Time, bool, bool) {
 	loc := safeLoc(now.Location())
 	localNow := now.In(loc)
 	ref := localNow
-	if isLegacyRelativeDue(t.DueAt) && t.LastSyncedAt != nil && !t.LastSyncedAt.IsZero() {
-		syncedLocal := t.LastSyncedAt.In(loc)
+	if isLegacyRelativeDue(t.DueAt) {
 		startOfNowDay := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, loc)
-		if syncedLocal.Before(startOfNowDay) {
-			ref = syncedLocal
+		if t.LastSyncedAt != nil && !t.LastSyncedAt.IsZero() {
+			syncedLocal := t.LastSyncedAt.In(loc)
+			if syncedLocal.Before(startOfNowDay) {
+				ref = syncedLocal
+			}
+		} else if !t.CreatedAt.IsZero() {
+			createdLocal := t.CreatedAt.In(loc)
+			if createdLocal.Before(startOfNowDay) {
+				ref = createdLocal
+			}
 		}
 	}
 	return ParseTaskDueTimeAt(t.DueAt, ref)
@@ -269,7 +276,6 @@ func (s *Scheduler) CheckDueRemindersAt(ctx context.Context, now time.Time) int 
 		domain.StatusRunning,
 		domain.StatusNeedsMe,
 		domain.StatusPaused,
-		domain.StatusReview,
 		domain.StatusFailed,
 	)
 	if err != nil {
@@ -287,8 +293,11 @@ func (s *Scheduler) CheckDueRemindersAt(ctx context.Context, now time.Time) int 
 	}
 	var hits []dueHit
 	for _, t := range tasks {
+		if isAutomationTaskID(t.ID) {
+			continue
+		}
 		switch t.Status {
-		case domain.StatusDone, domain.StatusCancelled, domain.StatusArchived, domain.StatusShelved:
+		case domain.StatusDone, domain.StatusCancelled, domain.StatusArchived, domain.StatusShelved, domain.StatusReview:
 			continue
 		}
 		dueAt, hasClock, ok := parseTaskDueForTask(t, localNow)
@@ -426,7 +435,7 @@ func (s *Scheduler) CheckDueRemindersAt(ctx context.Context, now time.Time) int 
 		} else {
 			body = fmt.Sprintf("%s 等 %d 项待办已到期", fireHits[0].task.Title, len(fireHits))
 		}
-		preset := strings.TrimSpace(cfg.SoundAttention)
+		preset := strings.ToLower(strings.TrimSpace(cfg.SoundAttention))
 		if preset == "" {
 			preset = "alert"
 		}
@@ -434,8 +443,11 @@ func (s *Scheduler) CheckDueRemindersAt(ctx context.Context, now time.Time) int 
 		useSystemChime := wantSound && preset == "system"
 		// Pass silent=true when StarHelm plays its own custom synth preset so Windows doesn't double-beep.
 		s.notifier.Notify("星舵 · 待办到期提醒", body, !useSystemChime)
-		if wantSound && !useSystemChime {
-			s.notifier.PlaySound(preset, cfg.SoundVolume)
+		if wantSound {
+			if !useSystemChime {
+				s.notifier.PlaySound(preset, cfg.SoundVolume)
+			}
+			s.recordSoundAudit("due_reminder", preset, "星舵 · 待办到期提醒", body)
 		}
 	}
 	for _, h := range fireHits {

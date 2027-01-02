@@ -1118,7 +1118,11 @@ func (s *Syncer) syncOneWithChangesLocked(ctx context.Context, cfg domain.AppSet
 					mutatedCount++
 				}
 				if created && saved.Status == domain.StatusInbox {
-					newlyAdded = append(newlyAdded, saved)
+					addedCopy := saved
+					if !incoming.UpdatedAt.IsZero() {
+						addedCopy.UpdatedAt = incoming.UpdatedAt
+					}
+					newlyAdded = append(newlyAdded, addedCopy)
 				}
 				if splitChildNeedsSync(extID, incoming.SourceStatus, incSerial, incoming.SourceAssignee, incoming.SourceAssigneeID, saved.ID) {
 					s.syncSplitChildBackToParent(ctx, parentID, extID, incoming.SourceStatus, incSerial, incoming.SourceAssignee, incoming.SourceAssigneeID, saved.ID, nowSync)
@@ -1135,7 +1139,11 @@ func (s *Syncer) syncOneWithChangesLocked(ctx context.Context, cfg domain.AppSet
 				mutatedCount++
 			}
 			if created && saved.Status == domain.StatusInbox {
-				newlyAdded = append(newlyAdded, saved)
+				addedCopy := saved
+				if !incoming.UpdatedAt.IsZero() {
+					addedCopy.UpdatedAt = incoming.UpdatedAt
+				}
+				newlyAdded = append(newlyAdded, addedCopy)
 			}
 			// Also sync fresh Yunxiao status/serial/assignee back to parent.SplitChildren when changed!
 			if parentID, ok := allParentByYXID[extID]; ok && splitChildNeedsSync(extID, incoming.SourceStatus, incSerial, incoming.SourceAssignee, incoming.SourceAssigneeID, saved.ID) {

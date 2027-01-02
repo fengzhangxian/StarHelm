@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -367,6 +368,27 @@ func (s *Service) overlayRemoteChatSessionList(ctx context.Context, sessions []d
 
 func (s *Service) routeRemoteSendChatMessage(ctx context.Context, req domain.SendChatMessageRequest) (any, bool, error) {
 	remoteHostID, hostName, localSess, isRemote := s.resolveChatRemoteTarget(ctx, req.SessionID, req.TargetHostID, false)
+	pinned := isRemote
+	if !isRemote && !connect.IsIncomingPeerRPC(ctx) && strings.TrimSpace(req.TargetHostID) == "" && s.currentConnectManager() != nil {
+		// Unbound new chat sessions (without an existing local CLI session or active local run)
+		// follow the space-wide Sync execution policy.
+		canPolicyRoute := localSess == nil || (strings.TrimSpace(localSess.TargetHostID) == "" &&
+			strings.TrimSpace(localSess.ActiveHostID) == "" &&
+			strings.TrimSpace(localSess.NativeSessionID) == "" &&
+			!localSess.Running)
+		if canPolicyRoute {
+			sessKey := strings.TrimSpace(req.SessionSyncKey)
+			if sessKey == "" && localSess != nil {
+				sessKey = strings.TrimSpace(localSess.SyncKey)
+			}
+			workKey := fmt.Sprintf("chat:%s:%d", fallbackNonEmpty(sessKey, fallbackNonEmpty(strings.TrimSpace(req.SessionID), "new")), s.manualAutoRunSeq.Add(1))
+			if polID, polName, polRemote := s.resolvePolicyTargetForWorkKey(ctx, workKey); polRemote && polID != "" {
+				remoteHostID = polID
+				hostName = fallbackNonEmpty(polName, polID)
+				isRemote = true
+			}
+		}
+	}
 	if !isRemote {
 		return nil, false, nil
 	}
@@ -376,6 +398,7 @@ func (s *Service) routeRemoteSendChatMessage(ctx context.Context, req domain.Sen
 	}
 
 	createdStub := false
+	patchedTargetHost := false
 	if localSess == nil {
 		created, err := s.sched.CreateChatSessionWithOptions(ctx, scheduler.CreateChatSessionOptions{
 			Title:               deriveRemoteStubChatTitle(req.Content, req.Attachments),
@@ -401,6 +424,7 @@ func (s *Service) routeRemoteSendChatMessage(ctx context.Context, req domain.Sen
 			th := remoteHostID
 			patch.TargetHostID = &th
 			needPatch = true
+			patchedTargetHost = true
 		}
 		if repoCID != "" && !strings.EqualFold(strings.TrimSpace(localSess.RepoCanonicalID), repoCID) {
 			cid := repoCID
@@ -459,6 +483,12 @@ func (s *Service) routeRemoteSendChatMessage(ctx context.Context, req domain.Sen
 	if callErr != nil {
 		if createdStub {
 			_ = s.sched.DeleteChatSession(ctx, localSess.ID)
+		} else if !pinned && patchedTargetHost && localSess != nil {
+			empty := ""
+			_, _ = s.sched.UpdateChatSession(ctx, scheduler.ChatSessionPatch{ID: localSess.ID, TargetHostID: &empty})
+		}
+		if !pinned && (errors.Is(callErr, connect.ErrPeerTargetIsSelf) || isPeerUnreachable(callErr)) {
+			return nil, false, nil
 		}
 		return nil, true, fmt.Errorf("在主机「%s」上发送对话失败：%w", hostName, callErr)
 	}

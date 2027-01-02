@@ -83,6 +83,7 @@ type Service struct {
 	remoteScreenPersistState map[string]*remoteScreenPersistEntry
 	remoteStreamPersistAt    map[string]time.Time
 	remoteScreenFetchCounter atomic.Uint64
+	manualAutoRunSeq         atomic.Uint64
 	remoteScreenPersistWG    sync.WaitGroup
 	remoteChatHintMu         sync.Mutex
 	remoteChatActiveHints    map[string]remoteChatActiveHint
@@ -3870,7 +3871,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.ID) == "" {
 			return nil, errors.New("规则 ID 不能为空")
 		}
-		if res, handled, err := s.tryForwardRunAutomationNow(ctx, strings.TrimSpace(p.ID)); handled {
+		if res, handled, err := s.tryForwardRunAutomationNow(ctx, strings.TrimSpace(p.ID), strings.TrimSpace(p.TriggerReason), p.EventContext); handled {
 			return res, err
 		}
 		reason := strings.TrimSpace(p.TriggerReason)
@@ -4221,6 +4222,9 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			return map[string]bool{"ok": true}, nil
 		}
 		desktop.PlaySoundPreset(p.Preset, vol)
+		if s.sched != nil {
+			s.sched.RecordSoundAudit("ui_sound", p.Preset, "previewSound", "")
+		}
 		return map[string]bool{"ok": true}, nil
 
 	case "syncSourceUpdate":
@@ -5615,6 +5619,8 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			CodeInspectMode   string                    `json:"codeInspectMode"`
 			RepoPath          string                    `json:"repoPath"`
 			RepoPaths         []string                  `json:"repoPaths"`
+			RepoCanonicalID   string                    `json:"repoCanonicalId"`
+			RepoCanonicalIDs  []string                  `json:"repoCanonicalIds"`
 			FilePaths         []string                  `json:"filePaths"`
 			FilePathsExplicit bool                       `json:"filePathsExplicit"`
 			DraftItems        []domain.SubtaskSplitItem  `json:"draftItems"`
@@ -5639,6 +5645,23 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
+		if !connect.IsIncomingPeerRPC(ctx) && s.currentConnectManager() != nil {
+			sk := s.resolveTaskSyncKey(ctx, strings.TrimSpace(p.TaskID), nil)
+			workKey := fmt.Sprintf("split:prep:%s:%d", fallbackNonEmpty(sk, strings.TrimSpace(p.TaskID)), s.manualAutoRunSeq.Add(1))
+			if polID, _, polRemote := s.resolvePolicyTargetForWorkKey(ctx, workKey); polRemote && polID != "" {
+				fwd := s.buildRemoteSplitPayload(ctx, raw, p.TaskID, nil, p.MergedTaskIDs, p.RepoPath, p.RepoPaths)
+				s.pushHotOpsToPeer(ctx, polID)
+				resp, callErr := s.callRemoteOwnerAction(ctx, polID, "mobile.splitTaskProposal", fwd, 150*time.Second)
+				if callErr == nil {
+					s.triggerFastPeerSyncPull()
+					return resp.Data, nil
+				}
+				if !errors.Is(callErr, connect.ErrPeerTargetIsSelf) && !isPeerUnreachable(callErr) {
+					return nil, callErr
+				}
+			}
+		}
+		p.RepoPath, p.RepoPaths = s.resolveLocalSplitRepoPaths(ctx, p.RepoPath, p.RepoCanonicalID, p.RepoPaths, p.RepoCanonicalIDs)
 		useAI := true
 		if p.UseAI != nil {
 			useAI = *p.UseAI
@@ -5704,6 +5727,8 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			CodeInspectMode   string                     `json:"codeInspectMode"`
 			RepoPath          string                     `json:"repoPath"`
 			RepoPaths         []string                   `json:"repoPaths"`
+			RepoCanonicalID   string                     `json:"repoCanonicalId"`
+			RepoCanonicalIDs  []string                   `json:"repoCanonicalIds"`
 			FilePaths         []string                   `json:"filePaths"`
 			FilePathsExplicit bool                       `json:"filePathsExplicit"`
 			DraftItems        []domain.SubtaskSplitItem  `json:"draftItems"`
@@ -5728,6 +5753,15 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
+		if !connect.IsIncomingPeerRPC(ctx) {
+			sk := s.resolveTaskSyncKey(ctx, strings.TrimSpace(p.TaskID), nil)
+			workKey := fmt.Sprintf("split:%s:%d", fallbackNonEmpty(sk, strings.TrimSpace(p.TaskID)), s.manualAutoRunSeq.Add(1))
+			fwd := s.buildRemoteSplitPayload(ctx, raw, p.TaskID, nil, p.MergedTaskIDs, p.RepoPath, p.RepoPaths)
+			if res, handled, err := s.tryForwardPolicySplitJobAction(ctx, "mobile.startSplitJob", p.TaskID, workKey, "", fwd, 35*time.Second); handled {
+				return res, err
+			}
+		}
+		p.RepoPath, p.RepoPaths = s.resolveLocalSplitRepoPaths(ctx, p.RepoPath, p.RepoCanonicalID, p.RepoPaths, p.RepoCanonicalIDs)
 		useAI := true
 		if p.UseAI != nil {
 			useAI = *p.UseAI
@@ -5778,6 +5812,8 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			CodeInspectMode  string   `json:"codeInspectMode"`
 			RepoPath         string   `json:"repoPath"`
 			RepoPaths        []string `json:"repoPaths"`
+			RepoCanonicalID  string   `json:"repoCanonicalId"`
+			RepoCanonicalIDs []string `json:"repoCanonicalIds"`
 			ProjectRules     string   `json:"projectRules"`
 			Station          string   `json:"station"`
 			SubAgent         string   `json:"subAgent"`
@@ -5790,6 +5826,89 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
+		if !connect.IsIncomingPeerRPC(ctx) && s.currentConnectManager() != nil && len(p.TaskIDs) > 0 {
+			workKey := fmt.Sprintf("split:batch:%d", s.manualAutoRunSeq.Add(1))
+			if polID, polName, polRemote := s.resolvePolicyTargetForWorkKey(ctx, workKey); polRemote && polID != "" {
+				localBySyncKey := make(map[string]string, len(p.TaskIDs))
+				localIDSet := make(map[string]bool, len(p.TaskIDs))
+				for _, tid := range p.TaskIDs {
+					cleanID := strings.TrimSpace(tid)
+					if cleanID == "" {
+						continue
+					}
+					localIDSet[cleanID] = true
+					if sk := s.resolveTaskSyncKey(ctx, cleanID, nil); sk != "" {
+						localBySyncKey[strings.ToLower(sk)] = cleanID
+					}
+				}
+				fwd := s.buildRemoteSplitPayload(ctx, raw, "", p.TaskIDs, nil, p.RepoPath, p.RepoPaths)
+				s.pushHotOpsToPeer(ctx, polID)
+				resp, callErr := s.callRemoteOwnerAction(ctx, polID, "mobile.batchStartSplitJobs", fwd, 45*time.Second)
+				if callErr == nil {
+					out := map[string]any{
+						"remoteHostId":   polID,
+						"remoteHostName": fallbackNonEmpty(polName, polID),
+					}
+					if mp, ok := resp.Data.(map[string]any); ok {
+						if rawStarted, has := mp["started"]; has && rawStarted != nil {
+							if rawBytes, mErr := json.Marshal(rawStarted); mErr == nil {
+								var summaries []domain.SplitJobSummary
+								if uErr := json.Unmarshal(rawBytes, &summaries); uErr == nil {
+									for i := range summaries {
+										localID := strings.TrimSpace(summaries[i].TaskID)
+										if !localIDSet[localID] {
+											if sk := strings.ToLower(strings.TrimSpace(summaries[i].TaskSyncKey)); sk != "" {
+												if mapped, ok := localBySyncKey[sk]; ok {
+													localID = mapped
+												}
+											}
+										}
+										if localID != "" {
+											summaries[i].TaskID = localID
+											ownerID := strings.TrimSpace(summaries[i].OwnerHostID)
+											if ownerID == "" {
+												ownerID = polID
+											}
+											status := summaries[i].Status
+											if status == "" {
+												status = domain.SplitJobQueued
+											}
+											s.sched.MirrorRemoteSplitJob(domain.SplitJob{
+												TaskID:      localID,
+												TaskSyncKey: fallbackNonEmpty(summaries[i].TaskSyncKey, s.resolveTaskSyncKey(ctx, localID, nil)),
+												TaskTitle:   summaries[i].TaskTitle,
+												Status:      status,
+												Stage:       summaries[i].Stage,
+												OwnerHostID: ownerID,
+												CreatedAt:   summaries[i].CreatedAt,
+												UpdatedAt:   time.Now().UTC(),
+											})
+										}
+									}
+									out["started"] = summaries
+								} else {
+									out["started"] = rawStarted
+								}
+							} else {
+								out["started"] = rawStarted
+							}
+						}
+						for _, k := range []string{"skipped", "errors"} {
+							if v, has := mp[k]; has {
+								out[k] = v
+							}
+						}
+					}
+					out["jobs"] = s.sched.ListSplitJobSummaries()
+					s.triggerFastPeerSyncPull()
+					return out, nil
+				}
+				if !errors.Is(callErr, connect.ErrPeerTargetIsSelf) && !isPeerUnreachable(callErr) {
+					return nil, callErr
+				}
+			}
+		}
+		p.RepoPath, p.RepoPaths = s.resolveLocalSplitRepoPaths(ctx, p.RepoPath, p.RepoCanonicalID, p.RepoPaths, p.RepoCanonicalIDs)
 		useAI := true
 		if p.UseAI != nil {
 			useAI = *p.UseAI
@@ -5883,6 +6002,62 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
+		}
+		if !connect.IsIncomingPeerRPC(ctx) {
+			sk := s.resolveTaskSyncKey(ctx, strings.TrimSpace(p.TaskID), nil)
+			workKey := fmt.Sprintf("split:retry:%s:%d", fallbackNonEmpty(sk, strings.TrimSpace(p.TaskID)), s.manualAutoRunSeq.Add(1))
+			mobileAction := "mobile.retrySplitJob"
+			var fwd map[string]any
+			if exJob, ok := s.sched.GetSplitJob(p.TaskID); ok {
+				// Forward saved options via mobile.startSplitJob so a different policy host can run the retry
+				// even if it never ran the original failed attempt, and local repo paths map via repoCanonicalId.
+				opts := exJob.Options
+				if len(exJob.DraftItems) > 0 {
+					opts.DraftItems = exJob.DraftItems
+				}
+				if len(opts.Clarifications) == 0 && exJob.Proposal != nil && exJob.Proposal.Clarification != nil && len(exJob.Proposal.Clarification.Items) > 0 {
+					opts.Clarifications = exJob.Proposal.Clarification.Items
+				}
+				retryReq := map[string]any{
+					"taskId":                p.TaskID,
+					"useAi":                 opts.UseAI,
+					"mode":                  opts.Mode,
+					"extraPrompt":           opts.ExtraPrompt,
+					"lockedRoles":           opts.LockedRoles,
+					"inspectCode":           opts.InspectCode,
+					"codeInspectMode":       opts.CodeInspectMode,
+					"filePaths":             opts.FilePaths,
+					"filePathsExplicit":     opts.FilePathsExplicit,
+					"draftItems":            opts.DraftItems,
+					"draftRationale":        opts.DraftRationale,
+					"revisionHistory":       opts.RevisionHistory,
+					"freshReset":            opts.FreshReset,
+					"projectRules":          opts.ProjectRules,
+					"station":               opts.Station,
+					"subAgent":              opts.SubAgent,
+					"model":                 opts.Model,
+					"effort":                opts.Effort,
+					"yunxiaoProjectId":      opts.YunxiaoProjectID,
+					"mergedTaskIds":         opts.MergedTaskIDs,
+					"mergedTaskIdsExplicit": opts.MergedTaskIDsExplicit,
+					"analyzeOnly":           opts.AnalyzeOnly,
+					"clarifyFollowUp":       opts.ClarifyFollowUp,
+					"preserveDraftItems":    opts.PreserveDraftItems,
+					"ignoreAmbiguityBlock":  opts.IgnoreAmbiguityBlock,
+					"ambiguityPolicy":       opts.AmbiguityPolicy,
+					"clarifications":        opts.Clarifications,
+				}
+				if rawRetry, mErr := json.Marshal(retryReq); mErr == nil {
+					mobileAction = "mobile.startSplitJob"
+					fwd = s.buildRemoteSplitPayload(ctx, rawRetry, p.TaskID, nil, opts.MergedTaskIDs, opts.RepoPath, opts.RepoPaths)
+				}
+			}
+			if fwd == nil {
+				fwd = s.buildRemoteSplitPayload(ctx, raw, p.TaskID, nil, nil, "", nil)
+			}
+			if res, handled, err := s.tryForwardPolicySplitJobAction(ctx, mobileAction, p.TaskID, workKey, "", fwd, 35*time.Second); handled {
+				return res, err
+			}
 		}
 		job, err := s.sched.RetrySplitJob(ctx, p.TaskID)
 		if err != nil {
@@ -6277,6 +6452,7 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		}
 		if !connect.IsIncomingPeerRPC(ctx) {
 			var remoteHostID, remoteHostName, remoteTaskID, remoteSyncKey string
+			pinned := false
 			explicitTarget := strings.TrimSpace(p.TargetHostID)
 			if explicitTarget != "" {
 				resID, resName, isSelf := s.resolveTargetHostIdentity(ctx, explicitTarget)
@@ -6285,38 +6461,65 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 					remoteHostName = fallbackNonEmpty(resName, resID)
 					remoteTaskID = strings.TrimSpace(p.TaskID)
 					remoteSyncKey = s.resolveTaskSyncKey(ctx, remoteTaskID, nil)
+					pinned = true
 				}
 			} else if remote, ok := s.resolveRemoteTaskOwner(ctx, p.TaskID); ok {
 				remoteHostID = remote.OwnerHostID
 				remoteHostName = remote.OwnerName
 				remoteTaskID = remote.TaskID
 				remoteSyncKey = remote.SyncKey
+				pinned = true
+			} else {
+				// Unowned task without a local workspace follows the space-wide Sync execution policy.
+				canPolicyRoute := true
+				if s.store != nil {
+					if tk, tErr := s.store.GetTaskMeta(ctx, strings.TrimSpace(p.TaskID)); tErr == nil && tk != nil {
+						if strings.TrimSpace(tk.OwnerHostID) != "" || strings.TrimSpace(tk.WorkspacePath) != "" {
+							canPolicyRoute = false
+						}
+					}
+				}
+				if canPolicyRoute {
+					sk := s.resolveTaskSyncKey(ctx, strings.TrimSpace(p.TaskID), nil)
+					workKey := fmt.Sprintf("cross_review:%s:%d", fallbackNonEmpty(sk, strings.TrimSpace(p.TaskID)), s.manualAutoRunSeq.Add(1))
+					if polID, polName, polRemote := s.resolvePolicyTargetForWorkKey(ctx, workKey); polRemote && polID != "" {
+						remoteHostID = polID
+						remoteHostName = fallbackNonEmpty(polName, polID)
+						remoteTaskID = strings.TrimSpace(p.TaskID)
+						remoteSyncKey = sk
+					}
+				}
 			}
-			if remoteHostID != "" {
+			if remoteHostID != "" && s.currentConnectManager() != nil {
+				s.pushHotOpsToPeer(ctx, remoteHostID)
 				resp, err := s.callRemoteOwnerAction(ctx, remoteHostID, "peer.runCrossReview", map[string]any{
 					"taskId":  remoteTaskID,
 					"syncKey": remoteSyncKey,
 					"useAi":   useAI,
 				}, 150*time.Second)
 				if err != nil {
-					return nil, err
-				}
-				var findings any
-				engine := ""
-				if mp, ok := resp.Data.(map[string]any); ok {
-					findings = mp["findings"]
-					if ev, ok := mp["engine"].(string); ok {
-						engine = ev
+					if pinned || (!errors.Is(err, connect.ErrPeerTargetIsSelf) && !isPeerUnreachable(err)) {
+						return nil, err
 					}
+				} else {
+					var findings any
+					engine := ""
+					if mp, ok := resp.Data.(map[string]any); ok {
+						findings = mp["findings"]
+						if ev, ok := mp["engine"].(string); ok {
+							engine = ev
+						}
+					}
+					s.triggerFastPeerSyncPull()
+					snap, _ := s.sched.Snapshot(ctx)
+					return map[string]any{
+						"findings":       findings,
+						"engine":         engine,
+						"snapshot":       snap,
+						"remoteHostId":   remoteHostID,
+						"remoteHostName": remoteHostName,
+					}, nil
 				}
-				snap, _ := s.sched.Snapshot(ctx)
-				return map[string]any{
-					"findings":       findings,
-					"engine":         engine,
-					"snapshot":       snap,
-					"remoteHostId":   remoteHostID,
-					"remoteHostName": remoteHostName,
-				}, nil
 			}
 		}
 		findings, engine, err := s.sched.RunCrossReview(ctx, p.TaskID, useAI)
@@ -7810,14 +8013,25 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			domain.CreateReleaseDeployTaskRequest
 			TargetHostID    string `json:"targetHostId"`
 			RepoCanonicalID string `json:"repoCanonicalId"`
+			ForceLocal      bool   `json:"forceLocal"`
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
 		req := p.CreateReleaseDeployTaskRequest
-		if !connect.IsIncomingPeerRPC(ctx) && strings.TrimSpace(p.TargetHostID) != "" {
-			targetHostID, targetHostName, isSelf := s.resolveTargetHostIdentity(ctx, p.TargetHostID)
-			if !isSelf && targetHostID != "" {
+		if !connect.IsIncomingPeerRPC(ctx) {
+			var targetHostID, targetHostName string
+			var isSelf, pinned bool
+			if strings.TrimSpace(p.TargetHostID) != "" {
+				targetHostID, targetHostName, isSelf = s.resolveTargetHostIdentity(ctx, p.TargetHostID)
+				pinned = true
+			} else if !p.ForceLocal {
+				workKey := fmt.Sprintf("release:%s:%d", fallbackNonEmpty(strings.TrimSpace(req.Batch), fallbackNonEmpty(strings.TrimSpace(req.Mode), "deploy")), s.manualAutoRunSeq.Add(1))
+				if polID, polName, polRemote := s.resolvePolicyTargetForWorkKey(ctx, workKey); polRemote && polID != "" {
+					targetHostID, targetHostName = polID, polName
+				}
+			}
+			if !isSelf && targetHostID != "" && (pinned || s.currentConnectManager() != nil) {
 				fwd := map[string]any{}
 				_ = json.Unmarshal(raw, &fwd)
 				delete(fwd, "repoPath")
@@ -7845,87 +8059,33 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 						fwd["fromVerifyTaskSyncKey"] = fvSK
 					}
 				}
+				s.pushHotOpsToPeer(ctx, targetHostID)
 				resp, err := s.callRemoteOwnerAction(ctx, targetHostID, "peer.createReleaseDeployTask", fwd, 45*time.Second)
 				if err != nil {
-					return nil, err
-				}
-				var taskObj any
-				var analysisObj any
-				if mp, ok := resp.Data.(map[string]any); ok {
-					taskObj = mp["task"]
-					analysisObj = mp["analysis"]
-				}
-				if taskObj != nil && s.store != nil {
-					if rawTask, mErr := json.Marshal(taskObj); mErr == nil {
-						var remoteTask domain.Task
-						if uErr := json.Unmarshal(rawTask, &remoteTask); uErr == nil && strings.TrimSpace(remoteTask.ID) != "" {
-							localID := ""
-							if sk := strings.TrimSpace(remoteTask.SyncKey); sk != "" {
-								if resolvedID, rErr := s.store.ResolveTaskIDBySyncKey(ctx, sk); rErr == nil && resolvedID != "" {
-									localID = resolvedID
-								}
-							}
-							if localID == "" {
-								if existing, gErr := s.store.GetTaskMeta(ctx, remoteTask.ID); gErr == nil && existing != nil {
-									localID = existing.ID
-								}
-							}
-							remoteDisplayName := fallbackNonEmpty(targetHostName, targetHostID)
-							if localID != "" {
-								if existing, gErr := s.store.GetTask(ctx, localID); gErr == nil && existing != nil {
-									if existing.OwnerHostID == "" {
-										existing.OwnerHostID = targetHostID
-										existing.OwnerHostName = remoteDisplayName
-									}
-									if existing.TargetHostID == "" {
-										existing.TargetHostID = targetHostID
-									}
-									_ = s.store.SaveTask(store.WithWriteOrigin(ctx, store.OriginRemoteSync), *existing)
-									taskObj = existing
-								} else if tMap, ok := taskObj.(map[string]any); ok {
-									tMap["id"] = localID
-								}
-							} else {
-								if remoteTask.Source == "" {
-									remoteTask.Source = domain.SourceLocal
-								}
-								if remoteTask.Status == "" {
-									remoteTask.Status = domain.StatusInbox
-								}
-								if strings.TrimSpace(remoteTask.ExternalID) == "" {
-									remoteTask.ExternalID = remoteTask.ID
-								}
-								remoteTask.OwnerHostID = targetHostID
-								remoteTask.OwnerHostName = remoteDisplayName
-								remoteTask.TargetHostID = targetHostID
-								remoteTask.RepoPath = ""
-								remoteTask.WorkspacePath = ""
-								remoteTask.SessionID = ""
-								remoteTask.ActiveRunID = ""
-								if err := s.store.SaveTask(store.WithWriteOrigin(ctx, store.OriginRemoteSync), remoteTask); err == nil {
-									if saved, gErr := s.store.GetTask(ctx, remoteTask.ID); gErr == nil && saved != nil {
-										taskObj = saved
-									}
-									if s.sched != nil {
-										s.sched.BumpStateVersion()
-									}
-								}
-							}
-						}
+					if pinned || (!errors.Is(err, connect.ErrPeerTargetIsSelf) && !isPeerUnreachable(err)) {
+						return nil, err
 					}
+				} else {
+					var taskObj any
+					var analysisObj any
+					if mp, ok := resp.Data.(map[string]any); ok {
+						taskObj = mp["task"]
+						analysisObj = mp["analysis"]
+					}
+					taskObj = s.mirrorRemoteCreatedTaskLocally(ctx, taskObj, targetHostID, targetHostName)
+					s.triggerFastPeerSyncPull()
+					snap, _ := s.sched.Snapshot(ctx)
+					out := map[string]any{
+						"task":           taskObj,
+						"snapshot":       snap,
+						"remoteHostId":   targetHostID,
+						"remoteHostName": fallbackNonEmpty(targetHostName, targetHostID),
+					}
+					if analysisObj != nil {
+						out["analysis"] = analysisObj
+					}
+					return out, nil
 				}
-				s.triggerFastPeerSyncPull()
-				snap, _ := s.sched.Snapshot(ctx)
-				out := map[string]any{
-					"task":           taskObj,
-					"snapshot":       snap,
-					"remoteHostId":   targetHostID,
-					"remoteHostName": fallbackNonEmpty(targetHostName, targetHostID),
-				}
-				if analysisObj != nil {
-					out["analysis"] = analysisObj
-				}
-				return out, nil
 			}
 		}
 		if strings.TrimSpace(req.RepoPath) == "" && strings.TrimSpace(p.RepoCanonicalID) != "" {
@@ -7982,6 +8142,62 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &req); err != nil {
 			return nil, err
 		}
+		if !connect.IsIncomingPeerRPC(ctx) && s.currentConnectManager() != nil {
+			var targetHostID, targetHostName, deploySyncKey string
+			pinned := false
+			if remote, ok := s.resolveRemoteTaskOwner(ctx, req.DeployTaskID); ok {
+				targetHostID, targetHostName, deploySyncKey, pinned = remote.OwnerHostID, remote.OwnerName, remote.SyncKey, true
+			} else {
+				// Keep deploy tasks already owned by self (with local session/workspace) on this host;
+				// only consult the Sync execution policy when the deploy task has no owner yet.
+				isSelfOwned := false
+				if s.store != nil {
+					if tk, tErr := s.store.GetTaskMeta(ctx, strings.TrimSpace(req.DeployTaskID)); tErr == nil && tk != nil && strings.TrimSpace(tk.OwnerHostID) != "" {
+						isSelfOwned = true
+					}
+				}
+				if !isSelfOwned {
+					deploySyncKey = s.resolveTaskSyncKey(ctx, req.DeployTaskID, nil)
+					workKey := fmt.Sprintf("release:resume:%s:%d", fallbackNonEmpty(deploySyncKey, strings.TrimSpace(req.DeployTaskID)), s.manualAutoRunSeq.Add(1))
+					if polID, polName, polRemote := s.resolvePolicyTargetForWorkKey(ctx, workKey); polRemote && polID != "" {
+						targetHostID, targetHostName = polID, polName
+					}
+				}
+			}
+			if targetHostID != "" {
+				fwd := map[string]any{
+					"deployTaskId":      req.DeployTaskID,
+					"deployTaskSyncKey": deploySyncKey,
+					"syncKey":           deploySyncKey,
+					"fromStepId":        req.FromStepID,
+					"notes":             req.Notes,
+				}
+				s.pushHotOpsToPeer(ctx, targetHostID)
+				resp, err := s.callRemoteOwnerAction(ctx, targetHostID, "peer.resumeReleaseDeploy", fwd, 45*time.Second)
+				if err != nil {
+					if pinned && !strings.Contains(err.Error(), "未向桌面节点开放") {
+						return nil, err
+					}
+					if !pinned && !errors.Is(err, connect.ErrPeerTargetIsSelf) && !isPeerUnreachable(err) && !strings.Contains(err.Error(), "未向桌面节点开放") {
+						return nil, err
+					}
+				} else {
+					var taskObj any
+					if mp, ok := resp.Data.(map[string]any); ok {
+						taskObj = mp["task"]
+					}
+					taskObj = s.mirrorRemoteCreatedTaskLocally(ctx, taskObj, targetHostID, targetHostName)
+					s.triggerFastPeerSyncPull()
+					snap, _ := s.sched.Snapshot(ctx)
+					return map[string]any{
+						"task":           taskObj,
+						"snapshot":       snap,
+						"remoteHostId":   targetHostID,
+						"remoteHostName": fallbackNonEmpty(targetHostName, targetHostID),
+					}, nil
+				}
+			}
+		}
 		task, err := s.sched.ResumeReleaseDeploy(ctx, req)
 		if err != nil {
 			return nil, err
@@ -7993,6 +8209,58 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 		var req domain.CreateReleaseRollbackRequest
 		if err := json.Unmarshal(raw, &req); err != nil {
 			return nil, err
+		}
+		if !connect.IsIncomingPeerRPC(ctx) && s.currentConnectManager() != nil {
+			var targetHostID, targetHostName, deploySyncKey string
+			pinned := false
+			if remote, ok := s.resolveRemoteTaskOwner(ctx, req.DeployTaskID); ok {
+				targetHostID, targetHostName, deploySyncKey, pinned = remote.OwnerHostID, remote.OwnerName, remote.SyncKey, true
+			} else {
+				// Keep deploy tasks already owned by self on this host; only consult policy when unowned.
+				isSelfOwned := false
+				if s.store != nil {
+					if tk, tErr := s.store.GetTaskMeta(ctx, strings.TrimSpace(req.DeployTaskID)); tErr == nil && tk != nil && strings.TrimSpace(tk.OwnerHostID) != "" {
+						isSelfOwned = true
+					}
+				}
+				if !isSelfOwned {
+					deploySyncKey = s.resolveTaskSyncKey(ctx, req.DeployTaskID, nil)
+					workKey := fmt.Sprintf("release:rollback:%s:%d", fallbackNonEmpty(deploySyncKey, strings.TrimSpace(req.DeployTaskID)), s.manualAutoRunSeq.Add(1))
+					if polID, polName, polRemote := s.resolvePolicyTargetForWorkKey(ctx, workKey); polRemote && polID != "" {
+						targetHostID, targetHostName = polID, polName
+					}
+				}
+			}
+			if targetHostID != "" {
+				fwd := map[string]any{}
+				_ = json.Unmarshal(raw, &fwd)
+				fwd["deployTaskSyncKey"] = deploySyncKey
+				fwd["syncKey"] = deploySyncKey
+				s.pushHotOpsToPeer(ctx, targetHostID)
+				resp, err := s.callRemoteOwnerAction(ctx, targetHostID, "peer.createReleaseRollback", fwd, 45*time.Second)
+				if err != nil {
+					if pinned && !strings.Contains(err.Error(), "未向桌面节点开放") {
+						return nil, err
+					}
+					if !pinned && !errors.Is(err, connect.ErrPeerTargetIsSelf) && !isPeerUnreachable(err) && !strings.Contains(err.Error(), "未向桌面节点开放") {
+						return nil, err
+					}
+				} else {
+					var taskObj any
+					if mp, ok := resp.Data.(map[string]any); ok {
+						taskObj = mp["task"]
+					}
+					taskObj = s.mirrorRemoteCreatedTaskLocally(ctx, taskObj, targetHostID, targetHostName)
+					s.triggerFastPeerSyncPull()
+					snap, _ := s.sched.Snapshot(ctx)
+					return map[string]any{
+						"task":           taskObj,
+						"snapshot":       snap,
+						"remoteHostId":   targetHostID,
+						"remoteHostName": fallbackNonEmpty(targetHostName, targetHostID),
+					}, nil
+				}
+			}
 		}
 		task, err := s.sched.CreateReleaseRollback(ctx, req)
 		if err != nil {
@@ -8308,6 +8576,26 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 			return nil, err
 		}
 		mgr := s.ensureCodeReviewManager()
+		if !connect.IsIncomingPeerRPC(ctx) {
+			repoKey := strings.TrimSpace(p.Repo)
+			lidKey := strings.TrimSpace(strings.TrimPrefix(p.LocalID, "#"))
+			if strings.TrimSpace(p.Input) != "" {
+				if _, rh, lid, ok := codereview.ParseManualMRInput(p.Input); ok {
+					repoKey, lidKey = strings.TrimSpace(rh), strings.TrimSpace(strings.TrimPrefix(lid, "#"))
+				}
+			}
+			workKey := fmt.Sprintf("cr:manual:%d", s.manualAutoRunSeq.Add(1))
+			if lidKey != "" {
+				workKey = fmt.Sprintf("cr:%s#%s:%d", fallbackNonEmpty(repoKey, "mr"), lidKey, s.manualAutoRunSeq.Add(1))
+			}
+			if res, handled, err := s.tryForwardPolicyCodeReview(ctx, mgr, "mobile.triggerCodeReview", workKey, map[string]any{
+				"input":   p.Input,
+				"repo":    p.Repo,
+				"localId": p.LocalID,
+			}, 35*time.Second); handled {
+				return res, err
+			}
+		}
 		tCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 		item, err := mgr.TriggerManualReview(tCtx, p.Input, p.Repo, p.LocalID)
@@ -8320,14 +8608,42 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 	case "rerunCodeReview":
 		var p struct {
 			ID               string `json:"id"`
+			RepoID           string `json:"repoId"`
+			RepoName         string `json:"repoName"`
+			LocalID          string `json:"localId"`
 			ExtraInstruction string `json:"extraInstruction"`
 		}
-		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.ID) == "" {
+		if err := json.Unmarshal(raw, &p); err != nil || (strings.TrimSpace(p.ID) == "" && strings.TrimSpace(p.LocalID) == "") {
 			return nil, errors.New("评审 ID 不能为空")
 		}
 		mgr := s.ensureCodeReviewManager()
-		s.notifyRemoteReviewerStop(ctx, mgr, p.ID)
-		item, err := mgr.RerunReview(ctx, p.ID, p.ExtraInstruction)
+		targetID := strings.TrimSpace(p.ID)
+		if connect.IsIncomingPeerRPC(ctx) && s.store != nil {
+			if existing, _ := mgr.GetItem(ctx, targetID); existing == nil && strings.TrimSpace(p.LocalID) != "" {
+				if byMR, _ := s.store.GetCodeReviewByMR(ctx, p.RepoID, p.RepoName, p.LocalID); byMR != nil {
+					targetID = byMR.ID
+				}
+			}
+		} else {
+			s.notifyRemoteReviewerStop(ctx, mgr, targetID)
+			fwdPayload := map[string]any{
+				"id":               targetID,
+				"extraInstruction": p.ExtraInstruction,
+			}
+			workKey := fmt.Sprintf("cr:rerun:%d", s.manualAutoRunSeq.Add(1))
+			if existing, _ := mgr.GetItem(ctx, targetID); existing != nil {
+				fwdPayload["repoId"] = existing.RepoID
+				fwdPayload["repoName"] = existing.RepoName
+				fwdPayload["localId"] = existing.LocalID
+				if strings.TrimSpace(existing.LocalID) != "" {
+					workKey = fmt.Sprintf("cr:%s#%s:%d", fallbackNonEmpty(existing.RepoName, fallbackNonEmpty(existing.RepoID, "mr")), strings.TrimSpace(existing.LocalID), s.manualAutoRunSeq.Add(1))
+				}
+			}
+			if res, handled, err := s.tryForwardPolicyCodeReview(ctx, mgr, "mobile.rerunCodeReview", workKey, fwdPayload, 35*time.Second); handled {
+				return res, err
+			}
+		}
+		item, err := mgr.RerunReview(ctx, targetID, p.ExtraInstruction)
 		if err != nil {
 			return nil, err
 		}
@@ -8397,15 +8713,40 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 
 	case "generateCodeReviewBrief":
 		var p struct {
-			ID string `json:"id"`
+			ID       string `json:"id"`
+			RepoID   string `json:"repoId"`
+			RepoName string `json:"repoName"`
+			LocalID  string `json:"localId"`
 		}
-		if err := json.Unmarshal(raw, &p); err != nil || strings.TrimSpace(p.ID) == "" {
+		if err := json.Unmarshal(raw, &p); err != nil || (strings.TrimSpace(p.ID) == "" && strings.TrimSpace(p.LocalID) == "") {
 			return nil, errors.New("评审 ID 不能为空")
 		}
 		mgr := s.ensureCodeReviewManager()
+		targetID := strings.TrimSpace(p.ID)
+		if connect.IsIncomingPeerRPC(ctx) && s.store != nil {
+			if existing, _ := mgr.GetItem(ctx, targetID); existing == nil && strings.TrimSpace(p.LocalID) != "" {
+				if byMR, _ := s.store.GetCodeReviewByMR(ctx, p.RepoID, p.RepoName, p.LocalID); byMR != nil {
+					targetID = byMR.ID
+				}
+			}
+		} else {
+			fwdPayload := map[string]any{"id": targetID}
+			workKey := fmt.Sprintf("cr:brief:%d", s.manualAutoRunSeq.Add(1))
+			if existing, _ := mgr.GetItem(ctx, targetID); existing != nil {
+				fwdPayload["repoId"] = existing.RepoID
+				fwdPayload["repoName"] = existing.RepoName
+				fwdPayload["localId"] = existing.LocalID
+				if strings.TrimSpace(existing.LocalID) != "" {
+					workKey = fmt.Sprintf("cr:%s#%s:%d", fallbackNonEmpty(existing.RepoName, fallbackNonEmpty(existing.RepoID, "mr")), strings.TrimSpace(existing.LocalID), s.manualAutoRunSeq.Add(1))
+				}
+			}
+			if res, handled, err := s.tryForwardPolicyCodeReview(ctx, mgr, "mobile.generateCodeReviewBrief", workKey, fwdPayload, 130*time.Second); handled {
+				return res, err
+			}
+		}
 		gCtx, cancel := context.WithTimeout(ctx, 130*time.Second)
 		defer cancel()
-		item, err := mgr.GenerateChangeBrief(gCtx, p.ID)
+		item, err := mgr.GenerateChangeBrief(gCtx, targetID)
 		if err != nil {
 			return nil, err
 		}

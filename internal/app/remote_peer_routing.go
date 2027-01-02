@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"starhelm/internal/buildinfo"
+	"starhelm/internal/codereview"
 	"starhelm/internal/connect"
 	"starhelm/internal/connectproto"
 	"starhelm/internal/domain"
@@ -2874,6 +2875,21 @@ func (s *Service) resolveRemoteDispatchTarget(ctx context.Context, req domain.Di
 // It returns a reachable online remote desktop host when the policy selects another host, or ("", "", false)
 // to execute locally (including when mode is "auto" or no preferred remote host is reachable).
 func (s *Service) resolvePolicyDispatchTarget(ctx context.Context, syncKeys []string) (hostID, hostName string, isRemote bool) {
+	workKey := ""
+	for _, sk := range syncKeys {
+		if sTrim := strings.TrimSpace(sk); sTrim != "" {
+			workKey = "task:" + sTrim
+			break
+		}
+	}
+	return s.resolvePolicyTargetForWorkKey(ctx, workKey)
+}
+
+// resolvePolicyTargetForWorkKey consults the space-wide Sync execution policy (ordered / round_robin /
+// random / least_busy) for an arbitrary workKey (e.g. "task:<syncKey>" or "auto:<syncKey>:<seq>").
+// Returns a reachable online remote desktop host when the policy selects another host, or ("", "", false)
+// to execute locally.
+func (s *Service) resolvePolicyTargetForWorkKey(ctx context.Context, workKey string) (hostID, hostName string, isRemote bool) {
 	if s == nil {
 		return "", "", false
 	}
@@ -2953,13 +2969,7 @@ func (s *Service) resolvePolicyDispatchTarget(ctx context.Context, syncKeys []st
 		}
 	}
 
-	workKey := ""
-	for _, sk := range syncKeys {
-		if sTrim := strings.TrimSpace(sk); sTrim != "" {
-			workKey = "task:" + sTrim
-			break
-		}
-	}
+	workKey = strings.TrimSpace(workKey)
 	chosen := ""
 	if eng := s.currentSyncEngine(); eng != nil {
 		if target, deferExec := eng.SelectExecHostForWork(ctx, workKey); deferExec && target != "" {
@@ -3424,10 +3434,11 @@ func (s *Service) handleRemoteTaskDevOpsStatus(ctx context.Context, remote *remo
 	}, true, nil
 }
 
-// tryForwardRunAutomationNow forwards manual execution of an automation rule pinned to a remote
-// host (rule.RunOnHostID) over peer.runAutomationNow. Returns handled=false when the rule should
-// execute locally (unbound, bound to self, or already inside an incoming peer RPC).
-func (s *Service) tryForwardRunAutomationNow(ctx context.Context, ruleID string) (any, bool, error) {
+// tryForwardRunAutomationNow forwards manual execution of an automation rule over peer.runAutomationNow
+// either when the rule is explicitly pinned to a remote host (rule.RunOnHostID), or when rule.RunOnHostID
+// is empty and the space-wide Sync execution policy (ordered / round_robin / random / least_busy) selects
+// a reachable remote desktop host. Returns handled=false when the rule should execute locally.
+func (s *Service) tryForwardRunAutomationNow(ctx context.Context, ruleID, triggerReason, eventContext string) (any, bool, error) {
 	if connect.IsIncomingPeerRPC(ctx) || s.store == nil || strings.TrimSpace(ruleID) == "" {
 		return nil, false, nil
 	}
@@ -3436,12 +3447,22 @@ func (s *Service) tryForwardRunAutomationNow(ctx context.Context, ruleID string)
 		return nil, false, nil
 	}
 	rawTargetHost := strings.TrimSpace(rule.RunOnHostID)
-	if rawTargetHost == "" {
-		return nil, false, nil
-	}
-	targetHostID, resolvedHostName, isSelf := s.resolveTargetHostIdentity(ctx, rawTargetHost)
-	if isSelf || targetHostID == "" {
-		return nil, false, nil
+	var targetHostID, resolvedHostName string
+	pinned := rawTargetHost != ""
+	if pinned {
+		var isSelf bool
+		targetHostID, resolvedHostName, isSelf = s.resolveTargetHostIdentity(ctx, rawTargetHost)
+		if isSelf || targetHostID == "" {
+			return nil, false, nil
+		}
+	} else {
+		ruleSyncKey := store.ComputeAutomationSyncKey(*rule)
+		workKey := fmt.Sprintf("auto:%s:%d", ruleSyncKey, s.manualAutoRunSeq.Add(1))
+		var isRemote bool
+		targetHostID, resolvedHostName, isRemote = s.resolvePolicyTargetForWorkKey(ctx, workKey)
+		if !isRemote || targetHostID == "" {
+			return nil, false, nil
+		}
 	}
 	connMgr := s.currentConnectManager()
 	hostName := fallbackNonEmpty(resolvedHostName, targetHostID)
@@ -3451,6 +3472,9 @@ func (s *Service) tryForwardRunAutomationNow(ctx context.Context, ruleID string)
 		}
 	}
 	if connMgr == nil {
+		if !pinned {
+			return nil, false, nil
+		}
 		return nil, true, fmt.Errorf("该规则绑定在「%s」执行，当前离线", hostName)
 	}
 	payload := map[string]any{
@@ -3458,6 +3482,12 @@ func (s *Service) tryForwardRunAutomationNow(ctx context.Context, ruleID string)
 	}
 	if sk := strings.TrimSpace(rule.SyncKey); sk != "" {
 		payload["syncKey"] = sk
+	}
+	if tr := strings.TrimSpace(triggerReason); tr != "" {
+		payload["triggerReason"] = tr
+	}
+	if ec := strings.TrimSpace(eventContext); ec != "" {
+		payload["eventContext"] = ec
 	}
 	s.pushHotOpsToPeer(ctx, targetHostID)
 	resp, callErr := s.callRemoteOwnerAction(ctx, targetHostID, "peer.runAutomationNow", payload, 35*time.Second)
@@ -3467,6 +3497,9 @@ func (s *Service) tryForwardRunAutomationNow(ctx context.Context, ruleID string)
 		}
 		var unreach *connect.PeerUnreachableError
 		if errors.As(callErr, &unreach) {
+			if !pinned {
+				return nil, false, nil
+			}
 			if unreach.Reason == "connect_disabled" {
 				return nil, true, fmt.Errorf("该规则绑定在「%s」执行，目标主机未开启移动直连（StarHelm Connect）", hostName)
 			}
@@ -3474,7 +3507,292 @@ func (s *Service) tryForwardRunAutomationNow(ctx context.Context, ruleID string)
 		}
 		return nil, true, callErr
 	}
+	s.triggerFastPeerSyncPull()
 	return resp.Data, true, nil
+}
+
+// tryForwardPolicyCodeReview forwards manual Code Review operations (triggerCodeReview, rerunCodeReview,
+// generateCodeReviewBrief) to the space-wide Sync execution policy target host when online & reachable.
+// Unreachable policy targets fall back cleanly to local execution; real remote errors are propagated.
+func (s *Service) tryForwardPolicyCodeReview(
+	ctx context.Context,
+	mgr *codereview.Manager,
+	mobileAction string,
+	workKey string,
+	payload map[string]any,
+	timeout time.Duration,
+) (any, bool, error) {
+	if connect.IsIncomingPeerRPC(ctx) || mgr == nil {
+		return nil, false, nil
+	}
+	targetHostID, hostName, isRemote := s.resolvePolicyTargetForWorkKey(ctx, workKey)
+	if !isRemote || targetHostID == "" {
+		return nil, false, nil
+	}
+	if s.currentConnectManager() == nil {
+		return nil, false, nil
+	}
+	fwd := make(map[string]any, len(payload)+1)
+	for k, v := range payload {
+		fwd[k] = v
+	}
+	// Request lean list payload from peer since we rebuild the full local list after mirroring the item.
+	fwd["lean"] = true
+	s.pushHotOpsToPeer(ctx, targetHostID)
+	resp, callErr := s.callRemoteOwnerAction(ctx, targetHostID, mobileAction, fwd, timeout)
+	if callErr != nil {
+		if errors.Is(callErr, connect.ErrPeerTargetIsSelf) || isPeerUnreachable(callErr) {
+			return nil, false, nil
+		}
+		return nil, true, callErr
+	}
+	var itemObj any
+	if mp, ok := resp.Data.(map[string]any); ok {
+		itemObj = mp["item"]
+	}
+	if itemObj != nil && s.store != nil {
+		if rawItem, mErr := json.Marshal(itemObj); mErr == nil {
+			var remoteItem domain.CodeReviewItem
+			if uErr := json.Unmarshal(rawItem, &remoteItem); uErr == nil && strings.TrimSpace(remoteItem.ID) != "" {
+				// Preserve local CodeReviewItem.ID for the same MR so mirroring never creates duplicate rows!
+				if strings.TrimSpace(remoteItem.LocalID) != "" {
+					if existingLocal, _ := s.store.GetCodeReviewByMR(ctx, remoteItem.RepoID, remoteItem.RepoName, remoteItem.LocalID); existingLocal != nil && strings.TrimSpace(existingLocal.ID) != "" {
+						remoteItem.ID = existingLocal.ID
+					}
+				}
+				if strings.TrimSpace(remoteItem.ReviewerHostID) == "" {
+					remoteItem.ReviewerHostID = targetHostID
+				}
+				_ = s.store.UpsertCodeReview(store.WithWriteOrigin(ctx, store.OriginRemoteSync), remoteItem)
+				itemObj = &remoteItem
+			}
+		}
+	}
+	s.triggerFastPeerSyncPull()
+	items, stats, _ := mgr.ListReviews(ctx)
+	return map[string]any{
+		"item":           itemObj,
+		"items":          items,
+		"stats":          stats,
+		"remoteHostId":   targetHostID,
+		"remoteHostName": fallbackNonEmpty(hostName, targetHostID),
+	}, true, nil
+}
+
+// buildRemoteSplitPayload clones a split RPC JSON payload for cross-host forwarding, stripping local
+// filesystem repo paths in favor of repoCanonicalId/repoCanonicalIds and attaching task syncKeys.
+func (s *Service) buildRemoteSplitPayload(ctx context.Context, raw json.RawMessage, taskID string, taskIDs, mergedTaskIDs []string, repoPath string, repoPaths []string) map[string]any {
+	fwd := map[string]any{}
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &fwd)
+	}
+	if strings.TrimSpace(taskID) != "" {
+		if sk := s.resolveTaskSyncKey(ctx, taskID, nil); sk != "" {
+			fwd["syncKey"] = sk
+		}
+	}
+	if len(taskIDs) > 0 {
+		sks := make([]string, len(taskIDs))
+		hasSK := false
+		for i, tid := range taskIDs {
+			if sk := s.resolveTaskSyncKey(ctx, tid, nil); sk != "" {
+				sks[i] = sk
+				hasSK = true
+			}
+		}
+		if hasSK {
+			fwd["taskSyncKeys"] = sks
+		}
+	}
+	if len(mergedTaskIDs) > 0 {
+		sks := make([]string, len(mergedTaskIDs))
+		hasSK := false
+		for i, tid := range mergedTaskIDs {
+			if sk := s.resolveTaskSyncKey(ctx, tid, nil); sk != "" {
+				sks[i] = sk
+				hasSK = true
+			}
+		}
+		if hasSK {
+			fwd["mergedTaskSyncKeys"] = sks
+		}
+	}
+	delete(fwd, "repoPath")
+	delete(fwd, "repoPaths")
+	if cid := s.resolveRepoCanonicalIDForPath(ctx, "", repoPath); cid != "" {
+		fwd["repoCanonicalId"] = cid
+	}
+	if len(repoPaths) > 0 {
+		cids := make([]string, 0, len(repoPaths))
+		for _, rp := range repoPaths {
+			if cid := s.resolveRepoCanonicalIDForPath(ctx, "", rp); cid != "" {
+				cids = append(cids, cid)
+			}
+		}
+		if len(cids) > 0 {
+			fwd["repoCanonicalIds"] = cids
+		}
+	}
+	return fwd
+}
+
+// resolveLocalSplitRepoPaths maps incoming repoCanonicalId / repoCanonicalIds onto this host's local clones.
+func (s *Service) resolveLocalSplitRepoPaths(ctx context.Context, repoPath, repoCanonicalID string, repoPaths, repoCanonicalIDs []string) (string, []string) {
+	outPath := strings.TrimSpace(repoPath)
+	if outPath == "" && strings.TrimSpace(repoCanonicalID) != "" {
+		outPath = s.resolveLocalRepoPathByCanonicalID(ctx, repoCanonicalID)
+	}
+	outPaths := repoPaths
+	if len(outPaths) == 0 && len(repoCanonicalIDs) > 0 {
+		resolved := make([]string, 0, len(repoCanonicalIDs))
+		for _, cid := range repoCanonicalIDs {
+			if lp := s.resolveLocalRepoPathByCanonicalID(ctx, cid); lp != "" {
+				resolved = append(resolved, lp)
+			}
+		}
+		if len(resolved) > 0 {
+			outPaths = resolved
+		}
+	}
+	return outPath, outPaths
+}
+
+// tryForwardPolicySplitJobAction forwards startSplitJob / retrySplitJob to the Sync execution policy host
+// (or an existing remote owner host when retrying a failed remote job), mirroring the returned job locally.
+func (s *Service) tryForwardPolicySplitJobAction(
+	ctx context.Context,
+	mobileAction string,
+	localTaskID string,
+	workKey string,
+	preferredRemoteHostID string,
+	fwdPayload map[string]any,
+	timeout time.Duration,
+) (any, bool, error) {
+	if connect.IsIncomingPeerRPC(ctx) || s.currentConnectManager() == nil {
+		return nil, false, nil
+	}
+	var targetHostID, hostName string
+	if strings.TrimSpace(preferredRemoteHostID) != "" {
+		resID, resName, isSelf := s.resolveTargetHostIdentity(ctx, preferredRemoteHostID)
+		if !isSelf && resID != "" {
+			targetHostID = resID
+			hostName = fallbackNonEmpty(resName, resID)
+		}
+	}
+	if targetHostID == "" {
+		polID, polName, polRemote := s.resolvePolicyTargetForWorkKey(ctx, workKey)
+		if !polRemote || polID == "" {
+			return nil, false, nil
+		}
+		targetHostID = polID
+		hostName = fallbackNonEmpty(polName, polID)
+	}
+	s.pushHotOpsToPeer(ctx, targetHostID)
+	resp, callErr := s.callRemoteOwnerAction(ctx, targetHostID, mobileAction, fwdPayload, timeout)
+	if callErr != nil {
+		if errors.Is(callErr, connect.ErrPeerTargetIsSelf) || isPeerUnreachable(callErr) {
+			return nil, false, nil
+		}
+		return nil, true, callErr
+	}
+	var jobObj any
+	if mp, ok := resp.Data.(map[string]any); ok {
+		jobObj = mp["job"]
+	}
+	if jobObj != nil {
+		if rawJob, mErr := json.Marshal(jobObj); mErr == nil {
+			var remoteJob domain.SplitJob
+			if uErr := json.Unmarshal(rawJob, &remoteJob); uErr == nil {
+				remoteJob.TaskID = localTaskID
+				if strings.TrimSpace(remoteJob.OwnerHostID) == "" {
+					remoteJob.OwnerHostID = targetHostID
+				}
+				if strings.TrimSpace(remoteJob.TaskSyncKey) == "" {
+					remoteJob.TaskSyncKey = s.resolveTaskSyncKey(ctx, localTaskID, nil)
+				}
+				s.sched.MirrorRemoteSplitJob(remoteJob)
+				jobObj = remoteJob
+			}
+		}
+	}
+	s.triggerFastPeerSyncPull()
+	return map[string]any{
+		"job":            jobObj,
+		"jobs":           s.sched.ListSplitJobSummaries(),
+		"remoteHostId":   targetHostID,
+		"remoteHostName": fallbackNonEmpty(hostName, targetHostID),
+	}, true, nil
+}
+
+// mirrorRemoteCreatedTaskLocally persists a task created on a remote peer (e.g. createReleaseDeployTask,
+// resumeReleaseDeploy, createReleaseRollback) into local SQLite with OriginRemoteSync so the immediately
+// returned Snapshot already contains taskObj.ID and UI modals (like openDispatchModal) can open on frame 0.
+func (s *Service) mirrorRemoteCreatedTaskLocally(ctx context.Context, taskObj any, targetHostID, targetHostName string) any {
+	if taskObj == nil || s.store == nil {
+		return taskObj
+	}
+	rawTask, mErr := json.Marshal(taskObj)
+	if mErr != nil {
+		return taskObj
+	}
+	var remoteTask domain.Task
+	if uErr := json.Unmarshal(rawTask, &remoteTask); uErr != nil || strings.TrimSpace(remoteTask.ID) == "" {
+		return taskObj
+	}
+	localID := ""
+	if sk := strings.TrimSpace(remoteTask.SyncKey); sk != "" {
+		if resolvedID, rErr := s.store.ResolveTaskIDBySyncKey(ctx, sk); rErr == nil && resolvedID != "" {
+			localID = resolvedID
+		}
+	}
+	if localID == "" {
+		if existing, gErr := s.store.GetTaskMeta(ctx, remoteTask.ID); gErr == nil && existing != nil {
+			localID = existing.ID
+		}
+	}
+	remoteDisplayName := fallbackNonEmpty(targetHostName, targetHostID)
+	if localID != "" {
+		if existing, gErr := s.store.GetTask(ctx, localID); gErr == nil && existing != nil {
+			if existing.OwnerHostID == "" {
+				existing.OwnerHostID = targetHostID
+				existing.OwnerHostName = remoteDisplayName
+			}
+			if existing.TargetHostID == "" {
+				existing.TargetHostID = targetHostID
+			}
+			_ = s.store.SaveTask(store.WithWriteOrigin(ctx, store.OriginRemoteSync), *existing)
+			return existing
+		}
+		if tMap, ok := taskObj.(map[string]any); ok {
+			tMap["id"] = localID
+		}
+		return taskObj
+	}
+	if remoteTask.Source == "" {
+		remoteTask.Source = domain.SourceLocal
+	}
+	if remoteTask.Status == "" {
+		remoteTask.Status = domain.StatusInbox
+	}
+	if strings.TrimSpace(remoteTask.ExternalID) == "" {
+		remoteTask.ExternalID = remoteTask.ID
+	}
+	remoteTask.OwnerHostID = targetHostID
+	remoteTask.OwnerHostName = remoteDisplayName
+	remoteTask.TargetHostID = targetHostID
+	remoteTask.RepoPath = ""
+	remoteTask.WorkspacePath = ""
+	remoteTask.SessionID = ""
+	remoteTask.ActiveRunID = ""
+	if err := s.store.SaveTask(store.WithWriteOrigin(ctx, store.OriginRemoteSync), remoteTask); err == nil {
+		if saved, gErr := s.store.GetTask(ctx, remoteTask.ID); gErr == nil && saved != nil {
+			taskObj = saved
+		}
+		if s.sched != nil {
+			s.sched.BumpStateVersion()
+		}
+	}
+	return taskObj
 }
 
 // triggerRemoteAutomation forwards an event-triggered automation pinned to a remote host
